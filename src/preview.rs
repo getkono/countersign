@@ -81,10 +81,10 @@ impl Preview {
             let note = format!("Binary file, {} bytes. Blob {}", new.len(), file.entry.blob);
             return Self::note(format!("{path}{mode}"), note);
         }
-        let new = visible(&String::from_utf8_lossy(&new));
+        let new = visible(&new);
         let (title, body) = match old {
             Some(old) => {
-                let old = visible(&String::from_utf8_lossy(&old));
+                let old = visible(&old);
                 if old == new {
                     return Self::note(
                         path,
@@ -137,7 +137,7 @@ impl Preview {
             let note = format!("Removed binary file, {} bytes. Blob {blob}", old.len());
             return Self::note(title, note);
         }
-        let old = visible(&String::from_utf8_lossy(&old));
+        let old = visible(&old);
         Self {
             title,
             body: Body::Diff {
@@ -222,16 +222,45 @@ fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
     rows.into_iter().map(Line::from).collect()
 }
 
-/// Spell out characters a terminal hides, so nothing in the file can go unseen.
+/// Spell out what a terminal hides, so nothing in the file can go unseen.
 ///
-/// Covers control characters and the invisible and direction-changing ones behind "Trojan Source".
-pub fn visible(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for (index, c) in text.char_indices() {
-        match c {
-            '\n' => out.push(c),
-            '\t' => out.push_str("⇥   "),
-            '\r' if text[index + 1..].starts_with('\n') => out.push('␍'),
+/// Two different contents never come out the same. Every stand-in starts with `⟨`, `⇥` or `␍`, and
+/// where the file itself has one of those it is spelled out too.
+pub fn visible(content: impl AsRef<[u8]>) -> String {
+    let content = content.as_ref();
+    let mut out = String::with_capacity(content.len());
+    for chunk in content.utf8_chunks() {
+        let text = chunk.valid();
+        for (index, c) in text.char_indices() {
+            match c {
+                '\n' => out.push(c),
+                '\t' => out.push_str("⇥   "),
+                '\r' if text[index + 1..].starts_with('\n') => out.push('␍'),
+                _ if is_stand_in(c) || is_hidden(c) => {
+                    out.push_str(&format!("⟨U+{:04X}⟩", c as u32));
+                }
+                _ => out.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("⟨{byte:02X}⟩"));
+        }
+    }
+    if !content.is_empty() && !content.ends_with(b"\n") {
+        out.push_str("⟨no newline⟩");
+    }
+    out
+}
+
+/// Whether `visible` writes `c` for something else.
+fn is_stand_in(c: char) -> bool {
+    matches!(c, '⟨' | '⇥' | '␍')
+}
+
+/// Control characters, and the invisible and direction-changing ones behind "Trojan Source".
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
             '\u{ad}'
             | '\u{61c}'
             | '\u{180e}'
@@ -240,12 +269,7 @@ pub fn visible(text: &str) -> String {
             | '\u{2060}'..='\u{206f}'
             | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
-            | '\u{e0000}'..='\u{e0fff}' => out.push_str(&format!("⟨U+{:04X}⟩", c as u32)),
-            _ if c.is_control() => out.push_str(&format!("⟨U+{:04X}⟩", c as u32)),
-            _ => out.push(c),
-        }
-    }
-    out
+            | '\u{e0000}'..='\u{e0fff}')
 }
 
 fn highlight(path: &str, text: &str) -> Highlights {
@@ -318,6 +342,8 @@ fn diff(path: &str, old: &str, new: &str) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     #[test]
@@ -328,6 +354,68 @@ mod tests {
         );
         assert_eq!(visible("\tx\r\n"), "⇥   x␍\n");
         assert_eq!(visible("naïve 行数\n"), "naïve 行数\n");
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_spelled_out_one_by_one() {
+        assert_eq!(visible(b"a\xff\xfeb\n"), "a⟨FF⟩⟨FE⟩b\n");
+        // The start of a longer character, cut short.
+        assert_eq!(visible(b"\xe2\x9f\n"), "⟨E2⟩⟨9F⟩\n");
+        assert_eq!(visible("\u{fffd}\n"), "\u{fffd}\n");
+    }
+
+    #[test]
+    fn stand_ins_in_the_file_are_spelled_out() {
+        assert_eq!(visible("⇥   ␍\n"), "⟨U+21E5⟩   ⟨U+240D⟩\n");
+        assert_eq!(visible("⟨FF⟩\n"), "⟨U+27E8⟩FF⟩\n");
+    }
+
+    #[test]
+    fn a_missing_last_newline_is_spelled_out() {
+        assert_eq!(visible("a"), "a⟨no newline⟩");
+        assert_eq!(visible("a\n"), "a\n");
+        assert_eq!(visible(""), "");
+    }
+
+    /// Every way to put up to four of these pieces together.
+    #[test]
+    fn different_contents_are_never_shown_the_same() {
+        let pieces: [&[u8]; 20] = [
+            b"a",
+            b" ",
+            b"\t",
+            b"\r",
+            b"\n",
+            b"\xff",
+            b"\xfe",
+            b"\xe2",
+            b"\x9f",
+            b"\xa8",
+            "⟨".as_bytes(),
+            "⟩".as_bytes(),
+            "⇥".as_bytes(),
+            "␍".as_bytes(),
+            "⇥   ".as_bytes(),
+            "⟨FF⟩".as_bytes(),
+            "⟨U+000D⟩".as_bytes(),
+            "⟨no newline⟩".as_bytes(),
+            "\u{200b}".as_bytes(),
+            "\u{fffd}".as_bytes(),
+        ];
+        let mut shown: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut contents = vec![Vec::new()];
+        for _ in 0..4 {
+            contents = contents
+                .iter()
+                .flat_map(|content| pieces.map(|piece| [content, piece].concat()))
+                .collect();
+            for content in &contents {
+                let first = shown
+                    .entry(visible(content))
+                    .or_insert_with(|| content.clone());
+                assert_eq!(first, content);
+            }
+        }
     }
 
     #[test]

@@ -1459,3 +1459,28 @@ fn nothing_hides_past_the_edge_of_the_pane() {
         "{whole}"
     );
 }
+
+/// What the review shows after `a/one.rs`, audited with `old` in it, comes to hold `new`.
+fn screen_after(old: &[u8], new: &[u8]) -> String {
+    let repo = Fixture::new("sha256");
+    fs::write(repo.root().join("a/one.rs"), old).unwrap();
+    repo.commit("old");
+    repo.sign_all("alice");
+    fs::write(repo.root().join("a/one.rs"), new).unwrap();
+    repo.commit("new");
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    screen(&mut App::new(repo.repo(), repo.report(), "HEAD"))
+}
+
+#[test]
+fn a_change_the_terminal_would_hide_is_shown() {
+    let cases: [(&[u8], &[u8], &str, &str); 3] = [
+        (b"x\xff\n", b"x\xfe\n", "-x⟨FF⟩", "+x⟨FE⟩"),
+        (b"\tx\n", "⇥   x\n".as_bytes(), "-⇥   x", "+⟨U+21E5⟩   x"),
+        (b"x\n", b"x", "-x ", "+x⟨no newline⟩"),
+    ];
+    for (old, new, removed, added) in cases {
+        let said = screen_after(old, new);
+        assert!(said.contains(removed) && said.contains(added), "{said}");
+    }
+}
