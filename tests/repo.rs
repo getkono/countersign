@@ -131,7 +131,7 @@ impl Fixture {
             .iter()
             .filter(|file| paths.contains(&file.entry.path.as_str()))
             .collect();
-        let reason = (kind == Kind::Waive).then(|| "urgent".to_owned());
+        let reason = (kind != Kind::Audit).then(|| "urgent".to_owned());
         let body = report.body(kind, reason, &files);
         // Any key may sign here: refusing the wrong ones is what the tests look at.
         record::sign(&self.repo(), &self.key(key), &body, |_| true).unwrap();
@@ -446,6 +446,150 @@ fn a_broken_record_cannot_hide_a_removal() {
         assert!(said.contains("problem  record "), "{said}");
         assert_eq!(said.contains("missing or invalid signature"), !signed);
     }
+}
+
+/// `a/one.rs` audited as it was, then as fixed, with the first version withdrawn by `key`.
+fn withdrawn_by(repo: &Fixture, key: &str) {
+    repo.write("a/one.rs", "fn one() { fixed() }\n");
+    repo.commit("fix");
+    repo.sign(key, Kind::Withdraw, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
+fn a_withdrawn_version_blocks_after_a_revert_until_audited_again() {
+    both(|repo| {
+        repo.sign_all("alice");
+        repo.commit("audit");
+        withdrawn_by(repo, "alice");
+        repo.commit("sign");
+        assert_eq!(repo.cli(&["check"]).0, 0);
+
+        repo.git(&["revert", "--no-edit", "HEAD~1"]);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains("withdrawn  a/one.rs  (alice, "), "{said}");
+        assert!(said.contains(": urgent)"), "{said}");
+        assert_eq!(repo.cli(&["check", "--report"]).0, 0);
+        assert!(repo.cli(&["notice"]).1.contains("a/one.rs"));
+
+        // The review compares it with the audited fix, and says why it blocks.
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        let shown = screen(&mut app);
+        for part in [
+            "⊘ one.rs",
+            "since last audit",
+            "fixed()",
+            "withdrawn by alice",
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+
+        // A waiver does not bring it back, nor does an audit by a key off the list.
+        repo.sign("alice", Kind::Waive, &["a/one.rs"]);
+        repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 0, "{said}");
+    });
+}
+
+#[test]
+fn withdrawing_what_is_there_now_blocks_at_once() {
+    let repo = Fixture::audited("sha256");
+    repo.sign("alice", Kind::Withdraw, &["a/one.rs", "a/Cargo.toml"]);
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("withdrawn  a/one.rs"), "{said}");
+    assert!(
+        said.contains("warning  a/Cargo.toml  (withdrawn; alice"),
+        "{said}"
+    );
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "n");
+    let shown = screen(&mut app);
+    assert!(shown.contains("fn one() {}"), "{shown}");
+
+    // It names one content, so a change to it is only a change.
+    repo.write("a/one.rs", "fn one() { fixed() }\n");
+    repo.commit("fix");
+    let (_, said) = repo.cli(&["check"]);
+    assert!(said.contains("changed  a/one.rs"), "{said}");
+}
+
+#[test]
+fn the_control_files_can_be_withdrawn_and_audited_again() {
+    let repo = Fixture::audited("sha256");
+    repo.sign("alice", Kind::Withdraw, &[CONFIG, SIGNERS]);
+    assert_eq!(repo.waiting(), [CONFIG, SIGNERS]);
+    repo.sign_all("alice");
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
+fn a_withdrawal_ends_an_earlier_waiver_too() {
+    let repo = Fixture::audited("sha256");
+    repo.sign("alice", Kind::Waive, &["a/one.rs"]);
+    repo.sign("alice", Kind::Withdraw, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+}
+
+#[test]
+fn dropping_a_key_does_not_bring_back_what_it_withdrew() {
+    let repo = shared();
+    withdrawn_by(&repo, "bob");
+    drop_bob(&repo);
+    assert_eq!(repo.waiting(), [""; 0]);
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.commit("undo the fix");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("withdrawn  a/one.rs  (SHA256:"), "{said}");
+}
+
+#[test]
+fn a_withdrawal_does_not_undo_a_signed_removal() {
+    let repo = Fixture::audited("sha256");
+    let audited = repo.report();
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    // The review no longer lists the file, so this is a withdrawal made in another clone.
+    let mut files = audited.files.iter();
+    let file = files.find(|file| file.entry.path == "a/one.rs").unwrap();
+    let body = audited.body(Kind::Withdraw, Some("bad".to_owned()), &[file]);
+    record::sign(&repo.repo(), &repo.key("alice"), &body, |_| true).unwrap();
+    assert_eq!(repo.waiting(), [""; 0]);
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.commit("bring it back");
+    assert!(repo.cli(&["check"]).1.contains("withdrawn  a/one.rs"));
+}
+
+#[test]
+fn a_withdrawal_that_says_too_little_blocks() {
+    let repo = Fixture::audited("sha256");
+    let path = repo.root().join(RECORDS).join("odd.toml");
+    let head = "version = 1\nkind = 'withdraw'\ncreated = '2026-01-01T00:00:00Z'\n";
+    let file = "[[file]]\npath = 'a/one.rs'\nmode = '100644'\nblob = '1'\n";
+    for text in [
+        format!("{head}{file}"),
+        format!("{head}reason = ' '\n{file}"),
+        format!("{head}reason = 'bad'\n"),
+        format!("{head}reason = 'bad'\n{file}[[removed]]\npath = 'a/two.rs'\nbase = '1'\n"),
+    ] {
+        repo.write_record("alice", &path, &text);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 1, "{said}");
+        assert!(
+            said.contains("record odd: a withdrawal must name"),
+            "{said}"
+        );
+    }
+    repo.write_record("alice", &path, &format!("{head}reason = 'bad'\n{file}"));
+    assert_eq!(repo.cli(&["check"]).0, 0);
 }
 
 #[test]

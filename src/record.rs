@@ -22,6 +22,8 @@ const VERSION: u32 = 1;
 pub enum Kind {
     Audit,
     Waive,
+    /// Takes back every audit and waiver of the content it names.
+    Withdraw,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,7 +132,17 @@ fn parse(bytes: &[u8]) -> Result<Parsed> {
     if version != VERSION {
         return Ok(Parsed::Newer(version));
     }
-    Ok(Parsed::Body(toml::from_str(text)?))
+    let body: Body = toml::from_str(text)?;
+    if body.kind == Kind::Withdraw {
+        let says_why = body
+            .reason
+            .as_ref()
+            .is_some_and(|why| !why.trim().is_empty());
+        if body.files.is_empty() || !body.removed.is_empty() || !says_why {
+            bail!("a withdrawal must name the content it takes back, and only that, with a reason");
+        }
+    }
+    Ok(Parsed::Body(body))
 }
 
 /// Write `body` and sign it with `key`. Returns the record's id.

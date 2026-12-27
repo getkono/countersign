@@ -105,6 +105,12 @@ fn print(report: &Report) {
                 println!("  removed  {path}  (last audited {on})");
             }
             State::Changed { on, .. } => println!("  {label}  {path}  (last audited {on})"),
+            State::Withdrawn { by, on, reason, .. } if file.tier == Tier::Warn => {
+                println!("  {label}  {path}  (withdrawn; {by}, {on}: {reason})");
+            }
+            State::Withdrawn { by, on, reason, .. } => {
+                println!("  withdrawn  {path}  ({by}, {on}: {reason})");
+            }
             State::New if file.gone && file.tier == Tier::Warn => {
                 println!("  {label}  {path}  (removed, no audit of it counts)");
             }

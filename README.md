@@ -5,7 +5,8 @@ you **release** it, without slowing a single merge.
 
 You list the folders you have audited. When you audit a file, you sign its exact content with your SSH
 key. Any later change to it, by anyone, shows up as waiting for review, and a release check fails until
-you sign or waive it. Deleting it is a change too. Undo the change and the old signature counts again.
+you sign or waive it. Deleting it is a change too. Undo the change and the old signature counts again,
+unless you withdrew it.
 
 > Release candidate. The record format may still change before 0.1.0.
 
@@ -72,13 +73,16 @@ conflict.
 - A file that a record names but the checked revision lacks counts as removed, even when it was audited
   on a branch that is not merged yet.
 - A waiver covers one exact version. The next diff still starts from the last real audit.
+- A signed withdrawal takes back every earlier audit and waiver of one exact version of a file, and says
+  why. That version blocks whenever it is at that path, also after a revert, until a newer audit covers
+  it. A waiver cannot. 0.1.0-rc.2 and older skip withdrawals, so check with a newer version.
 - `config.toml` and `signers` are always locked.
 - A change to `signers` counts only when signed by a key that was on the list before it. The first
   signature is trusted as it is.
 - Removing a key drops every audit it signed, removals included. A file that only a dropped key recorded
   still counts as removed once it is gone. What a key saw stays true after it is dropped: a file it
-  recorded ends any earlier removal, and a removal it recorded ends any earlier audit. To rotate a key
-  you still trust, leave its line in place.
+  recorded ends any earlier removal, and a removal it recorded ends any earlier audit. What it withdrew
+  stays withdrawn. To rotate a key you still trust, leave its line in place.
 - A record that cannot be read, or whose signature is missing or wrong, blocks until it is restored or
   deleted: there is no telling which files it named.
 

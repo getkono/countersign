@@ -24,6 +24,14 @@ pub enum State {
         base: String,
         on: String,
     },
+    /// Taken back, and not audited again since.
+    Withdrawn {
+        by: String,
+        on: String,
+        reason: String,
+        /// The last audited blob, when it is another one.
+        base: Option<String>,
+    },
     New,
     Outside,
 }
@@ -36,11 +44,16 @@ pub struct File {
     pub gone: bool,
     pub tier: Tier,
     pub state: State,
+    /// The last audited content, unless it is withdrawn already.
+    pub audited: Option<Pin>,
 }
 
 impl File {
     pub fn needs_review(&self) -> bool {
-        matches!(self.state, State::Changed { .. } | State::New)
+        matches!(
+            self.state,
+            State::Changed { .. } | State::Withdrawn { .. } | State::New
+        )
     }
 
     pub fn blocks(&self) -> bool {
@@ -51,6 +64,7 @@ impl File {
     pub fn base(&self) -> Option<&str> {
         match &self.state {
             State::Changed { base, .. } => Some(base),
+            State::Withdrawn { base, .. } => base.as_deref(),
             _ => None,
         }
     }
@@ -76,7 +90,13 @@ impl Report {
     }
 
     /// A record of `kind` about `files`, whether they are there or gone.
+    ///
+    /// A withdrawal names the last audited content of each, not what is there now.
     pub fn body(&self, kind: Kind, reason: Option<String>, files: &[&File]) -> Body {
+        if kind == Kind::Withdraw {
+            let pins = files.iter().filter_map(|file| file.audited.clone());
+            return Body::new(kind, reason, pins.collect(), Vec::new());
+        }
         let (gone, there): (Vec<&File>, Vec<&File>) = files.iter().partition(|file| file.gone);
         let removal = |file: &File| Removal {
             path: file.entry.path.clone(),
@@ -206,14 +226,22 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
 
     // Dropping a key ends what it approved, not the fact that a file was there, or gone, when it
     // signed. So every record stays in the history, and only some of them can approve.
-    let mut history: BTreeMap<&str, Vec<Said>> = BTreeMap::new();
+    let mut history: BTreeMap<&str, Known> = BTreeMap::new();
     for record in &records {
         let counts = trust.approved.is_some() && trust.signers.contains_key(&record.key);
         if !counts {
             refused.push(format!("record {}: {} may not sign", record.id, record.key));
         }
+        if record.body.kind == Kind::Withdraw {
+            for pin in &record.body.files {
+                let known = history.entry(&pin.path).or_default();
+                let after = known.said.len();
+                known.withdrawn.push(Withdrawal { record, pin, after });
+            }
+            continue;
+        }
         let mut say = |path, pin| {
-            history.entry(path).or_default().push(Said {
+            history.entry(path).or_default().said.push(Said {
                 record,
                 pin,
                 counts,
@@ -245,14 +273,26 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
         }
     }
 
+    let nothing = Known::default();
     let mut files: Vec<File> = entries
         .into_iter()
         .map(|entry| {
             let tier = config.tier(&entry.path);
-            let known = history
-                .get(entry.path.as_str())
-                .map_or(&[][..], Vec::as_slice);
-            let standing = standing(known, false);
+            let known = history.get(entry.path.as_str()).unwrap_or(&nothing);
+            let all = &known.said[..];
+            let standing = standing(all, false);
+            let withdrawn = known.withdrawal(&entry.mode, &entry.blob).map(|record| {
+                let base = match &trust.approved {
+                    Some(ok) if entry.path == SIGNERS => Some(&ok.blob),
+                    _ => last_audited(all).map(|(_, pin)| &pin.blob),
+                };
+                State::Withdrawn {
+                    by: name(&trust.signers, &record.key),
+                    on: day(record),
+                    reason: record.body.reason.clone().unwrap_or_default(),
+                    base: base.filter(|base| **base != entry.blob).cloned(),
+                }
+            });
             let state = match entry.path.as_str() {
                 _ if tier == Tier::Outside => State::Outside,
                 SIGNERS => match &trust.approved {
@@ -271,15 +311,20 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
                 CONFIG => {
                     let newest = standing.iter().rposition(|said| said.counts);
                     let newest = &standing[newest.unwrap_or(standing.len())..];
-                    state(Some(&entry), newest, known, &trust)
+                    state(Some(&entry), newest, all, &trust)
                 }
-                _ => state(Some(&entry), standing, known, &trust),
+                _ => state(Some(&entry), standing, all, &trust),
+            };
+            let state = match withdrawn {
+                Some(withdrawn) if tier != Tier::Outside => withdrawn,
+                _ => state,
             };
             File {
                 entry,
                 gone: false,
                 tier,
                 state,
+                audited: known.audited(),
             }
         })
         .collect();
@@ -303,6 +348,46 @@ struct Said<'a> {
     pin: Option<&'a Pin>,
     /// Whether its key may sign. If not, it can end an approval but never be one.
     counts: bool,
+}
+
+/// A record that takes back what others said of `pin`.
+struct Withdrawal<'a> {
+    record: &'a Record,
+    pin: &'a Pin,
+    /// How many things had been said about the path by then. Only what follows can approve again.
+    after: usize,
+}
+
+/// Everything recorded about one path, oldest first.
+#[derive(Default)]
+struct Known<'a> {
+    said: Vec<Said<'a>>,
+    /// Kept apart, because taking content back says nothing about it being there or gone.
+    withdrawn: Vec<Withdrawal<'a>>,
+}
+
+impl<'a> Known<'a> {
+    /// The record that withdrew this content, unless an audit has covered it again since.
+    ///
+    /// It holds whoever signed it, so dropping a key cannot bring back what that key withdrew.
+    fn withdrawal(&self, mode: &str, blob: &str) -> Option<&'a Record> {
+        let same = |pin: &Pin| pin.mode == mode && pin.blob == blob;
+        let last = self.withdrawn.iter().rev().find(|last| same(last.pin))?;
+        let again = self.said[last.after..].iter().any(|said| {
+            said.counts && said.record.body.kind == Kind::Audit && said.pin.is_some_and(same)
+        });
+        (!again).then_some(last.record)
+    }
+
+    /// What a withdrawal signed now would name.
+    fn audited(&self) -> Option<Pin> {
+        let (_, pin) = last_audited(&self.said)?;
+        let standing = self.withdrawal(&pin.mode, &pin.blob).is_none();
+        standing.then(|| Pin {
+            base: None,
+            ..pin.clone()
+        })
+    }
 }
 
 /// What is not over yet of `all`, oldest first, for a path that is there or `gone`.
@@ -338,7 +423,8 @@ fn last_there<'a>(all: &[Said<'a>]) -> Option<&'a Pin> {
 
 /// A path with no file where something was once recorded, or `None` when nobody has to know about
 /// it any more.
-fn gone(all: &[Said], tier: Tier, trust: &Trust) -> Option<File> {
+fn gone(known: &Known, tier: Tier, trust: &Trust) -> Option<File> {
+    let all = &known.said[..];
     let pin = last_there(all)?;
     let state = state(None, standing(all, true), all, trust);
     if tier == Tier::Outside || matches!(state, State::Audited { .. }) {
@@ -353,6 +439,7 @@ fn gone(all: &[Said], tier: Tier, trust: &Trust) -> Option<File> {
         gone: true,
         tier,
         state,
+        audited: known.audited(),
     })
 }
 

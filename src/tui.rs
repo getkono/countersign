@@ -43,7 +43,8 @@ q               quit
 
 ✓ audited    ● changed    ◆ never audited
 ~ waived     ! changed, never blocks
-✗ removed    · outside every scope";
+✗ removed    ⊘ withdrawn
+· outside every scope";
 
 struct Node {
     name: String,
@@ -197,6 +198,11 @@ impl App {
             }
             Some((_, file)) if kind == Kind::Waive && file.entry.path == SIGNERS => {
                 "Signers must be audited, not waived."
+            }
+            Some((_, file))
+                if kind == Kind::Waive && matches!(file.state, State::Withdrawn { .. }) =>
+            {
+                "This content was withdrawn. Only a new audit covers it again."
             }
             Some((index, _)) => return Some(index),
         };
@@ -452,6 +458,7 @@ impl App {
             (State::Waived { .. }, _) => ("~", PEACH),
             (_, Tier::Warn) => ("!", PEACH),
             _ if file_state.gone => ("✗", RED),
+            (State::Withdrawn { .. }, _) => ("⊘", RED),
             (State::Changed { .. }, _) => ("●", AMBER),
             (State::New, _) => ("◆", ACCENT),
         };
@@ -526,6 +533,9 @@ impl App {
                     }
                     Some((State::Changed { on, .. }, false)) => {
                         format!("changed since the audit of {on}")
+                    }
+                    Some((State::Withdrawn { by, on, reason, .. }, _)) => {
+                        format!("withdrawn by {by} on {on}: {reason}")
                     }
                     Some((State::New, false)) => "never audited".to_owned(),
                     Some((State::Outside, _)) => "outside every scope".to_owned(),
