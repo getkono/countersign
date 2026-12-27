@@ -248,14 +248,14 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
             Kind::Withdraw => 0,
             _ => partial.count(),
         };
+        let id = visible_path(&record.id);
         if partial > 0 {
             refused.push(format!(
-                "record {}: does not cover {partial} of its {} files, for lack of a SHA-256",
-                record.id,
+                "record {id}: does not cover {partial} of its {} files, for lack of a SHA-256",
                 record.body.files.len()
             ));
         } else if !counts {
-            refused.push(format!("record {}: {} may not sign", record.id, record.key));
+            refused.push(format!("record {id}: {} may not sign", record.key));
         }
         if record.body.kind == Kind::Withdraw {
             for pin in &record.body.files {

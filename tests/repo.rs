@@ -1249,6 +1249,34 @@ fn a_missing_blob_is_named_with_its_path_spelled_out() {
 }
 
 #[test]
+fn a_record_is_named_with_its_file_name_spelled_out() {
+    both(|repo| {
+        repo.sign_all("alice");
+        let is_toml = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "toml");
+        let signed = fs::read_to_string(repo.records().into_iter().find(is_toml).unwrap()).unwrap();
+
+        let path = repo.root().join(RECORDS).join("x\r  ready\u{1b}[2K.toml");
+        let shown = "record x⟨U+000D⟩  ready⟨U+001B⟩[2K";
+        let says = |code, row: String| {
+            let (exit, said) = repo.cli(&["check"]);
+            assert_eq!(exit, code, "{said}");
+            assert!(said.lines().any(|line| line.starts_with(&row)), "{said}");
+            assert!(!said.contains(['\r', '\u{1b}']), "{said}");
+        };
+        fs::write(&path, "").unwrap();
+        says(1, format!("  problem  {shown}: missing or invalid"));
+        repo.write_record("alice", &path, "kind = 'audit'\n");
+        says(1, format!("  problem  {shown}: "));
+        repo.write_record("alice", &path, "version = 2\n");
+        says(2, format!("countersign: {shown} is format 2"));
+        repo.write_record("bob", &path, &signed);
+        says(0, format!("  refused  {shown}: SHA256:"));
+        repo.write_record("alice", &path, &without_sha256(&signed));
+        says(1, format!("  refused  {shown}: does not cover"));
+    });
+}
+
+#[test]
 fn init_lists_the_key_and_keeps_an_existing_config() {
     let repo = Fixture::new("sha256");
     fs::remove_file(repo.root().join(SIGNERS)).unwrap();

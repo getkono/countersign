@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::RECORDS;
 use crate::git::{Entry, Repo, SUBMODULE};
+use crate::preview::visible_path;
 
 /// Keeps a signature made for anything else from counting here.
 const NAMESPACE: &str = "countersign";
@@ -121,9 +122,10 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
             continue;
         }
         let id = path.file_stem().unwrap_or_default().to_string_lossy();
+        let shown = visible_path(&id);
         let bytes = fs::read(&path)?;
         let Some(key) = verify(&bytes, &path.with_extension("toml.sig"))? else {
-            broken.push(format!("record {id}: missing or invalid signature"));
+            broken.push(format!("record {shown}: missing or invalid signature"));
             continue;
         };
         match parse(&bytes) {
@@ -133,9 +135,9 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
                 body,
             }),
             Ok(Parsed::Newer(version)) => {
-                bail!("record {id} is format {version}; this countersign is too old to read it")
+                bail!("record {shown} is format {version}; this countersign is too old to read it")
             }
-            Err(err) => broken.push(format!("record {id}: {err}")),
+            Err(err) => broken.push(format!("record {shown}: {err}")),
         }
     }
     // At the same instant a withdrawal is last, so that a tie blocks.
