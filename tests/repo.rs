@@ -1,0 +1,457 @@
+//! Real repositories, real `git`, real `ssh-keygen`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use countersign::audit::{self, Report};
+use countersign::config::{CONFIG, Config, RECORDS, SIGNERS};
+use countersign::git::Repo;
+use countersign::record::{self, Body, Kind};
+use tempfile::TempDir;
+
+const SCOPE: &str = "base = 'HEAD'\nwarn = ['a/Cargo.toml']\n[scope.a]\npaths = ['a/**']\n";
+
+struct Fixture {
+    dir: TempDir,
+}
+
+fn both(test: impl Fn(&Fixture)) {
+    for format in ["sha1", "sha256"] {
+        test(&Fixture::new(format));
+    }
+}
+
+fn run(dir: &Path, program: &str, args: &[&str]) -> Output {
+    let out = Command::new(program)
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+impl Fixture {
+    /// Two locked files, one warn-only and one outside, with nothing signed.
+    fn new(format: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("repo")).unwrap();
+        let new = Self { dir };
+        new.git(&[
+            "init",
+            "-q",
+            "-b",
+            "master",
+            &format!("--object-format={format}"),
+        ]);
+        for key in ["alice", "bob"] {
+            let args = ["-q", "-t", "ed25519", "-N", "", "-C", key, "-f", key];
+            run(new.dir.path(), "ssh-keygen", &args);
+        }
+        new.write("a/one.rs", "fn one() {}\n");
+        new.write("a/two.rs", "fn two() {}\n");
+        new.write("a/Cargo.toml", "[package]\n");
+        new.write("b/other.rs", "fn other() {}\n");
+        new.write(CONFIG, SCOPE);
+        new.write(SIGNERS, &new.signer("alice"));
+        new.commit("first");
+        new
+    }
+
+    /// The same, with everything audited by alice and committed.
+    fn audited(format: &str) -> Self {
+        let new = Self::new(format);
+        new.sign_all("alice");
+        new.commit("audit");
+        new
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+
+    fn repo(&self) -> Repo {
+        Repo { root: self.root() }
+    }
+
+    fn key(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn signer(&self, name: &str) -> String {
+        format!(
+            "{}  {name}\n",
+            record::fingerprint(&self.key(name)).unwrap()
+        )
+    }
+
+    fn git(&self, args: &[&str]) {
+        run(&self.root(), "git", args);
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.root().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn commit(&self, message: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "--allow-empty", "-m", message]);
+    }
+
+    fn try_report(&self) -> anyhow::Result<Report> {
+        let config = Config::parse(&fs::read_to_string(self.root().join(CONFIG))?)?;
+        audit::report(&self.repo(), &config, "HEAD")
+    }
+
+    fn report(&self) -> Report {
+        self.try_report().unwrap()
+    }
+
+    fn sign(&self, key: &str, kind: Kind, paths: &[&str]) {
+        let report = self.report();
+        let pins = report
+            .files
+            .iter()
+            .filter(|file| paths.contains(&file.entry.path.as_str()))
+            .map(|file| report.pin(file))
+            .collect();
+        let reason = (kind == Kind::Waive).then(|| "urgent".to_owned());
+        let body = Body::new(kind, reason, pins);
+        // Any key may sign here: refusing the wrong ones is what the tests look at.
+        record::sign(&self.repo(), &self.key(key), &body, |_| true).unwrap();
+    }
+
+    fn sign_all(&self, key: &str) {
+        let report = self.report();
+        let waiting: Vec<&str> = report
+            .files
+            .iter()
+            .filter(|file| file.needs_review())
+            .map(|file| file.entry.path.as_str())
+            .collect();
+        self.sign(key, Kind::Audit, &waiting);
+    }
+
+    fn waiting(&self) -> Vec<String> {
+        let report = self.report();
+        let files = report.files.iter().filter(|file| file.blocks());
+        files.map(|file| file.entry.path.clone()).collect()
+    }
+
+    fn cli(&self, args: &[&str]) -> (i32, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
+            .current_dir(self.root())
+            .args(args)
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.code().unwrap(), String::from_utf8(text).unwrap())
+    }
+
+    fn records(&self) -> Vec<PathBuf> {
+        let dir = fs::read_dir(self.root().join(RECORDS)).unwrap();
+        dir.map(|file| file.unwrap().path()).collect()
+    }
+}
+
+#[test]
+fn nothing_passes_until_signed() {
+    both(|repo| {
+        assert_eq!(repo.waiting(), [CONFIG, SIGNERS, "a/one.rs", "a/two.rs"]);
+        assert_eq!(repo.cli(&["check"]).0, 1);
+        assert_eq!(repo.cli(&["check", "--report"]).0, 0);
+        repo.sign_all("alice");
+        assert_eq!(repo.waiting(), [""; 0]);
+        assert_eq!(repo.cli(&["check"]).0, 0);
+    });
+}
+
+#[test]
+fn an_edit_blocks_and_undoing_it_does_not() {
+    for format in ["sha1", "sha256"] {
+        let repo = Fixture::audited(format);
+        repo.write("a/one.rs", "fn one() { evil() }\n");
+        repo.commit("edit");
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+        repo.write("a/one.rs", "fn one() {}\n");
+        repo.commit("undo");
+        assert_eq!(repo.waiting(), [""; 0]);
+    }
+}
+
+#[test]
+fn new_moved_and_deleted_files() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/deep/new.rs", "\n");
+    repo.git(&["mv", "a/one.rs", "a/renamed.rs"]);
+    repo.commit("add and move");
+    assert_eq!(repo.waiting(), ["a/deep/new.rs", "a/renamed.rs"]);
+    assert_eq!(repo.report().removed, ["a/one.rs"]);
+}
+
+#[test]
+fn a_mode_change_blocks() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["update-index", "--chmod=+x", "a/one.rs"]);
+    repo.git(&["commit", "-q", "-m", "chmod"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+}
+
+#[test]
+fn outside_and_warn_files_never_block() {
+    let repo = Fixture::audited("sha256");
+    repo.write("b/other.rs", "changed\n");
+    repo.write("a/Cargo.toml", "[package]\nname = 'x'\n");
+    repo.commit("edit");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("warning  a/Cargo.toml"), "{said}");
+}
+
+#[test]
+fn squashing_the_audited_commit_away_changes_nothing() {
+    let repo = Fixture::new("sha256");
+    repo.git(&["checkout", "-q", "-b", "lane"]);
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("wip");
+    repo.sign_all("alice");
+    repo.commit("audit");
+    repo.git(&["checkout", "-q", "master"]);
+    repo.git(&["merge", "-q", "--squash", "lane"]);
+    repo.commit("squashed");
+    repo.git(&["branch", "-q", "-D", "lane"]);
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
+fn a_waiver_covers_one_version_and_is_never_the_baseline() {
+    let repo = Fixture::audited("sha256");
+    let audited = repo.report();
+    let audited = &audited
+        .files
+        .iter()
+        .find(|f| f.entry.path == "a/one.rs")
+        .unwrap()
+        .entry
+        .blob;
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    repo.sign("alice", Kind::Waive, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), [""; 0]);
+    assert!(repo.cli(&["check"]).1.contains("waived   a/one.rs"));
+
+    repo.write("a/one.rs", "fn one() { 2 }\n");
+    repo.commit("edit again");
+    let report = repo.report();
+    let file = report
+        .files
+        .iter()
+        .find(|file| file.entry.path == "a/one.rs")
+        .unwrap();
+    assert_eq!(file.base(), Some(audited.as_str()));
+}
+
+#[test]
+fn a_tampered_record_does_not_count() {
+    let repo = Fixture::audited("sha256");
+    let records = repo.records();
+    let record = records
+        .iter()
+        .find(|path| path.extension().unwrap() == "toml")
+        .unwrap();
+    let text = fs::read_to_string(record).unwrap();
+    fs::write(record, text.replace("a/one.rs", "a/won.rs")).unwrap();
+    let report = repo.report();
+    assert!(report.blocked());
+    assert!(report.refused[0].contains("invalid signature"));
+}
+
+#[test]
+fn a_key_off_the_list_does_not_count() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { evil() }\n");
+    repo.commit("edit");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    assert!(repo.report().refused[0].contains("may not sign"));
+}
+
+#[test]
+fn a_signature_made_for_something_else_does_not_count() {
+    let repo = Fixture::new("sha256");
+    repo.sign_all("alice");
+    for path in repo.records() {
+        if path.extension().unwrap() == "sig" {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let record = repo.records().remove(0);
+    let key = repo.key("alice");
+    let args = [
+        "-q",
+        "-Y",
+        "sign",
+        "-n",
+        "file",
+        "-f",
+        key.to_str().unwrap(),
+    ];
+    run(
+        &repo.root(),
+        "ssh-keygen",
+        &[&args[..], &[record.to_str().unwrap()]].concat(),
+    );
+    assert!(repo.report().blocked());
+}
+
+#[test]
+fn a_signer_cannot_add_itself() {
+    let repo = Fixture::audited("sha256");
+    repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("bob")));
+    repo.commit("add bob");
+    repo.sign("bob", Kind::Audit, &[SIGNERS]);
+    assert_eq!(repo.waiting(), [SIGNERS]);
+
+    // Until alice agrees, nothing bob signs counts either.
+    repo.write("a/one.rs", "fn one() { evil() }\n");
+    repo.commit("edit");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), [SIGNERS, "a/one.rs"]);
+
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
+fn handing_over_to_another_signer_keeps_the_handover_valid() {
+    let repo = Fixture::audited("sha256");
+    repo.write(SIGNERS, &repo.signer("bob"));
+    repo.commit("hand over");
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.commit("approve");
+    // Alice's audits went with her key; her last approval of the list did not.
+    assert_eq!(repo.waiting(), [CONFIG, "a/one.rs", "a/two.rs"]);
+    repo.sign_all("bob");
+    assert_eq!(repo.waiting(), [""; 0]);
+
+    repo.write(SIGNERS, &repo.signer("alice"));
+    repo.commit("bring the removed key back");
+    assert!(repo.waiting().contains(&SIGNERS.to_owned()));
+}
+
+#[test]
+fn a_second_first_signature_is_an_error() {
+    let repo = Fixture::audited("sha256");
+    repo.write(SIGNERS, &repo.signer("bob"));
+    repo.commit("take over");
+    let mut report = repo.report();
+    report.signers_base = None;
+    let file = report
+        .files
+        .iter()
+        .find(|file| file.entry.path == SIGNERS)
+        .unwrap();
+    let body = Body::new(Kind::Audit, None, vec![report.pin(file)]);
+    record::sign(&repo.repo(), &repo.key("bob"), &body, |_| true).unwrap();
+    assert!(repo.try_report().is_err());
+    assert_eq!(repo.cli(&["check"]).0, 2);
+}
+
+#[test]
+fn shrinking_a_scope_needs_a_signature_even_when_it_restores_an_old_one() {
+    let repo = Fixture::audited("sha256");
+    repo.write(CONFIG, &format!("{SCOPE}[scope.b]\npaths = ['b/**']\n"));
+    repo.commit("grow");
+    assert_eq!(repo.waiting(), [CONFIG, "b/other.rs"]);
+    repo.sign_all("alice");
+    assert_eq!(repo.waiting(), [""; 0]);
+    repo.write(CONFIG, SCOPE);
+    repo.commit("shrink back");
+    assert_eq!(repo.waiting(), [CONFIG]);
+}
+
+#[test]
+fn a_scope_that_matches_nothing_blocks() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["mv", "a", "c"]);
+    repo.commit("rename the folder");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1);
+    assert!(said.contains("scope `a` matches no file"), "{said}");
+}
+
+#[test]
+fn missing_history_is_not_a_pass() {
+    let repo = Fixture::audited("sha256");
+    repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("bob")));
+    repo.commit("add bob");
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.commit("approve");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    let from = format!("file://{}", repo.root().display());
+    run(
+        repo.dir.path(),
+        "git",
+        &["clone", "-q", "--depth=1", &from, "shallow"],
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
+        .current_dir(repo.dir.path().join("shallow"))
+        .arg("check")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("shallow"));
+}
+
+#[test]
+fn notice_speaks_only_when_audited_code_changes() {
+    let repo = Fixture::new("sha256");
+    repo.write("a/one.rs", "fn one() { 0 }\n");
+    repo.commit("before any audit");
+    assert_eq!(repo.cli(&["notice"]), (0, String::new()));
+    repo.sign_all("alice");
+    repo.commit("audit");
+    assert_eq!(repo.cli(&["notice"]), (0, String::new()));
+
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.write("a/three.rs", "\n");
+    repo.write("b/other.rs", "\n");
+    repo.commit("edit");
+    let (code, said) = repo.cli(&["notice"]);
+    assert_eq!(code, 0);
+    assert!(
+        said.contains("a/one.rs") && said.contains("a/three.rs"),
+        "{said}"
+    );
+    assert!(!said.contains("b/other.rs"), "{said}");
+
+    repo.write("b/other.rs", "// again\n");
+    repo.commit("unrelated");
+    assert_eq!(repo.cli(&["notice"]), (0, String::new()));
+}
+
+#[test]
+fn init_lists_the_key_and_keeps_an_existing_config() {
+    let repo = Fixture::new("sha256");
+    fs::remove_file(repo.root().join(SIGNERS)).unwrap();
+    assert_eq!(repo.cli(&["check"]).0, 1);
+    let key = repo.key("bob");
+    let (code, said) = repo.cli(&["init", "--key", key.to_str().unwrap(), "--user", "bob"]);
+    assert_eq!(code, 0, "{said}");
+    let signers = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
+    assert!(signers.contains(repo.signer("bob").trim()));
+    assert_eq!(fs::read_to_string(repo.root().join(CONFIG)).unwrap(), SCOPE);
+}

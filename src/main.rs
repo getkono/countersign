@@ -1,1 +1,164 @@
-fn main() {}
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use countersign::audit::{self, Report, State, read};
+use countersign::config::{CONFIG, Config, SIGNERS, STARTER, Tier};
+use countersign::git::Repo;
+use countersign::record;
+
+/// Signed human audits of source files.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Exit 0 when every locked file is audited or waived, 1 when not, 2 when that is unknown
+    Check {
+        #[arg(long, default_value = "HEAD")]
+        rev: String,
+        /// Print the same, but always exit 0
+        #[arg(long)]
+        report: bool,
+    },
+    /// Say which audited files the last commit changed. For a post-commit hook; never fails
+    Notice,
+    /// Write a starter config and list your key as a signer
+    Init {
+        /// The key you will sign with, public or private half
+        #[arg(long)]
+        key: PathBuf,
+        /// Your GitHub username
+        #[arg(long)]
+        user: String,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let forgiving = matches!(
+        cli.command,
+        Command::Check { report: true, .. } | Command::Notice
+    );
+    match run(cli) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            eprintln!("countersign: {err:#}");
+            if forgiving {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            }
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<bool> {
+    let repo = Repo::discover(Path::new("."))?;
+    match cli.command {
+        Command::Check { rev, report } => {
+            let found = audit::report(&repo, &config(&repo)?, &rev)?;
+            print(&found);
+            Ok(report || !found.blocked())
+        }
+        Command::Notice => notice(&repo).map(|()| true),
+        Command::Init { key, user } => init(&repo, &key, &user).map(|()| true),
+    }
+}
+
+fn config(repo: &Repo) -> Result<Config> {
+    if !repo.root.join(CONFIG).is_file() {
+        bail!("{CONFIG} is missing; run `countersign init`");
+    }
+    Config::parse(&read(repo, CONFIG)?)
+}
+
+fn print(report: &Report) {
+    for problem in &report.problems {
+        println!("  problem  {problem}");
+    }
+    for file in &report.files {
+        let path = &file.entry.path;
+        let label = if file.tier == Tier::Warn {
+            "warning"
+        } else {
+            "changed"
+        };
+        match &file.state {
+            State::Changed { on, .. } => println!("  {label}  {path}  (last audited {on})"),
+            State::New if file.tier == Tier::Locked => println!("  new      {path}"),
+            State::Waived { by, on, reason } => {
+                println!("  waived   {path}  ({by}, {on}: {reason})");
+            }
+            _ => {}
+        }
+    }
+    for path in &report.removed {
+        println!("  removed  {path}");
+    }
+    for refused in &report.refused {
+        println!("  refused  {refused}");
+    }
+    let count = |tier| report.files.iter().filter(|file| file.tier == tier).count();
+    let waiting = report.files.iter().filter(|file| file.blocks()).count();
+    let verdict = if report.blocked() {
+        "not ready"
+    } else {
+        "ready"
+    };
+    println!(
+        "countersign: {verdict}. {waiting} of {} locked files need review; {} files are outside every scope.",
+        count(Tier::Locked),
+        count(Tier::Outside),
+    );
+}
+
+fn notice(repo: &Repo) -> Result<()> {
+    if !repo.root.join(CONFIG).is_file() {
+        return Ok(());
+    }
+    let touched = audit::touched(repo, &config(repo)?)?;
+    if touched.is_empty() {
+        return Ok(());
+    }
+    println!("countersign: this commit changes code a person has audited:");
+    for path in &touched {
+        println!("  {path}");
+    }
+    println!("That is allowed and blocks no merge, but a person must review it again before the");
+    println!("next release. If you did not mean to change it, consider undoing that part.");
+    Ok(())
+}
+
+fn init(repo: &Repo, key: &Path, user: &str) -> Result<()> {
+    let fingerprint = record::fingerprint(key)?;
+    let write = |path: &str, text: &str| -> Result<()> {
+        let file = repo.root.join(path);
+        if file.exists() {
+            println!("kept     {path}");
+            return Ok(());
+        }
+        std::fs::create_dir_all(file.parent().context("no parent folder")?)?;
+        std::fs::write(&file, text)?;
+        println!("created  {path}");
+        Ok(())
+    };
+    write(CONFIG, STARTER)?;
+    write(
+        SIGNERS,
+        &format!(
+            "# Keys that may sign audits: fingerprint, then GitHub username.\n{fingerprint}  {user}\n"
+        ),
+    )?;
+    let key = std::path::absolute(key)?;
+    let key = key.to_str().context("the key's path is not UTF-8")?;
+    repo.run(&["config", "countersign.key", key])?;
+    println!("\nSet the scopes in {CONFIG}, then run `countersign` to audit and sign.");
+    Ok(())
+}
