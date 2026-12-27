@@ -737,6 +737,55 @@ fn the_tui_shows_what_was_removed_and_marks_it() {
     assert_eq!(press(&mut app, "s"), Flow::Sign);
 }
 
+/// What the review shows once `a/one.rs`, audited as `content`, is gone.
+fn screen_without(repo: &Fixture) -> String {
+    repo.sign_all("alice");
+    repo.git(&["rm", "-q", "--cached", "a/one.rs"]);
+    let _ = fs::remove_file(repo.root().join("a/one.rs"));
+    repo.commit("delete");
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    screen(&mut App::new(repo.repo(), repo.report(), "HEAD"))
+}
+
+#[test]
+fn a_removed_empty_or_binary_file_is_described() {
+    for (content, note) in [
+        ("", "The removed file was empty."),
+        ("a\0b", "Removed binary file, 3 bytes."),
+    ] {
+        let repo = Fixture::new("sha256");
+        repo.write("a/one.rs", content);
+        repo.commit("edit");
+        let said = screen_without(&repo);
+        assert!(said.contains(note), "{said}");
+    }
+}
+
+#[test]
+fn a_removed_submodule_is_described() {
+    let repo = Fixture::new("sha1");
+    fs::remove_file(repo.root().join("a/one.rs")).unwrap();
+    let link = format!("160000,{},a/one.rs", "1".repeat(40));
+    repo.git(&["update-index", "--cacheinfo", &link]);
+    repo.git(&["commit", "-q", "-m", "link"]);
+    let said = screen_without(&repo);
+    assert!(said.contains("Removed submodule at commit"), "{said}");
+    assert!(said.contains(&"1".repeat(40)), "{said}");
+}
+
+#[test]
+fn a_removed_file_whose_content_is_missing_says_so() {
+    let repo = Fixture::audited("sha256");
+    let report = repo.report();
+    let mut files = report.files.iter();
+    let file = files.find(|file| file.entry.path == "a/one.rs").unwrap();
+    let (folder, name) = file.entry.blob.split_at(2);
+    let object = repo.root().join(".git/objects").join(folder).join(name);
+    fs::remove_file(object).unwrap();
+    let said = screen_without(&repo);
+    assert!(said.contains("is not in this clone"), "{said}");
+}
+
 #[test]
 fn the_tui_does_not_mark_folders() {
     let repo = Fixture::new("sha256");
