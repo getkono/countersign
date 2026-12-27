@@ -99,8 +99,9 @@ conflict.
   signature is trusted as it is.
 - Removing a key drops every audit it signed, removals included. A file that only a dropped key recorded
   still counts as removed once it is gone. What a key saw stays true after it is dropped: a file it
-  recorded ends any earlier removal, and a removal it recorded ends any earlier audit. What it withdrew
-  stays withdrawn. To rotate a key you still trust, leave its line in place.
+  recorded ends any earlier removal, and a removal it recorded ends any earlier audit. A different
+  `config.toml` it recorded ends every earlier approval of that file, so going back to an older one still
+  needs a signature. What it withdrew stays withdrawn. To rotate a key you still trust, leave its line in place.
 - A record that cannot be read, or whose signature is missing or wrong, blocks until it is restored or
   deleted: there is no telling which files it named.
 

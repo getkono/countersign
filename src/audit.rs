@@ -21,7 +21,8 @@ pub enum State {
     },
     /// Audited before, but not as it is now.
     Changed {
-        /// The last audited blob, unless what this clone has under that ID is not what was audited.
+        /// The last audited blob, unless what this clone has under that ID is not what was audited,
+        /// or it is an older config that is back.
         base: Option<String>,
         on: String,
     },
@@ -333,11 +334,24 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
                     None => State::New,
                 },
                 // Only the newest approval counts, so going back to an older config, which may
-                // lock less, needs a signature again.
+                // lock less, needs a signature again. Dropping the key that signed anything else
+                // since does not change that.
                 CONFIG => {
+                    let same = |pin: &Pin| pin.mode == entry.mode && pin.holds(&entry);
                     let newest = standing.iter().rposition(|said| said.counts);
-                    let newest = &standing[newest.unwrap_or(standing.len())..];
-                    state(Some(&entry), newest, all, &trust, &digests)
+                    let mut newest = &standing[newest.unwrap_or(standing.len())..];
+                    if !newest.iter().all(|said| said.pin.is_some_and(same)) {
+                        newest = &[];
+                    }
+                    match state(Some(&entry), newest, all, &trust, &digests) {
+                        // A diff with the last audit would be empty, and hide what is to be signed.
+                        State::Changed { on, .. }
+                            if last_audited(all).is_some_and(|(_, pin)| same(pin)) =>
+                        {
+                            State::Changed { base: None, on }
+                        }
+                        state => state,
+                    }
                 }
                 _ => state(Some(&entry), standing, all, &trust, &digests),
             };

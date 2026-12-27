@@ -1071,6 +1071,43 @@ fn shrinking_a_scope_needs_a_signature_even_when_it_restores_an_old_one() {
 }
 
 #[test]
+fn dropping_a_key_does_not_bring_back_the_config_before_its_own() {
+    for seen in [Kind::Audit, Kind::Waive] {
+        let repo = shared();
+        repo.write(CONFIG, &format!("{SCOPE}[scope.b]\npaths = ['b/**']\n"));
+        repo.commit("grow");
+        repo.sign("bob", seen, &[CONFIG, "b/other.rs"]);
+        assert_eq!(repo.waiting(), [""; 0]);
+        repo.write(CONFIG, SCOPE);
+        repo.commit("shrink back");
+        assert_eq!(repo.waiting(), [CONFIG]);
+
+        drop_bob(&repo);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains(&format!("changed  {CONFIG}")), "{said}");
+        // It is what alice audited once, so there is no diff: the whole file has to be read.
+        let shown = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+        assert!(shown.contains("[scope.a]"), "{shown}");
+        assert!(!shown.contains("Same content"), "{shown}");
+
+        // What bob signs can end an approval, but never be one.
+        repo.sign("bob", Kind::Audit, &[CONFIG]);
+        assert_eq!(repo.waiting(), [CONFIG]);
+        repo.sign("alice", Kind::Audit, &[CONFIG]);
+        assert_eq!(repo.cli(&["check"]).0, 0);
+    }
+}
+
+#[test]
+fn a_dropped_key_that_signed_the_same_config_ends_nothing() {
+    let repo = shared();
+    repo.sign("bob", Kind::Audit, &[CONFIG]);
+    drop_bob(&repo);
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
 fn a_scope_that_matches_nothing_blocks() {
     let repo = Fixture::audited("sha256");
     repo.git(&["mv", "a", "c"]);
