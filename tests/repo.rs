@@ -291,6 +291,38 @@ fn removing_a_file_that_was_only_waived_blocks() {
 }
 
 #[test]
+fn a_broken_record_cannot_hide_a_removal() {
+    for signed in [true, false] {
+        let repo = Fixture::new("sha256");
+        repo.sign("alice", Kind::Audit, &[CONFIG, SIGNERS, "a/two.rs"]);
+        let others = repo.records();
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        let records = repo.records();
+        let toml = records
+            .iter()
+            .find(|path| !others.contains(path) && path.extension().unwrap() == "toml")
+            .unwrap();
+        let sig = toml.with_extension("toml.sig");
+        fs::remove_file(&sig).unwrap();
+        if signed {
+            fs::write(toml, "not a record").unwrap();
+            let (key, toml) = (repo.key("alice"), toml.to_str().unwrap());
+            let key = key.to_str().unwrap();
+            let args = ["-q", "-Y", "sign", "-n", "countersign", "-f", key, toml];
+            run(&repo.root(), "ssh-keygen", &args);
+        }
+        repo.git(&["rm", "-q", "a/one.rs"]);
+        repo.commit("delete");
+        // No file is left to say so: only the record itself blocks.
+        assert_eq!(repo.waiting(), [""; 0]);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains("problem  record "), "{said}");
+        assert_eq!(said.contains("missing or invalid signature"), !signed);
+    }
+}
+
+#[test]
 fn a_removal_under_warn_is_reported_and_never_blocks() {
     let repo = Fixture::audited("sha256");
     repo.git(&["rm", "-q", "a/Cargo.toml"]);
@@ -387,7 +419,7 @@ fn a_tampered_record_does_not_count() {
     fs::write(record, text.replace("a/one.rs", "a/won.rs")).unwrap();
     let report = repo.report();
     assert!(report.blocked());
-    assert!(report.refused[0].contains("invalid signature"));
+    assert!(report.problems[0].contains("invalid signature"));
 }
 
 #[test]

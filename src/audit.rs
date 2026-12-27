@@ -62,7 +62,7 @@ pub struct Report {
     pub files: Vec<File>,
     /// Reasons to block that belong to no file.
     pub problems: Vec<String>,
-    /// Records that do not count, and why.
+    /// Records that do not count because their key may not sign.
     pub refused: Vec<String>,
     /// Who may sign the next record.
     pub signers: Signers,
@@ -200,16 +200,15 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
     entries.extend(signers_entry.clone());
     entries.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let (records, mut refused) = record::load(repo)?;
+    let (records, broken) = record::load(repo)?;
     let trust = trust(repo, &records, signers_entry.as_ref())?;
     let (records, unknown): (Vec<_>, Vec<_>) = records
         .into_iter()
         .partition(|record| trust.approved.is_some() && trust.signers.contains_key(&record.key));
-    refused.extend(
-        unknown
-            .iter()
-            .map(|record| format!("record {}: {} may not sign", record.id, record.key)),
-    );
+    let refused = unknown
+        .iter()
+        .map(|record| format!("record {}: {} may not sign", record.id, record.key))
+        .collect();
 
     let mut history: HashMap<&str, Vec<Said>> = HashMap::new();
     for record in &records {
@@ -230,7 +229,8 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
         .filter_map(|(path, said)| gone(path, said, config.tier(path), &trust))
         .collect();
 
-    let mut problems = Vec::new();
+    // What a broken record names cannot be believed, so a removed file may be hidden in it.
+    let mut problems = broken;
     if signers_entry.is_none() {
         problems.push(format!("{SIGNERS} is missing; run `countersign init`"));
     }

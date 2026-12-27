@@ -76,12 +76,12 @@ pub struct Record {
     pub body: Body,
 }
 
-/// Every validly signed record, oldest first, and a line for each one refused.
+/// Every validly signed record, oldest first, and a line for each one that cannot be read or believed.
 pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
     let dir = repo.root.join(RECORDS);
-    let (mut records, mut refused) = (Vec::new(), Vec::new());
+    let (mut records, mut broken) = (Vec::new(), Vec::new());
     if !dir.is_dir() {
-        return Ok((records, refused));
+        return Ok((records, broken));
     }
     for file in fs::read_dir(&dir)? {
         let path = file?.path();
@@ -91,7 +91,7 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
         let id = path.file_stem().unwrap_or_default().to_string_lossy();
         let bytes = fs::read(&path)?;
         let Some(key) = verify(&bytes, &path.with_extension("toml.sig"))? else {
-            refused.push(format!("record {id}: missing or invalid signature"));
+            broken.push(format!("record {id}: missing or invalid signature"));
             continue;
         };
         match std::str::from_utf8(&bytes)
@@ -107,11 +107,11 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
                 "record {id} is format {}; this countersign is too old to read it",
                 body.version
             ),
-            Err(err) => refused.push(format!("record {id}: {err}")),
+            Err(err) => broken.push(format!("record {id}: {err}")),
         }
     }
     records.sort_by(|a, b| (a.body.created, &a.id).cmp(&(b.body.created, &b.id)));
-    Ok((records, refused))
+    Ok((records, broken))
 }
 
 /// Write `body` and sign it with `key`. Returns the record's id.
