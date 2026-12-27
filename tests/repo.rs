@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use countersign::audit::{self, Report, State};
 use countersign::config::{CONFIG, Config, RECORDS, SIGNERS};
 use countersign::git::Repo;
-use countersign::record::{self, Body, Kind};
+use countersign::record::{self, Kind};
 use countersign::tui::{App, Flow};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -126,14 +126,13 @@ impl Fixture {
 
     fn sign(&self, key: &str, kind: Kind, paths: &[&str]) {
         let report = self.report();
-        let pins = report
+        let files: Vec<_> = report
             .files
             .iter()
             .filter(|file| paths.contains(&file.entry.path.as_str()))
-            .map(|file| report.pin(file))
             .collect();
         let reason = (kind == Kind::Waive).then(|| "urgent".to_owned());
-        let body = Body::new(kind, reason, pins);
+        let body = report.body(kind, reason, &files);
         // Any key may sign here: refusing the wrong ones is what the tests look at.
         record::sign(&self.repo(), &self.key(key), &body, |_| true).unwrap();
     }
@@ -202,8 +201,116 @@ fn new_moved_and_deleted_files() {
     repo.write("a/deep/new.rs", "\n");
     repo.git(&["mv", "a/one.rs", "a/renamed.rs"]);
     repo.commit("add and move");
-    assert_eq!(repo.waiting(), ["a/deep/new.rs", "a/renamed.rs"]);
-    assert_eq!(repo.report().removed, ["a/one.rs"]);
+    assert_eq!(
+        repo.waiting(),
+        ["a/deep/new.rs", "a/one.rs", "a/renamed.rs"]
+    );
+    let report = repo.report();
+    let gone = report.files.iter().filter(|file| file.gone);
+    let gone: Vec<&str> = gone.map(|file| file.entry.path.as_str()).collect();
+    assert_eq!(gone, ["a/one.rs"]);
+    repo.sign_all("alice");
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
+fn a_removal_blocks_until_signed_or_waived() {
+    for kind in [Kind::Audit, Kind::Waive] {
+        both(|repo| {
+            repo.sign_all("alice");
+            repo.git(&["rm", "-q", "a/one.rs"]);
+            repo.commit("delete");
+            let (code, said) = repo.cli(&["check"]);
+            assert_eq!(code, 1, "{said}");
+            assert!(said.contains("removed  a/one.rs  (last audited"), "{said}");
+            assert_eq!(repo.cli(&["check", "--report"]).0, 0);
+
+            // A key off the list cannot approve a removal either.
+            repo.sign("bob", kind, &["a/one.rs"]);
+            assert_eq!(repo.cli(&["check"]).0, 1);
+
+            repo.sign("alice", kind, &["a/one.rs"]);
+            let (code, said) = repo.cli(&["check"]);
+            assert_eq!(code, 0, "{said}");
+            let waived = said.contains("waived   a/one.rs  (removed; alice");
+            assert_eq!(waived, kind == Kind::Waive, "{said}");
+        });
+    }
+}
+
+#[test]
+fn undoing_an_unsigned_removal_needs_nothing() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.commit("undo");
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
+fn a_file_that_returns_after_a_signed_removal_needs_review() {
+    for kind in [Kind::Audit, Kind::Waive] {
+        let repo = Fixture::audited("sha256");
+        repo.git(&["rm", "-q", "a/one.rs"]);
+        repo.commit("delete");
+        repo.sign("alice", kind, &["a/one.rs"]);
+        assert_eq!(repo.waiting(), [""; 0]);
+
+        repo.write("a/one.rs", "fn one() {}\n");
+        repo.commit("bring it back as it was");
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        let said = screen(&mut app);
+        assert!(said.contains("Same content as the last audit"), "{said}");
+        repo.sign_all("alice");
+        assert_eq!(repo.waiting(), [""; 0]);
+
+        // The earlier removal does not cover a later one.
+        repo.git(&["rm", "-q", "a/one.rs"]);
+        repo.commit("delete again");
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+    }
+}
+
+#[test]
+fn removing_a_file_that_was_only_waived_blocks() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/three.rs", "fn three() {}\n");
+    repo.commit("add");
+    repo.sign("alice", Kind::Waive, &["a/three.rs"]);
+    repo.git(&["rm", "-q", "a/three.rs"]);
+    repo.commit("delete");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.contains("removed  a/three.rs  (never audited)"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_removal_under_warn_is_reported_and_never_blocks() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["rm", "-q", "a/Cargo.toml"]);
+    repo.commit("delete");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("warning  a/Cargo.toml  (removed, last audited"),
+        "{said}"
+    );
+}
+
+#[test]
+fn taking_a_removed_file_out_of_its_scope_needs_a_signature() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.write(CONFIG, &format!("{SCOPE}ignore = ['a/one.rs']\n"));
+    repo.commit("delete and ignore");
+    assert_eq!(repo.waiting(), [CONFIG]);
+    assert_eq!(repo.cli(&["check"]).0, 1);
 }
 
 #[test]
@@ -368,7 +475,7 @@ fn a_second_first_signature_is_an_error() {
         .iter()
         .find(|file| file.entry.path == SIGNERS)
         .unwrap();
-    let body = Body::new(Kind::Audit, None, vec![report.pin(file)]);
+    let body = report.body(Kind::Audit, None, &[file]);
     record::sign(&repo.repo(), &repo.key("bob"), &body, |_| true).unwrap();
     assert!(repo.try_report().is_err());
     assert_eq!(repo.cli(&["check"]).0, 2);
@@ -445,6 +552,17 @@ fn notice_speaks_only_when_audited_code_changes() {
     repo.write("b/other.rs", "// again\n");
     repo.commit("unrelated");
     assert_eq!(repo.cli(&["notice"]), (0, String::new()));
+
+    repo.git(&["rm", "-q", "a/two.rs"]);
+    repo.commit("delete");
+    let said = repo.cli(&["notice"]).1;
+    assert!(
+        said.contains("a/two.rs") && !said.contains("a/one.rs"),
+        "{said}"
+    );
+    repo.write("b/other.rs", "// and again\n");
+    repo.commit("unrelated");
+    assert_eq!(repo.cli(&["notice"]), (0, String::new()));
 }
 
 #[test]
@@ -508,6 +626,27 @@ fn the_tui_walks_the_waiting_files_and_shows_their_diff() {
     );
     assert_eq!(press(&mut app, "q"), Flow::Stay);
     assert_eq!(press(&mut app, "n"), Flow::Stay);
+    assert_eq!(press(&mut app, "s"), Flow::Sign);
+}
+
+#[test]
+fn the_tui_shows_what_was_removed_and_marks_it() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let said = screen(&mut app);
+    for part in [
+        "● 1 to review",
+        "✗ one.rs",
+        "a/one.rs  mode 100644  removed",
+        "fn one() {}",
+        "removed since the audit of",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    press(&mut app, "a");
+    assert!(screen(&mut app).contains("marked"));
     assert_eq!(press(&mut app, "s"), Flow::Sign);
 }
 

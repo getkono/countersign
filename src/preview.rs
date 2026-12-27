@@ -18,7 +18,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, StatefulWidget, Widget};
 
 use crate::audit::File;
-use crate::git::Repo;
+use crate::git::{Entry, Repo};
 
 static THEME: LazyLock<Theme> = LazyLock::new(Theme::dark);
 
@@ -55,6 +55,9 @@ impl Preview {
 
     pub fn load(repo: &Repo, file: &File) -> Self {
         let path = &file.entry.path;
+        if file.gone {
+            return Self::removed(repo, file);
+        }
         if file.entry.mode == "160000" {
             return Self::note(path, format!("Submodule at commit {}", file.entry.blob));
         }
@@ -85,7 +88,7 @@ impl Preview {
                 if old == new {
                     return Self::note(
                         path,
-                        "Same content as the last audit; only the file mode changed.",
+                        "Same content as the last audit. Its mode changed, or it was removed and is back.",
                     );
                 }
                 (
@@ -110,6 +113,37 @@ impl Preview {
         Self {
             title,
             body,
+            height: 0,
+        }
+    }
+
+    /// What was last recorded at a path that is gone, as lines taken out.
+    fn removed(repo: &Repo, file: &File) -> Self {
+        let Entry { path, mode, blob } = &file.entry;
+        let title = format!("{path}  mode {mode}  removed");
+        if mode == "160000" {
+            return Self::note(title, format!("Removed submodule at commit {blob}"));
+        }
+        let old = match repo.blob(blob) {
+            Ok(old) => old,
+            Err(err) => return Self::note(title, format!("{err:#}")),
+        };
+        if old.is_empty() {
+            return Self::note(title, "The removed file was empty.");
+        }
+        if old.contains(&0) {
+            let note = format!("Removed binary file, {} bytes. Blob {blob}", old.len());
+            return Self::note(title, note);
+        }
+        let old = visible(&String::from_utf8_lossy(&old));
+        Self {
+            title,
+            body: Body::Diff {
+                lines: diff(path, &old, ""),
+                rows: Vec::new(),
+                width: 0,
+                top: 0,
+            },
             height: 0,
         }
     }

@@ -98,16 +98,26 @@ fn print(report: &Report) {
             "changed"
         };
         match &file.state {
+            State::Changed { on, .. } if file.gone && file.tier == Tier::Warn => {
+                println!("  {label}  {path}  (removed, last audited {on})");
+            }
+            State::Changed { on, .. } if file.gone => {
+                println!("  removed  {path}  (last audited {on})");
+            }
             State::Changed { on, .. } => println!("  {label}  {path}  (last audited {on})"),
+            State::New if file.gone && file.tier == Tier::Warn => {
+                println!("  {label}  {path}  (removed, never audited)");
+            }
+            State::New if file.gone => println!("  removed  {path}  (never audited)"),
             State::New if file.tier == Tier::Locked => println!("  new      {path}"),
+            State::Waived { by, on, reason } if file.gone => {
+                println!("  waived   {path}  (removed; {by}, {on}: {reason})");
+            }
             State::Waived { by, on, reason } => {
                 println!("  waived   {path}  ({by}, {on}: {reason})");
             }
             _ => {}
         }
-    }
-    for path in &report.removed {
-        println!("  removed  {path}");
     }
     for refused in &report.refused {
         println!("  refused  {refused}");

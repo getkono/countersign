@@ -32,6 +32,15 @@ pub struct Pin {
     pub base: Option<String>,
 }
 
+/// A path the signer saw was gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Removal {
+    pub path: String,
+    /// The recorded blob that was there, as the signer was shown it.
+    pub base: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Body {
@@ -40,18 +49,21 @@ pub struct Body {
     pub created: jiff::Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(rename = "file")]
+    #[serde(rename = "file", default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Pin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<Removal>,
 }
 
 impl Body {
-    pub fn new(kind: Kind, reason: Option<String>, files: Vec<Pin>) -> Self {
+    pub fn new(kind: Kind, reason: Option<String>, files: Vec<Pin>, removed: Vec<Removal>) -> Self {
         Self {
             version: 1,
             kind,
             created: jiff::Timestamp::now(),
             reason,
             files,
+            removed,
         }
     }
 }
