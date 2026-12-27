@@ -11,10 +11,10 @@ use karet_syntax::LayeredHighlighter;
 use karet_text::TextBuffer;
 use karet_theme::Theme;
 use karet_treesitter::{LayeredParser, language_id_from_path};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, StatefulWidget, Widget};
 
 use crate::audit::File;
@@ -209,23 +209,28 @@ impl Preview {
 /// Break `line` into rows of at most `width` cells, keeping its colors.
 ///
 /// Rows after the first start at column `text`, so what the line says cannot pass for the numbers and
-/// marker of another. In a pane too narrow for that they keep two cells, enough for any character.
+/// marker of another. In a pane too narrow for that they keep three cells, enough for any character. A
+/// cluster of characters too wide for a row is broken too, as the screen would drop all of it.
 fn wrap(line: &Line<'static>, text: usize, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width);
-    let indent = text.min(width.saturating_sub(2));
+    let indent = text.min(width.saturating_sub(3));
     let mut start = 0;
     let mut rows = vec![Vec::new()];
     let mut used = 0;
-    for grapheme in line.styled_graphemes(Style::default()) {
-        let span = Span::styled(grapheme.symbol.to_owned(), grapheme.style);
-        if used + span.width() > width && used > start {
-            start = indent;
-            rows.push(vec![Span::raw(" ".repeat(indent))]);
-            used = indent;
-        }
-        used += span.width();
-        if let Some(row) = rows.last_mut() {
-            row.push(span);
+    // The screen's own measure, but it counts in 16 bits and a cluster has no limit.
+    let cells = |text: &str| Span::raw(text).width().max(text.cell_width().into());
+    for StyledGrapheme { symbol, style } in line.styled_graphemes(Style::default()) {
+        let too_wide = cells(symbol) > width - indent;
+        for part in symbol.split_inclusive(|_| too_wide) {
+            if used + cells(part) > width && used > start {
+                start = indent;
+                rows.push(vec![Span::raw(" ".repeat(indent))]);
+                used = indent;
+            }
+            used += cells(part);
+            if let Some(row) = rows.last_mut() {
+                row.push(Span::styled(part.to_owned(), style));
+            }
         }
     }
     rows.into_iter()
@@ -627,7 +632,7 @@ mod tests {
             assert_eq!(line.to_string()[column..], forged);
             for width in 2..100 {
                 let rows = wrap(line, *text, width);
-                let indent = column.min(usize::from(width) - 2);
+                let indent = column.min(usize::from(width).saturating_sub(3));
                 let mut whole = rows[0].to_string();
                 for row in &rows[1..] {
                     let row = row.to_string();
@@ -636,6 +641,37 @@ mod tests {
                 }
                 assert_eq!(whole, line.to_string(), "{width}");
                 assert!(rows.iter().all(|row| row.width() <= width.into()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_pane_shows_every_character() {
+        let widest = ('\0'..=char::MAX)
+            .filter(|c| *c != '\n' && visible(c.to_string()).starts_with(*c))
+            .map(|c| c.to_string().cell_width())
+            .max();
+        assert_eq!(widest, Some(3));
+        // All but the last are one cluster. The third is 65,536 cells wide, which is 0 in 16 bits.
+        for text in [
+            "\u{1100}가".to_owned(),
+            "\u{1100}".repeat(24) + "가",
+            "\u{1100}".repeat(32_768),
+            format!("ｶ{}", "ﾞ".repeat(30)),
+            "\u{17d8}ｶﾞｶﾞ行a".to_owned(),
+        ] {
+            for width in [3, 4, 13, 14, 15, 60] {
+                let lines = diff("a.txt", "", &format!("{text}\n"));
+                let rows: Vec<_> = lines
+                    .iter()
+                    .flat_map(|(text, line)| wrap(line, *text, width))
+                    .collect();
+                let area = Rect::new(0, 0, width, rows.len() as u16);
+                let mut buf = Buffer::empty(area);
+                Paragraph::new(rows).render(area, &mut buf);
+                let shown: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+                let shown = shown.replace(' ', "");
+                assert!(shown.ends_with(&text), "{width}: {:.60}", text);
             }
         }
     }
