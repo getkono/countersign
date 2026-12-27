@@ -1574,6 +1574,43 @@ fn a_path_the_terminal_would_hide_is_shown_and_signed_as_it_is() {
     assert!(said.contains(title), "{said}");
 }
 
+/// The titles over a note, where there is no text to show.
+#[test]
+fn a_path_the_terminal_would_hide_is_shown_over_a_note() {
+    let path = "a/a\u{200b}";
+    let check = |app: &mut App, title: &str, note: &str| {
+        let said = screen(app);
+        for part in [&format!(" a/a⟨U+200B⟩{title} "), note] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    };
+    let open = |repo: &Fixture| App::new(repo.repo(), repo.report(), "HEAD");
+
+    let repo = Fixture::audited("sha1");
+    let link = format!("160000,{},{path}", "1".repeat(40));
+    repo.git(&["update-index", "--add", "--cacheinfo", &link]);
+    repo.git(&["commit", "-q", "-m", "link"]);
+    check(&mut open(&repo), "", "Submodule at commit");
+
+    let repo = Fixture::audited("sha256");
+    repo.write(path, "a\0b");
+    repo.commit("add");
+    check(&mut open(&repo), "", "Binary file, 3 bytes.");
+    repo.sign_all("alice");
+    repo.git(&["update-index", "--chmod=+x", path]);
+    repo.git(&["commit", "-q", "-m", "mode"]);
+    let same = "Same content as the last audit.";
+    check(&mut open(&repo), "  mode 100755", same);
+
+    // Its content goes missing once the review is open.
+    let mut app = open(&repo);
+    let blob = blob_of(&repo, path);
+    let (folder, name) = blob.split_at(2);
+    let object = repo.root().join(".git/objects").join(folder).join(name);
+    fs::remove_file(object).unwrap();
+    check(&mut app, "", "is not in this clone");
+}
+
 #[test]
 fn only_a_mode_change_is_called_the_same_content() {
     for content in ["fn one() {}\n", "a\0b"] {
