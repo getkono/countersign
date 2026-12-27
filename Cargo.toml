@@ -11,6 +11,17 @@ keywords = ["audit", "review", "release", "ssh", "tui"]
 categories = ["command-line-utilities", "development-tools"]
 include = ["/src", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+globset = "0.4"
+jiff = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
 [lints.rust]
 unsafe_code = "forbid"
 

@@ -1,0 +1,170 @@
+//! `.countersign/config.toml` and `.countersign/signers`.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, bail};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::Deserialize;
+
+pub const CONFIG: &str = ".countersign/config.toml";
+pub const SIGNERS: &str = ".countersign/signers";
+pub const RECORDS: &str = ".countersign/records";
+
+pub const STARTER: &str = r#"# What a person must have read before a release. Changes here need a signature too.
+
+# The branch `countersign` opens for review.
+base = "origin/master"
+
+# Reported when they change, but never block a release.
+warn = []
+
+# [scope.core]
+# paths = ["crates/core/**"]
+# ignore = ["**/CHANGELOG.md"]
+"#;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    #[serde(default = "default_base")]
+    base: String,
+    #[serde(default)]
+    warn: Vec<String>,
+    #[serde(default)]
+    scope: BTreeMap<String, RawScope>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScope {
+    paths: Vec<String>,
+    #[serde(default)]
+    ignore: Vec<String>,
+}
+
+fn default_base() -> String {
+    "origin/master".to_owned()
+}
+
+pub struct Scope {
+    pub name: String,
+    paths: GlobSet,
+    ignore: GlobSet,
+}
+
+pub struct Config {
+    pub base: String,
+    pub scopes: Vec<Scope>,
+    warn: GlobSet,
+}
+
+/// How much a file matters to a release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    Locked,
+    Warn,
+    Outside,
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Self> {
+        let raw: Raw = toml::from_str(text).with_context(|| format!("invalid {CONFIG}"))?;
+        let scopes = raw
+            .scope
+            .into_iter()
+            .map(|(name, scope)| {
+                Ok(Scope {
+                    name,
+                    paths: globs(&scope.paths)?,
+                    ignore: globs(&scope.ignore)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            base: raw.base,
+            scopes,
+            warn: globs(&raw.warn)?,
+        })
+    }
+
+    pub fn tier(&self, path: &str) -> Tier {
+        if path == CONFIG || path == SIGNERS {
+            Tier::Locked
+        } else if self.warn.is_match(path) {
+            Tier::Warn
+        } else if self.scopes.iter().any(|scope| scope.contains(path)) {
+            Tier::Locked
+        } else {
+            Tier::Outside
+        }
+    }
+}
+
+impl Scope {
+    pub fn contains(&self, path: &str) -> bool {
+        self.paths.is_match(path) && !self.ignore.is_match(path)
+    }
+}
+
+fn globs(patterns: &[String]) -> Result<GlobSet> {
+    let mut set = GlobSetBuilder::new();
+    for pattern in patterns {
+        set.add(
+            GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .with_context(|| format!("invalid pattern in {CONFIG}"))?,
+        );
+    }
+    Ok(set.build()?)
+}
+
+/// Key fingerprint to the name beside it.
+pub type Signers = BTreeMap<String, String>;
+
+pub fn parse_signers(text: &str) -> Result<Signers> {
+    let mut signers = Signers::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, name) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if !key.starts_with("SHA256:") {
+            bail!("{SIGNERS}: expected `SHA256:<fingerprint>  <name>`, found `{line}`");
+        }
+        signers.insert(key.to_owned(), name.trim().to_owned());
+    }
+    Ok(signers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiers() {
+        let config = Config::parse(
+            "warn = ['**/Cargo.toml']\n[scope.a]\npaths = ['a/**']\nignore = ['a/*.md']",
+        )
+        .unwrap();
+        assert_eq!(config.tier("a/src/new.rs"), Tier::Locked);
+        assert_eq!(config.tier("a/README.md"), Tier::Outside);
+        assert_eq!(config.tier("a/docs/README.md"), Tier::Locked);
+        assert_eq!(config.tier("a/Cargo.toml"), Tier::Warn);
+        assert_eq!(config.tier("b/src/lib.rs"), Tier::Outside);
+        assert_eq!(config.tier(SIGNERS), Tier::Locked);
+    }
+
+    #[test]
+    fn starter_parses_and_typos_do_not() {
+        assert!(Config::parse(STARTER).is_ok());
+        assert!(Config::parse("[scope.a]\npath = ['a/**']").is_err());
+    }
+
+    #[test]
+    fn signers_ignore_comments_and_refuse_whole_keys() {
+        let signers = parse_signers("# who\nSHA256:abc  octocat\n\n").unwrap();
+        assert_eq!(signers["SHA256:abc"], "octocat");
+        assert!(parse_signers("ssh-ed25519 AAAA octocat").is_err());
+    }
+}

@@ -1,0 +1,4 @@
+//! Internals of the `countersign` binary, split out so tests can reach them. No API promise.
+
+pub mod config;
+pub mod git;
