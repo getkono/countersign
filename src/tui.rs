@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use crate::audit::{self, File, Report, State};
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
 use crate::git::Repo;
-use crate::preview::{Preview, visible_path};
+use crate::preview::{Preview, visible_path, wrap};
 use crate::record::{self, Body, Kind};
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
@@ -476,7 +476,14 @@ impl App {
                 Constraint::Length(right.width() as u16 + 1),
             ])
             .areas(area);
-            frame.render_widget(left, name);
+            // A name too long for its row says so. The preview has all of it.
+            if wrap(&left, 0, name.width).len() > 1 {
+                let mut cut = wrap(&left, 0, name.width.saturating_sub(1)).swap_remove(0);
+                cut.push_span("…".fg(MUTED));
+                frame.render_widget(cut, name);
+            } else {
+                frame.render_widget(left, name);
+            }
             frame.render_widget(right, count);
             if *index == self.selected {
                 let style = Style::new().bg(SELECTED).add_modifier(Modifier::BOLD);
@@ -554,10 +561,24 @@ impl App {
         let Some(preview) = &mut self.preview else {
             return;
         };
-        let block = pane(format!(" {} ", preview.title), MUTED);
+        let rows = title_rows(&preview.title, area);
+        let title = if rows.is_empty() {
+            format!(" {} ", preview.title)
+        } else {
+            String::new()
+        };
+        let block = pane(title, MUTED);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        preview.render(inner, frame.buffer_mut());
+        let [head, rule, body] = Layout::vertical([
+            Constraint::Length(rows.len() as u16),
+            Constraint::Length(u16::from(!rows.is_empty())),
+            Constraint::Fill(1),
+        ])
+        .areas(inner);
+        frame.render_widget(Paragraph::new(rows), head);
+        frame.render_widget("─".repeat(rule.width.into()).fg(MUTED), rule);
+        preview.render(body, frame.buffer_mut());
     }
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
@@ -628,6 +649,22 @@ impl App {
         };
         frame.render_widget(line, area);
     }
+}
+
+/// The title of the preview in rows of its own, or none when the border of `area` has room for it.
+///
+/// They take half of the pane at most, or three rows. Past that a row of `…` stands for the middle.
+fn title_rows(title: &str, area: Rect) -> Vec<Line<'static>> {
+    let width = area.width.saturating_sub(2);
+    if wrap(&Line::from(format!(" {title} ")), 0, width).len() == 1 {
+        return Vec::new();
+    }
+    let mut rows = wrap(&Line::from(title), 0, width);
+    let most = usize::from(area.height.saturating_sub(2) / 2).max(3);
+    if rows.len() > most {
+        rows.splice(most - 2..rows.len() - 1, [Line::from("…".fg(MUTED))]);
+    }
+    rows
 }
 
 fn pane(title: String, color: Color) -> Block<'static> {

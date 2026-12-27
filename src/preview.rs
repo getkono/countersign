@@ -212,7 +212,7 @@ impl Preview {
 /// Rows after the first start at column `text`, so what the line says cannot pass for the numbers and
 /// marker of another. In a pane too narrow for that they keep three cells, enough for any character. A
 /// cluster of characters too wide for a row is broken too, as the screen would drop all of it.
-fn wrap(line: &Line<'static>, text: usize, width: u16) -> Vec<Line<'static>> {
+pub fn wrap(line: &Line<'_>, text: usize, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width);
     let indent = text.min(width.saturating_sub(3));
     let mut start = 0;

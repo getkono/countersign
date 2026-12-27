@@ -1205,7 +1205,11 @@ fn press(app: &mut App, keys: &str) -> Flow {
 }
 
 fn screen(app: &mut App) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    screen_at(app, 110)
+}
+
+fn screen_at(app: &mut App, width: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();
     terminal.backend().to_string()
 }
@@ -1609,6 +1613,70 @@ fn a_path_the_terminal_would_hide_is_shown_over_a_note() {
     let object = repo.root().join(".git/objects").join(folder).join(name);
     fs::remove_file(object).unwrap();
     check(&mut app, "", "is not in this clone");
+}
+
+/// The rows inside the preview, on a screen 80 columns wide.
+fn preview_rows(said: &str) -> Vec<String> {
+    let rows = said.lines().skip(2).take(20);
+    rows.map(|row| {
+        let row = row.trim_matches('"').chars().skip(31).take(48);
+        row.collect::<String>().trim_end().to_owned()
+    })
+    .collect()
+}
+
+#[test]
+fn a_path_too_long_for_the_screen_is_wrapped_and_its_name_marked_as_cut() {
+    let folder = "a/deeper/folder/inside";
+    let twin = format!("{folder}/one_name_of_a_usual_length.rs");
+    let path = format!("{folder}/one_name_of_a_usual_length\u{200b}.rs");
+    let repo = Fixture::audited("sha256");
+    repo.write(&twin, "fn one() {}\n");
+    repo.write(&path, "fn one() {}\n");
+    repo.commit("add");
+    for path in [&twin, &path] {
+        repo.git(&["update-index", "--chmod=+x", path]);
+    }
+    repo.git(&["commit", "-q", "-m", "mode"]);
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let mut titles = Vec::new();
+    for _ in 0..2 {
+        let said = screen_at(&mut app, 80);
+        assert_eq!(said.matches("◆ one_name_of_a_u").count(), 2, "{said}");
+        assert_eq!(said.matches('…').count(), 2, "{said}");
+        assert!(said.contains("fn one() {}"), "{said}");
+        let rows = preview_rows(&said);
+        let title = rows.iter().take_while(|row| !row.starts_with('─'));
+        titles.push(title.map(String::as_str).collect::<String>());
+        press(&mut app, "n");
+    }
+    titles.sort();
+    let whole = format!("{folder}/one_name_of_a_usual_length⟨U+200B⟩.rs  mode 100755");
+    assert_eq!(titles, [format!("{twin}  mode 100755"), whole.clone()]);
+
+    // With room for both, neither is cut.
+    press(&mut app, "G");
+    let said = screen_at(&mut app, 200);
+    assert!(said.contains("◆ one_name_of_a_usual_length⟨U+200B⟩.rs "));
+    assert!(!said.contains('…'), "{said}");
+}
+
+#[test]
+fn a_path_longer_than_the_preview_leaves_room_for_the_file() {
+    let path = format!("a/{}one.rs", "\u{200b}".repeat(60));
+    let repo = Fixture::audited("sha256");
+    repo.write(&path, "fn one() {}\n");
+    repo.commit("add");
+    repo.git(&["update-index", "--chmod=+x", &path]);
+    repo.git(&["commit", "-q", "-m", "mode"]);
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let said = screen_at(&mut app, 80);
+    let rows = preview_rows(&said);
+    assert!(rows[0].starts_with("a/⟨U+200B⟩"), "{said}");
+    assert_eq!(rows[8], "…", "{said}");
+    assert!(rows[9].ends_with("mode 100755"), "{said}");
+    assert!(rows[10].starts_with('─'), "{said}");
+    assert!(rows[11].contains("fn one() {}"), "{said}");
 }
 
 #[test]
