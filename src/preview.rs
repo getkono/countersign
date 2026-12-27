@@ -537,8 +537,12 @@ mod tests {
     }
 
     #[test]
-    fn go_and_sql_are_highlighted() {
+    fn files_are_highlighted_by_their_path() {
         for (path, text) in [
+            ("Containerfile", "FROM scratch\n"),
+            ("Dockerfile", "FROM scratch\n"),
+            ("index.html", "<p class=\"a\">b</p>\n"),
+            ("style.css", "p { color: red; }\n"),
             ("main.go", "package main\n\nfunc main() {}\n"),
             ("schema.sql", "SELECT id FROM users;\n"),
         ] {
@@ -549,12 +553,15 @@ mod tests {
     #[test]
     fn tokens_stay_inside_their_lines() {
         let text = "/* a\n b */\nfn main() {}\n";
-        for (line, row) in text.lines().zip(tokens("a.rs", text)) {
-            assert!(!row.is_empty());
-            assert!(
-                row.iter()
-                    .all(|span| span.start <= span.end && span.end <= line.len())
-            );
+        let html = "<style>\np { color: red; }\n</style>\n<script>\nlet a = 1;\n</script>\n";
+        for (path, text) in [("a.rs", text), ("a.html", html)] {
+            for (line, row) in text.lines().zip(tokens(path, text)) {
+                assert!(!row.is_empty(), "{line}");
+                assert!(
+                    row.iter()
+                        .all(|span| span.start <= span.end && span.end <= line.len())
+                );
+            }
         }
     }
 }
