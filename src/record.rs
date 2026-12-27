@@ -1,0 +1,199 @@
+//! Signed records: one TOML file per review, with an SSH signature beside it.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::config::RECORDS;
+use crate::git::Repo;
+
+/// Keeps a signature made for anything else from counting here.
+const NAMESPACE: &str = "countersign";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Audit,
+    Waive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pin {
+    pub path: String,
+    pub mode: String,
+    pub blob: String,
+    /// The audited blob this was compared with, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Body {
+    pub version: u32,
+    pub kind: Kind,
+    pub created: jiff::Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(rename = "file")]
+    pub files: Vec<Pin>,
+}
+
+impl Body {
+    pub fn new(kind: Kind, reason: Option<String>, files: Vec<Pin>) -> Self {
+        Self {
+            version: 1,
+            kind,
+            created: jiff::Timestamp::now(),
+            reason,
+            files,
+        }
+    }
+}
+
+/// A record whose signature is valid. Whether its key is allowed is decided later.
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub id: String,
+    pub key: String,
+    pub body: Body,
+}
+
+/// Every validly signed record, oldest first, and a line for each one refused.
+pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
+    let dir = repo.root.join(RECORDS);
+    let (mut records, mut refused) = (Vec::new(), Vec::new());
+    if !dir.is_dir() {
+        return Ok((records, refused));
+    }
+    for file in fs::read_dir(&dir)? {
+        let path = file?.path();
+        if path.extension().is_none_or(|ext| ext != "toml") {
+            continue;
+        }
+        let id = path.file_stem().unwrap_or_default().to_string_lossy();
+        let bytes = fs::read(&path)?;
+        let Some(key) = verify(&bytes, &path.with_extension("toml.sig"))? else {
+            refused.push(format!("record {id}: missing or invalid signature"));
+            continue;
+        };
+        match std::str::from_utf8(&bytes)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| Ok(toml::from_str::<Body>(text)?))
+        {
+            Ok(body) if body.version == 1 => records.push(Record {
+                id: id.into_owned(),
+                key,
+                body,
+            }),
+            Ok(body) => bail!(
+                "record {id} is format {}; this countersign is too old to read it",
+                body.version
+            ),
+            Err(err) => refused.push(format!("record {id}: {err}")),
+        }
+    }
+    records.sort_by(|a, b| (a.body.created, &a.id).cmp(&(b.body.created, &b.id)));
+    Ok((records, refused))
+}
+
+/// Write `body` and sign it with `key`. Returns the record's id.
+///
+/// `ssh-keygen` may ask for a passphrase or a touch, so the terminal must be in its normal state.
+pub fn sign(
+    repo: &Repo,
+    key: &Path,
+    body: &Body,
+    allowed: impl Fn(&str) -> bool,
+) -> Result<String> {
+    let dir = repo.root.join(RECORDS);
+    fs::create_dir_all(&dir)?;
+    let text = toml::to_string(body)?;
+    let digest = fnv(text.as_bytes());
+    let id = format!("{}-{digest:016x}", body.created.strftime("%Y%m%dT%H%M%SZ"));
+    let path = dir.join(format!("{id}.toml"));
+    let sig = dir.join(format!("{id}.toml.sig"));
+    fs::write(&path, &text)?;
+
+    let signed = Command::new("ssh-keygen")
+        .args(["-q", "-Y", "sign", "-n", NAMESPACE, "-f"])
+        .arg(key)
+        .arg(&path)
+        .status()
+        .context("could not run ssh-keygen")
+        .and_then(|status| {
+            if !status.success() {
+                bail!("ssh-keygen did not sign the record");
+            }
+            match verify(text.as_bytes(), &sig)? {
+                Some(key) if allowed(&key) => Ok(()),
+                Some(key) => bail!("{key} is not in {}", crate::config::SIGNERS),
+                None => bail!("ssh-keygen wrote a signature that does not verify"),
+            }
+        });
+    if let Err(err) = signed {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&sig);
+        return Err(err);
+    }
+    Ok(id)
+}
+
+/// The fingerprint that signed `bytes`, or `None` when the signature is missing or wrong.
+fn verify(bytes: &[u8], sig: &Path) -> Result<Option<String>> {
+    if !sig.is_file() {
+        return Ok(None);
+    }
+    let mut child = Command::new("ssh-keygen")
+        .args(["-Y", "check-novalidate", "-n", NAMESPACE, "-s"])
+        .arg(sig)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("could not run ssh-keygen")?;
+    // A malformed signature makes ssh-keygen exit before it reads the message.
+    let _ = child.stdin.take().context("no stdin")?.write_all(bytes);
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let said = String::from_utf8_lossy(&out.stdout);
+    let key = said
+        .trim()
+        .rsplit(' ')
+        .next()
+        .filter(|key| said.starts_with("Good ") && key.starts_with("SHA256:"))
+        .with_context(|| format!("unexpected ssh-keygen output: {}", said.trim()))?;
+    Ok(Some(key.to_owned()))
+}
+
+/// The fingerprint of a key file, public or private.
+pub fn fingerprint(key: &Path) -> Result<String> {
+    let out = Command::new("ssh-keygen")
+        .args(["-l", "-E", "sha256", "-f"])
+        .arg(key)
+        .output()
+        .context("could not run ssh-keygen")?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    match said.split(' ').nth(1) {
+        Some(key) if out.status.success() && key.starts_with("SHA256:") => Ok(key.to_owned()),
+        _ => bail!(
+            "{} is not an SSH key: {}",
+            key.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// FNV-1a. Only keeps two file names apart; the signature is what protects a record.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
