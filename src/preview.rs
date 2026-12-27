@@ -258,19 +258,43 @@ fn is_stand_in(c: char) -> bool {
     matches!(c, '⟨' | '⇥' | '␍')
 }
 
-/// Control characters, and the invisible and direction-changing ones behind "Trojan Source".
+/// Whether a terminal would show nothing for `c`, a blank, or no shape of its own.
 fn is_hidden(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_control();
+    }
     c.is_control()
         || matches!(c,
+            // Default_Ignorable_Code_Point, which has the "Trojan Source" characters in it.
             '\u{ad}'
+            | '\u{34f}'
             | '\u{61c}'
-            | '\u{180e}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
+            | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
-            | '\u{e0000}'..='\u{e0fff}')
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+            // Letters and symbols that are blank.
+            | '\u{2800}'
+            | '\u{fffc}'
+            | '\u{13441}'..='\u{13442}'
+            | '\u{1d159}'
+            // Private use: whatever the font makes of it, often nothing.
+            | '\u{e000}'..='\u{f8ff}'
+            | '\u{f0000}'..='\u{10ffff}')
+        // Every space and line separator but the ASCII ones.
+        || c.is_whitespace()
+        // What takes no cell is dropped on the way to the screen, unless it joins what is before it.
+        || Span::raw(c.encode_utf8(&mut [0; 4]) as &str).width() == 0
 }
 
 fn highlight(path: &str, text: &str) -> Highlights {
@@ -355,6 +379,29 @@ mod tests {
         );
         assert_eq!(visible("\tx\r\n"), "⇥   x␍\n");
         assert_eq!(visible("naïve 行数\n"), "naïve 行数\n");
+    }
+
+    #[test]
+    fn blank_characters_are_spelled_out() {
+        let blank = "\u{a0}\u{115f}\u{1160}\u{2003}\u{2800}\u{3000}\u{3164}\u{ffa0}\u{e000}";
+        for c in blank.chars() {
+            assert_eq!(
+                visible(format!("a{c}b\n")),
+                format!("a⟨U+{:04X}⟩b\n", c as u32)
+            );
+        }
+        // Composed and not, the same letter to look at.
+        assert_eq!(visible("\u{e9} e\u{301}\n"), "\u{e9} e⟨U+0301⟩\n");
+    }
+
+    #[test]
+    fn every_character_takes_room_on_screen() {
+        for c in ('\0'..=char::MAX).filter(|c| *c != '\n') {
+            let shown = visible(format!("{c}\n"));
+            let shown = shown.trim_end_matches('\n');
+            assert!(Span::raw(shown).width() > 0, "{c:?}");
+            assert!(c == ' ' || !shown.trim().is_empty(), "{c:?}");
+        }
     }
 
     #[test]

@@ -1474,9 +1474,15 @@ fn screen_after(old: &[u8], new: &[u8]) -> String {
 
 #[test]
 fn a_change_the_terminal_would_hide_is_shown() {
-    let cases: [(&[u8], &[u8], &str, &str); 3] = [
+    let cases: [(&[u8], &[u8], &str, &str); 4] = [
         (b"x\xff\n", b"x\xfe\n", "-x⟨FF⟩", "+x⟨FE⟩"),
         (b"\tx\n", "⇥   x\n".as_bytes(), "-⇥   x", "+⟨U+21E5⟩   x"),
+        (
+            b"let x\n",
+            "let x\u{3164}\n".as_bytes(),
+            "-let x ",
+            "+let x⟨U+3164⟩",
+        ),
         (b"x\n", b"x", "-x ", "+x⟨no newline⟩"),
     ];
     for (old, new, removed, added) in cases {
