@@ -1,6 +1,6 @@
 //! Decides what each file's state is. Commits are never consulted, only content.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 
@@ -202,43 +202,36 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
 
     let (records, broken) = record::load(repo)?;
     let trust = trust(repo, &records, signers_entry.as_ref())?;
-    let (records, unknown): (Vec<_>, Vec<_>) = records
-        .into_iter()
-        .partition(|record| trust.approved.is_some() && trust.signers.contains_key(&record.key));
-    let refused = unknown
-        .iter()
-        .map(|record| format!("record {}: {} may not sign", record.id, record.key))
-        .collect();
+    let mut refused = Vec::new();
 
-    // Dropping a key ends what it approved, not the fact that its files were there. The last
-    // content recorded by a key that may sign wins over any other.
-    let named: BTreeMap<&str, &Pin> = unknown
-        .iter()
-        .chain(&records)
-        .flat_map(|record| &record.body.files)
-        .map(|pin| (pin.path.as_str(), pin))
-        .collect();
-
-    let mut history: HashMap<&str, Vec<Said>> = HashMap::new();
+    // Dropping a key ends what it approved, not the fact that a file was there, or gone, when it
+    // signed. So every record stays in the history, and only some of them can approve.
+    let mut history: BTreeMap<&str, Vec<Said>> = BTreeMap::new();
     for record in &records {
+        let counts = trust.approved.is_some() && trust.signers.contains_key(&record.key);
+        if !counts {
+            refused.push(format!("record {}: {} may not sign", record.id, record.key));
+        }
+        let mut say = |path, pin| {
+            history.entry(path).or_default().push(Said {
+                record,
+                pin,
+                counts,
+            });
+        };
         for pin in &record.body.files {
-            let said = history.entry(&pin.path).or_default();
-            said.push((record, Some(pin)));
+            say(&pin.path, Some(pin));
         }
         for removal in &record.body.removed {
-            let said = history.entry(&removal.path).or_default();
-            said.push((record, None));
+            say(&removal.path, None);
         }
     }
 
     let paths: BTreeSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
-    let gone: Vec<File> = named
-        .into_iter()
-        .filter(|(path, _)| !paths.contains(path) && !path.starts_with(".countersign/"))
-        .filter_map(|(path, pin)| {
-            let known = history.get(path).map_or(&[][..], Vec::as_slice);
-            gone(pin, known, config.tier(path), &trust)
-        })
+    let gone: Vec<File> = history
+        .iter()
+        .filter(|(path, _)| !paths.contains(*path) && !path.starts_with(".countersign/"))
+        .filter_map(|(path, known)| gone(known, config.tier(path), &trust))
         .collect();
 
     // What a broken record names cannot be believed, so a removed file may be hidden in it.
@@ -275,12 +268,11 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
                 },
                 // Only the newest approval counts, so going back to an older config, which may
                 // lock less, needs a signature again.
-                CONFIG => state(
-                    Some(&entry),
-                    &standing[standing.len().saturating_sub(1)..],
-                    known,
-                    &trust,
-                ),
+                CONFIG => {
+                    let newest = standing.iter().rposition(|said| said.counts);
+                    let newest = &standing[newest.unwrap_or(standing.len())..];
+                    state(Some(&entry), newest, known, &trust)
+                }
                 _ => state(Some(&entry), standing, known, &trust),
             };
             File {
@@ -304,14 +296,20 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
     })
 }
 
-/// One thing a record says about a path: what was there, or `None` when it was gone.
-type Said<'a> = (&'a Record, Option<&'a Pin>);
+/// One thing a record says about a path.
+struct Said<'a> {
+    record: &'a Record,
+    /// What was there, or `None` when it was gone.
+    pin: Option<&'a Pin>,
+    /// Whether its key may sign. If not, it can end an approval but never be one.
+    counts: bool,
+}
 
-/// What still counts of `all`, oldest first, for a path that is there or `gone`.
+/// What is not over yet of `all`, oldest first, for a path that is there or `gone`.
 ///
 /// A removal ends every approval of the content before it, and content ends every removal.
 fn standing<'a, 'b>(all: &'b [Said<'a>], gone: bool) -> &'b [Said<'a>] {
-    let ended = all.iter().rposition(|(_, pin)| pin.is_none() != gone);
+    let ended = all.iter().rposition(|said| said.pin.is_none() != gone);
     &all[ended.map_or(0, |index| index + 1)..]
 }
 
@@ -319,13 +317,29 @@ fn standing<'a, 'b>(all: &'b [Said<'a>], gone: bool) -> &'b [Said<'a>] {
 fn last_audited<'a>(all: &[Said<'a>]) -> Option<(&'a Record, &'a Pin)> {
     all.iter()
         .rev()
-        .filter(|(record, _)| record.body.kind == Kind::Audit)
-        .find_map(|(record, pin)| Some((*record, (*pin)?)))
+        .filter(|said| said.counts && said.record.body.kind == Kind::Audit)
+        .find_map(|said| Some((said.record, said.pin?)))
 }
 
-/// A path with no file where `pin` was last recorded, or `None` when nobody has to know about it
-/// any more.
-fn gone(pin: &Pin, all: &[Said], tier: Tier, trust: &Trust) -> Option<File> {
+/// The last content recorded at a path, preferring what a key that may sign recorded.
+///
+/// Content from before a removal that counts was reviewed as removed, so anything later wins.
+fn last_there<'a>(all: &[Said<'a>]) -> Option<&'a Pin> {
+    let last = |all: &[Said<'a>]| {
+        let counted = all.iter().rev().filter(|said| said.counts);
+        let pin = counted.filter_map(|said| said.pin).next();
+        pin.or_else(|| all.iter().rev().find_map(|said| said.pin))
+    };
+    let removed = all
+        .iter()
+        .rposition(|said| said.counts && said.pin.is_none());
+    last(&all[removed.map_or(0, |index| index + 1)..]).or_else(|| last(all))
+}
+
+/// A path with no file where something was once recorded, or `None` when nobody has to know about
+/// it any more.
+fn gone(all: &[Said], tier: Tier, trust: &Trust) -> Option<File> {
+    let pin = last_there(all)?;
     let state = state(None, standing(all, true), all, trust);
     if tier == Tier::Outside || matches!(state, State::Audited { .. }) {
         return None;
@@ -345,22 +359,24 @@ fn gone(pin: &Pin, all: &[Said], tier: Tier, trust: &Trust) -> Option<File> {
 /// The state of a path that holds `entry`, or nothing, when only `current` can approve that.
 fn state(entry: Option<&Entry>, current: &[Said], all: &[Said], trust: &Trust) -> State {
     let covering = |kind| {
-        current.iter().rev().find(move |(record, pin)| {
-            record.body.kind == kind
-                && match (pin, entry) {
+        let covers = move |said: &&Said| {
+            said.counts
+                && said.record.body.kind == kind
+                && match (said.pin, entry) {
                     (Some(pin), Some(entry)) => pin.blob == entry.blob && pin.mode == entry.mode,
                     (None, None) => true,
                     _ => false,
                 }
-        })
+        };
+        current.iter().rev().find(covers).map(|said| said.record)
     };
-    if let Some((record, _)) = covering(Kind::Audit) {
+    if let Some(record) = covering(Kind::Audit) {
         return State::Audited {
             by: name(&trust.signers, &record.key),
             on: day(record),
         };
     }
-    if let Some((record, _)) = covering(Kind::Waive) {
+    if let Some(record) = covering(Kind::Waive) {
         return State::Waived {
             by: name(&trust.signers, &record.key),
             on: day(record),

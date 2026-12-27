@@ -76,7 +76,9 @@ conflict.
 - A change to `signers` counts only when signed by a key that was on the list before it. The first
   signature is trusted as it is.
 - Removing a key drops every audit it signed, removals included. A file that only a dropped key recorded
-  still counts as removed once it is gone. To rotate a key you still trust, leave its line in place.
+  still counts as removed once it is gone. What a key saw stays true after it is dropped: a file it
+  recorded ends any earlier removal, and a removal it recorded ends any earlier audit. To rotate a key
+  you still trust, leave its line in place.
 - A record that cannot be read, or whose signature is missing or wrong, blocks until it is restored or
   deleted: there is no telling which files it named.
 

@@ -318,6 +318,71 @@ fn a_removal_outlives_the_key_that_audited_the_file() {
     assert_eq!(repo.waiting(), ["a/one.rs"]);
 }
 
+/// Everything audited while both alice and bob may sign.
+fn shared() -> Fixture {
+    let repo = Fixture::audited("sha256");
+    repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("bob")));
+    repo.commit("add bob");
+    repo.sign_all("alice");
+    repo
+}
+
+fn drop_bob(repo: &Fixture) {
+    repo.write(SIGNERS, &repo.signer("alice"));
+    repo.commit("drop bob");
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+}
+
+#[test]
+fn an_old_removal_does_not_cover_a_file_a_dropped_key_saw_return() {
+    for removal in [Kind::Audit, Kind::Waive] {
+        for seen in [Kind::Audit, Kind::Waive] {
+            let repo = shared();
+            repo.git(&["rm", "-q", "a/one.rs"]);
+            repo.commit("delete");
+            repo.sign("alice", removal, &["a/one.rs"]);
+            repo.write("a/one.rs", "fn one() { returned() }\n");
+            repo.commit("bring it back");
+            repo.sign("bob", seen, &["a/one.rs"]);
+            repo.git(&["rm", "-q", "a/one.rs"]);
+            repo.commit("delete again");
+            assert_eq!(repo.waiting(), ["a/one.rs"]);
+
+            drop_bob(&repo);
+            let (code, said) = repo.cli(&["check"]);
+            assert_eq!(code, 1, "{said}");
+            assert!(said.contains("removed  a/one.rs"), "{said}");
+            let shown = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+            assert!(shown.contains("returned()"), "{shown}");
+
+            // What bob saw ends the removal but approves nothing.
+            repo.write("a/one.rs", "fn one() { returned() }\n");
+            repo.commit("bring it back again");
+            assert_eq!(repo.waiting(), ["a/one.rs"]);
+            repo.git(&["rm", "-q", "a/one.rs"]);
+            repo.commit("delete for good");
+            repo.sign("alice", removal, &["a/one.rs"]);
+            assert_eq!(repo.waiting(), [""; 0]);
+        }
+    }
+}
+
+#[test]
+fn an_old_audit_does_not_cover_a_file_a_dropped_key_saw_gone() {
+    let repo = shared();
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.commit("bring it back as it was");
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+
+    drop_bob(&repo);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    repo.sign_all("alice");
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
 #[test]
 fn a_removal_shows_and_records_what_was_last_there() {
     let repo = Fixture::audited("sha256");
