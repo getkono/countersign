@@ -12,11 +12,12 @@ you sign or waive it. Undo the change and the old signature counts again.
 ## Install
 
 ```sh
-mise use github:getkono/countersign@0.1.0-rc.1
+mise use github:getkono/countersign@0.1.0-rc.2
 ```
 
-Or download a Linux or macOS binary from the [releases](https://github.com/getkono/countersign/releases).
-It needs `git` and `ssh-keygen` (OpenSSH 8.2 or newer) on `PATH`.
+Or download a Linux binary (x86_64 or arm64) from the
+[releases](https://github.com/getkono/countersign/releases). On macOS, clone the repository and run
+`cargo install --path . --locked` for now. It needs `git` and `ssh-keygen` (OpenSSH 8.2 or newer) on `PATH`.
 
 ## Use
 
@@ -83,6 +84,14 @@ conflict.
   dependency, a feature flag, the compiler, or a new file that a locked one starts to include. In that
   last case the including line does need review, and its diff is where you would notice. Audit in
   dependency order, lock whole folders, and put manifests under `warn`.
+
+## Before the first stable release
+
+0.1.0 follows the release candidates once these are done:
+
+- [ ] macOS binaries (x86_64 and arm64), and macOS tests in CI. Both are off because GitHub's macOS
+      runners were not picking up jobs in December 2026.
+- [ ] The record format is final.
 
 ## License
 
