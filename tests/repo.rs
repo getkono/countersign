@@ -316,6 +316,31 @@ fn records_without_a_sha256_stop_counting_and_are_listed() {
 }
 
 #[test]
+fn a_record_without_a_sha256_still_covers_a_submodule() {
+    let repo = Fixture::new("sha1");
+    let link = |digit: &str| {
+        let link = format!("160000,{},a/sub", digit.repeat(40));
+        repo.git(&["update-index", "--add", "--cacheinfo", &link]);
+        repo.git(&["commit", "-q", "-m", "link"]);
+    };
+    link("1");
+    repo.sign("alice", Kind::Audit, &["a/sub"]);
+    repo.rewrite_records(without_sha256);
+    // It counts for nothing until the list of signers is signed again.
+    assert!(repo.waiting().contains(&"a/sub".to_owned()));
+    repo.sign(
+        "alice",
+        Kind::Audit,
+        &[CONFIG, SIGNERS, "a/one.rs", "a/two.rs"],
+    );
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains("refused"), "{said}");
+    link("2");
+    assert_eq!(repo.waiting(), ["a/sub"]);
+}
+
+#[test]
 fn a_withdrawal_holds_without_a_sha256() {
     let repo = Fixture::new("sha1");
     repo.sign_all("alice");

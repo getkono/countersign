@@ -41,7 +41,9 @@ pub struct Pin {
 }
 
 impl Pin {
-    /// Whether it says enough about the content to approve it. Records from 0.1.0-rc.2 do not.
+    /// Whether it says enough about the content to approve it.
+    ///
+    /// Records from 0.1.0-rc.2 do so only for a submodule, whose pin has not changed since.
     pub fn is_whole(&self) -> bool {
         self.sha256.is_some() || self.mode == SUBMODULE
     }

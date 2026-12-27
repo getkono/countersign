@@ -74,8 +74,9 @@ conflict.
   use SHA-1 for blob IDs, and two files can be made to share one. A signature
   therefore rests on the SSH key and on SHA-256, in every repository, and not on SHA-1.
 - A submodule is covered by its commit ID alone, because its files are in another repository.
-- Records signed by 0.1.0-rc.2 and older have no SHA-256 and no longer approve anything. `check` lists
-  them. Look at `signers`, then sign everything again.
+- Records signed by 0.1.0-rc.2 and older have no SHA-256, so they no longer approve any file, and `check`
+  lists those that name one. Look at `signers`, then sign what is waiting. Once `signers` is signed
+  again, what they say about a submodule still counts: a new record would say the same.
 - A new file in a scope needs review. So does a moved one.
 - Removing a file needs a signature or a waiver too, and so does the old path of a moved one. It covers
   the path until a file is there again. That file then needs review, even with its old content.
