@@ -119,7 +119,9 @@ impl Preview {
 
     /// What was last recorded at a path that is gone, as lines taken out.
     fn removed(repo: &Repo, file: &File) -> Self {
-        let Entry { path, mode, blob } = &file.entry;
+        let Entry {
+            path, mode, blob, ..
+        } = &file.entry;
         let title = format!("{path}  mode {mode}  removed");
         if mode == "160000" {
             return Self::note(title, format!("Removed submodule at commit {blob}"));

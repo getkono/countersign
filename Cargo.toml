@@ -39,6 +39,7 @@ karet-treesitter = { version = "0.8", features = [
 ] }
 ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 toml = "1"
 
 [dev-dependencies]

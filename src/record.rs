@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::RECORDS;
-use crate::git::Repo;
+use crate::git::{Entry, Repo, SUBMODULE};
 
 /// Keeps a signature made for anything else from counting here.
 const NAMESPACE: &str = "countersign";
@@ -32,9 +32,24 @@ pub struct Pin {
     pub path: String,
     pub mode: String,
     pub blob: String,
+    /// Of the content, because a blob ID may be only a SHA-1. A submodule has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     /// The audited blob this was compared with, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+}
+
+impl Pin {
+    /// Whether it says enough about the content to approve it. Records from 0.1.0-rc.2 do not.
+    pub fn is_whole(&self) -> bool {
+        self.sha256.is_some() || self.mode == SUBMODULE
+    }
+
+    /// Whether `entry` has the content this names, under any mode.
+    pub fn holds(&self, entry: &Entry) -> bool {
+        self.blob == entry.blob && self.sha256 == entry.sha256
+    }
 }
 
 /// A path the signer saw was gone.

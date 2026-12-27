@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 
 use crate::config::{CONFIG, Config, SIGNERS, Signers, Tier, parse_signers};
-use crate::git::{Entry, Repo, text};
+use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
 use crate::record::{self, Body, Kind, Pin, Record, Removal};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,9 +19,10 @@ pub enum State {
         on: String,
         reason: String,
     },
-    /// Audited before, but not as it is now. Holds the last audited blob.
+    /// Audited before, but not as it is now.
     Changed {
-        base: String,
+        /// The last audited blob, unless what this clone has under that ID is not what was audited.
+        base: Option<String>,
         on: String,
     },
     /// Taken back, and not audited again since.
@@ -29,7 +30,7 @@ pub enum State {
         by: String,
         on: String,
         reason: String,
-        /// The last audited blob, when it is another one.
+        /// The last audited blob, as for `Changed`, when it is another one.
         base: Option<String>,
     },
     New,
@@ -60,11 +61,10 @@ impl File {
         self.tier == Tier::Locked && self.needs_review()
     }
 
-    /// The last audited blob, when it differs from the current one.
+    /// The last audited blob, when the current content is to be compared with it.
     pub fn base(&self) -> Option<&str> {
         match &self.state {
-            State::Changed { base, .. } => Some(base),
-            State::Withdrawn { base, .. } => base.as_deref(),
+            State::Changed { base, .. } | State::Withdrawn { base, .. } => base.as_deref(),
             _ => None,
         }
     }
@@ -76,7 +76,7 @@ pub struct Report {
     pub files: Vec<File>,
     /// Reasons to block that belong to no file.
     pub problems: Vec<String>,
-    /// Records that do not count because their key may not sign.
+    /// Records that do not count, because their key may not sign or they lack a SHA-256.
     pub refused: Vec<String>,
     /// Who may sign the next record.
     pub signers: Signers,
@@ -124,6 +124,7 @@ impl Report {
             path: file.entry.path.clone(),
             mode: file.entry.mode.clone(),
             blob: file.entry.blob.clone(),
+            sha256: file.entry.sha256.clone(),
             base,
         }
     }
@@ -137,7 +138,7 @@ struct Trust {
 }
 
 struct Approval {
-    blob: String,
+    pin: Pin,
     by: String,
     on: String,
 }
@@ -145,7 +146,7 @@ struct Approval {
 impl Approval {
     fn new(record: &Record, pin: &Pin, signers: &Signers) -> Self {
         Self {
-            blob: pin.blob.clone(),
+            pin: pin.clone(),
             by: name(signers, &record.key),
             on: day(record),
         }
@@ -165,29 +166,36 @@ fn day(record: &Record) -> String {
 
 /// Each change of signers must be signed by a key from the list before it. The first is trusted.
 fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Trust> {
-    let list = |blob: &str| -> Result<Signers> {
-        if current.is_some_and(|entry| entry.blob == blob) {
+    let list = |pin: &Pin| -> Result<Signers> {
+        if current.is_some_and(|entry| pin.holds(entry)) {
             return parse_signers(&read(repo, SIGNERS)?);
         }
-        parse_signers(&text(repo.blob(blob)?)?)
+        let bytes = repo.blob(&pin.blob)?;
+        if pin.sha256 != Some(sha256(&bytes)) {
+            bail!("blob {} is not the {SIGNERS} that was signed", pin.blob);
+        }
+        parse_signers(&text(bytes)?)
     };
     let changes: Vec<(&Record, &Pin)> = records
         .iter()
         .filter(|record| record.body.kind == Kind::Audit)
         .flat_map(|record| record.body.files.iter().map(move |pin| (record, pin)))
-        .filter(|(_, pin)| pin.path == SIGNERS)
+        .filter(|(_, pin)| pin.path == SIGNERS && pin.sha256.is_some())
         .collect();
 
     let mut firsts = Vec::new();
     for (record, pin) in changes.iter().filter(|(_, pin)| pin.base.is_none()) {
-        if list(&pin.blob)?.contains_key(&record.key) {
+        if list(pin)?.contains_key(&record.key) {
             firsts.push((*record, *pin));
         }
     }
     let first = match firsts[..] {
         [] => {
             // Nothing signed yet: the file as written says who may sign it.
-            let signers = current.map_or(Ok(Signers::new()), |entry| list(&entry.blob))?;
+            let signers = match current {
+                Some(_) => parse_signers(&read(repo, SIGNERS)?)?,
+                None => Signers::new(),
+            };
             return Ok(Trust {
                 approved: None,
                 signers,
@@ -197,12 +205,12 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
         _ => bail!("{SIGNERS} has more than one first signature; remove the one you did not make"),
     };
 
-    let mut signers = list(&first.1.blob)?;
+    let mut signers = list(first.1)?;
     let mut approved = Approval::new(first.0, first.1, &signers);
     for (record, pin) in changes {
-        if pin.base.as_ref() == Some(&approved.blob) && signers.contains_key(&record.key) {
+        if pin.base.as_ref() == Some(&approved.pin.blob) && signers.contains_key(&record.key) {
             approved = Approval::new(record, pin, &signers);
-            signers = list(&pin.blob)?;
+            signers = list(pin)?;
         }
     }
     Ok(Trust {
@@ -232,7 +240,19 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
     let mut history: BTreeMap<&str, Known> = BTreeMap::new();
     for record in &records {
         let counts = trust.approved.is_some() && trust.signers.contains_key(&record.key);
-        if !counts {
+        let partial = record.body.files.iter().filter(|pin| !pin.is_whole());
+        let partial = match record.body.kind {
+            // It holds without one, because that can only ask for more reviews.
+            Kind::Withdraw => 0,
+            _ => partial.count(),
+        };
+        if partial > 0 {
+            refused.push(format!(
+                "record {}: does not cover {partial} of its {} files, for lack of a SHA-256",
+                record.id,
+                record.body.files.len()
+            ));
+        } else if !counts {
             refused.push(format!("record {}: {} may not sign", record.id, record.key));
         }
         if record.body.kind == Kind::Withdraw {
@@ -243,7 +263,7 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
             }
             continue;
         }
-        let mut say = |path, pin| {
+        let mut say = |path, pin, counts| {
             history.entry(path).or_default().said.push(Said {
                 record,
                 pin,
@@ -251,10 +271,10 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
             });
         };
         for pin in &record.body.files {
-            say(&pin.path, Some(pin));
+            say(&pin.path, Some(pin), counts && pin.is_whole());
         }
         for removal in &record.body.removed {
-            say(&removal.path, None);
+            say(&removal.path, None, counts);
         }
     }
 
@@ -277,6 +297,7 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
     }
 
     let nothing = Known::default();
+    let digests = read_contents(repo, config, &mut entries, &history)?;
     let mut files: Vec<File> = entries
         .into_iter()
         .map(|entry| {
@@ -284,27 +305,29 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
             let known = history.get(entry.path.as_str()).unwrap_or(&nothing);
             let all = &known.said[..];
             let standing = standing(all, false);
-            let withdrawn = known.withdrawal(&entry.mode, &entry.blob).map(|record| {
+            let withdrawn = known.withdrawal(&entry).map(|record| {
                 let base = match &trust.approved {
-                    Some(ok) if entry.path == SIGNERS => Some(&ok.blob),
-                    _ => last_audited(all).map(|(_, pin)| &pin.blob),
+                    Some(ok) if entry.path == SIGNERS => Some(&ok.pin),
+                    _ => last_audited(all).map(|(_, pin)| pin),
                 };
                 State::Withdrawn {
                     by: name(&trust.signers, &record.key),
                     on: day(record),
                     reason: record.body.reason.clone().unwrap_or_default(),
-                    base: base.filter(|base| **base != entry.blob).cloned(),
+                    base: base
+                        .filter(|base| !base.holds(&entry))
+                        .and_then(|base| baseline(base, &digests)),
                 }
             });
             let state = match entry.path.as_str() {
                 _ if tier == Tier::Outside => State::Outside,
                 SIGNERS => match &trust.approved {
-                    Some(ok) if ok.blob == entry.blob => State::Audited {
+                    Some(ok) if ok.pin.holds(&entry) => State::Audited {
                         by: ok.by.clone(),
                         on: ok.on.clone(),
                     },
                     Some(ok) => State::Changed {
-                        base: ok.blob.clone(),
+                        base: baseline(&ok.pin, &digests),
                         on: ok.on.clone(),
                     },
                     None => State::New,
@@ -314,9 +337,9 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
                 CONFIG => {
                     let newest = standing.iter().rposition(|said| said.counts);
                     let newest = &standing[newest.unwrap_or(standing.len())..];
-                    state(Some(&entry), newest, all, &trust)
+                    state(Some(&entry), newest, all, &trust, &digests)
                 }
-                _ => state(Some(&entry), standing, all, &trust),
+                _ => state(Some(&entry), standing, all, &trust, &digests),
             };
             let state = match withdrawn {
                 Some(withdrawn) if tier != Tier::Outside => withdrawn,
@@ -340,9 +363,55 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
         problems,
         refused,
         signers: trust.signers,
-        signers_base: trust.approved.map(|ok| ok.blob),
+        signers_base: trust.approved.map(|ok| ok.pin.blob),
         newest: records.last().map(|record| record.body.created),
     })
+}
+
+/// The SHA-256 of blobs in this clone, by ID.
+type Digests = BTreeMap<String, String>;
+
+/// Give each of `entries` in a scope the SHA-256 of its content, and return those of the last audited
+/// contents that this clone has.
+fn read_contents(
+    repo: &Repo,
+    config: &Config,
+    entries: &mut [Entry],
+    history: &BTreeMap<&str, Known>,
+) -> Result<Digests> {
+    let mut wanted = BTreeSet::new();
+    let mut unread = Vec::new();
+    for entry in entries {
+        if config.tier(&entry.path) == Tier::Outside {
+            continue;
+        }
+        let known = history.get(entry.path.as_str());
+        if let Some((_, pin)) = known.and_then(|known| last_audited(&known.said)) {
+            wanted.insert(pin.blob.clone());
+        }
+        if entry.sha256.is_none() && entry.mode != SUBMODULE {
+            wanted.insert(entry.blob.clone());
+            unread.push(entry);
+        }
+    }
+    let digests = repo.digests(wanted)?;
+    for entry in unread {
+        let Entry { path, blob, .. } = &*entry;
+        let digest = digests.get(blob).with_context(|| {
+            format!("blob {blob} of {path} is not in this clone (is it shallow?)")
+        })?;
+        entry.sha256 = Some(digest.clone());
+    }
+    Ok(digests)
+}
+
+/// The blob to compare with to see what changed since `pin`.
+///
+/// A blob this clone lacks is still named, so that the review says it is missing.
+fn baseline(pin: &Pin, digests: &Digests) -> Option<String> {
+    let found = digests.get(&pin.blob);
+    let same = found.is_none() || found == pin.sha256.as_ref();
+    same.then(|| pin.blob.clone())
 }
 
 /// One thing a record says about a path.
@@ -374,9 +443,13 @@ impl<'a> Known<'a> {
     /// The record that withdrew this content, unless an audit has covered it again since.
     ///
     /// It holds whoever signed it, so dropping a key cannot bring back what that key withdrew.
-    fn withdrawal(&self, mode: &str, blob: &str) -> Option<&'a Record> {
-        let same = |pin: &Pin| pin.mode == mode && pin.blob == blob;
-        let last = self.withdrawn.iter().rev().find(|last| same(last.pin))?;
+    fn withdrawal(&self, entry: &Entry) -> Option<&'a Record> {
+        let same = |pin: &Pin| pin.mode == entry.mode && pin.holds(entry);
+        let taken = |pin: &Pin| {
+            let vague = !pin.is_whole() && pin.mode == entry.mode && pin.blob == entry.blob;
+            vague || same(pin)
+        };
+        let last = self.withdrawn.iter().rev().find(|last| taken(last.pin))?;
         let again = self.said[last.after..].iter().any(|said| {
             said.counts && said.record.body.kind == Kind::Audit && said.pin.is_some_and(same)
         });
@@ -386,11 +459,21 @@ impl<'a> Known<'a> {
     /// What a withdrawal signed now would name.
     fn audited(&self) -> Option<Pin> {
         let (_, pin) = last_audited(&self.said)?;
-        let standing = self.withdrawal(&pin.mode, &pin.blob).is_none();
+        let standing = self.withdrawal(&entry(pin)).is_none();
         standing.then(|| Pin {
             base: None,
             ..pin.clone()
         })
+    }
+}
+
+/// What was there when `pin` was signed.
+fn entry(pin: &Pin) -> Entry {
+    Entry {
+        path: pin.path.clone(),
+        mode: pin.mode.clone(),
+        blob: pin.blob.clone(),
+        sha256: pin.sha256.clone(),
     }
 }
 
@@ -430,16 +513,12 @@ fn last_there<'a>(all: &[Said<'a>]) -> Option<&'a Pin> {
 fn gone(known: &Known, tier: Tier, trust: &Trust) -> Option<File> {
     let all = &known.said[..];
     let pin = last_there(all)?;
-    let state = state(None, standing(all, true), all, trust);
+    let state = state(None, standing(all, true), all, trust, &Digests::new());
     if tier == Tier::Outside || matches!(state, State::Audited { .. }) {
         return None;
     }
     Some(File {
-        entry: Entry {
-            path: pin.path.clone(),
-            mode: pin.mode.clone(),
-            blob: pin.blob.clone(),
-        },
+        entry: entry(pin),
         gone: true,
         tier,
         state,
@@ -448,13 +527,19 @@ fn gone(known: &Known, tier: Tier, trust: &Trust) -> Option<File> {
 }
 
 /// The state of a path that holds `entry`, or nothing, when only `current` can approve that.
-fn state(entry: Option<&Entry>, current: &[Said], all: &[Said], trust: &Trust) -> State {
+fn state(
+    entry: Option<&Entry>,
+    current: &[Said],
+    all: &[Said],
+    trust: &Trust,
+    digests: &Digests,
+) -> State {
     let covering = |kind| {
         let covers = move |said: &&Said| {
             said.counts
                 && said.record.body.kind == kind
                 && match (said.pin, entry) {
-                    (Some(pin), Some(entry)) => pin.blob == entry.blob && pin.mode == entry.mode,
+                    (Some(pin), Some(entry)) => pin.holds(entry) && pin.mode == entry.mode,
                     (None, None) => true,
                     _ => false,
                 }
@@ -476,7 +561,7 @@ fn state(entry: Option<&Entry>, current: &[Said], all: &[Said], trust: &Trust) -
     }
     match last_audited(all) {
         Some((record, pin)) => State::Changed {
-            base: pin.blob.clone(),
+            base: baseline(pin, digests),
             on: day(record),
         },
         None => State::New,

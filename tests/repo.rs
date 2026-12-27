@@ -185,6 +185,28 @@ impl Fixture {
         (out.status.code().unwrap(), String::from_utf8(text).unwrap())
     }
 
+    /// Make the blob ID of `old` give back `new` from now on, as a collision would.
+    fn collide(&self, old: &str, new: &str) {
+        let id = |text: &str| {
+            let file = self.dir.path().join("content");
+            fs::write(&file, text).unwrap();
+            let args = ["hash-object", "-w", "--no-filters", file.to_str().unwrap()];
+            let out = run(&self.root(), "git", &args).stdout;
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+        self.git(&["replace", "-f", &id(old), &id(new)]);
+    }
+
+    /// Sign every record again after `change` to its text.
+    fn rewrite_records(&self, change: impl Fn(&str) -> String) {
+        for path in self.records() {
+            if path.extension().unwrap() == "toml" {
+                let text = fs::read_to_string(&path).unwrap();
+                self.write_record("alice", &path, &change(&text));
+            }
+        }
+    }
+
     fn records(&self) -> Vec<PathBuf> {
         let dir = fs::read_dir(self.root().join(RECORDS)).unwrap();
         dir.map(|file| file.unwrap().path()).collect()
@@ -214,6 +236,143 @@ fn an_edit_blocks_and_undoing_it_does_not() {
         repo.commit("undo");
         assert_eq!(repo.waiting(), [""; 0]);
     }
+}
+
+/// The text of a record made before records named a SHA-256.
+fn without_sha256(text: &str) -> String {
+    let lines = text.lines().filter(|line| !line.starts_with("sha256 = "));
+    lines.flat_map(|line| [line, "\n"]).collect()
+}
+
+#[test]
+fn other_content_under_the_same_blob_id_blocks() {
+    both(|repo| {
+        repo.sign_all("alice");
+        assert_eq!(repo.cli(&["check"]).0, 0);
+        repo.collide("fn one() {}\n", "fn won() {}\n");
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains("changed  a/one.rs"), "{said}");
+        // What was audited is not here to compare with, so the file is shown whole.
+        let shown = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+        assert!(shown.contains("fn won() {}"), "{shown}");
+        assert!(!shown.contains("since last audit"), "{shown}");
+
+        repo.sign("alice", Kind::Waive, &["a/one.rs"]);
+        assert_eq!(repo.waiting(), [""; 0]);
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        assert_eq!(repo.waiting(), [""; 0]);
+        // Withdrawing one of the two leaves the other audited.
+        repo.sign("alice", Kind::Withdraw, &["a/one.rs"]);
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+        repo.git(&["replace", "-d", &blob_of(repo, "a/one.rs")]);
+        assert_eq!(repo.waiting(), [""; 0]);
+    });
+}
+
+fn blob_of(repo: &Fixture, path: &str) -> String {
+    let report = repo.report();
+    let mut files = report.files.iter();
+    let file = files.find(|file| file.entry.path == path).unwrap();
+    file.entry.blob.clone()
+}
+
+#[test]
+fn a_record_with_the_wrong_sha256_covers_nothing() {
+    both(|repo| {
+        repo.sign("alice", Kind::Audit, &[CONFIG, SIGNERS, "a/two.rs"]);
+        let others = repo.records();
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        assert_eq!(repo.waiting(), [""; 0]);
+        let mut records = repo.records().into_iter();
+        let one = records
+            .find(|path| !others.contains(path) && path.extension().unwrap() == "toml")
+            .unwrap();
+        let text = fs::read_to_string(&one).unwrap();
+        let wrong = format!("sha256 = \"{}\"\n", "0".repeat(64));
+        repo.write_record("alice", &one, &(without_sha256(&text) + &wrong));
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+        assert_eq!(repo.cli(&["check"]).0, 1);
+    });
+}
+
+#[test]
+fn records_without_a_sha256_stop_counting_and_are_listed() {
+    both(|repo| {
+        repo.sign_all("alice");
+        repo.rewrite_records(without_sha256);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 1, "{said}");
+        assert_eq!(repo.waiting(), [CONFIG, SIGNERS, "a/one.rs", "a/two.rs"]);
+        assert!(said.contains("refused  record "), "{said}");
+        assert!(
+            said.contains("does not cover 5 of its 5 files, for lack of a SHA-256"),
+            "{said}"
+        );
+        repo.sign_all("alice");
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 0, "{said}");
+    });
+}
+
+#[test]
+fn a_withdrawal_holds_without_a_sha256() {
+    let repo = Fixture::new("sha1");
+    repo.sign_all("alice");
+    let audits = repo.records();
+    repo.sign("alice", Kind::Withdraw, &["a/one.rs"]);
+    let mut records = repo.records().into_iter();
+    let path = records
+        .find(|path| !audits.contains(path) && path.extension().unwrap() == "toml")
+        .unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    repo.write_record("alice", &path, &without_sha256(&text));
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("withdrawn  a/one.rs"), "{said}");
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
+fn a_baseline_that_is_not_what_was_audited_is_not_compared_with() {
+    let repo = Fixture::audited("sha1");
+    repo.write("a/one.rs", "fn one() { changed() }\n");
+    repo.commit("edit");
+    repo.collide("fn one() {}\n", "fn won() {}\n");
+    let report = repo.report();
+    let mut files = report.files.iter();
+    let file = files.find(|file| file.entry.path == "a/one.rs").unwrap();
+    assert!(matches!(file.state, State::Changed { base: None, .. }));
+    let shown = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+    assert!(shown.contains("changed()"), "{shown}");
+    assert!(!shown.contains("won()"), "{shown}");
+}
+
+#[test]
+fn an_approved_list_of_signers_with_other_content_is_not_a_pass() {
+    let repo = shared();
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    repo.collide(&repo.signer("alice"), &repo.signer("bob"));
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(
+        said.contains("is not the .countersign/signers that was signed"),
+        "{said}"
+    );
+}
+
+#[test]
+fn many_files_are_read_at_once() {
+    let repo = Fixture::new("sha256");
+    // More IDs than a pipe holds, and one file that is more than a pipe holds too.
+    for index in 0..1500 {
+        repo.write(&format!("a/many/{index}.rs"), &format!("// {index}\n"));
+    }
+    repo.write("a/large.rs", &"// line\n".repeat(100_000));
+    repo.commit("add many");
+    repo.sign_all("alice");
+    assert_eq!(repo.waiting(), [""; 0]);
 }
 
 #[test]
@@ -1026,9 +1185,10 @@ fn the_tui_shows_what_was_removed_and_marks_it() {
     assert_eq!(press(&mut app, "s"), Flow::Sign);
 }
 
-/// What the review shows once `a/one.rs`, audited as `content`, is gone.
+/// What the review shows once `a/one.rs`, audited as it is, is gone.
 fn screen_without(repo: &Fixture) -> String {
     repo.sign_all("alice");
+    assert_eq!(repo.waiting(), [""; 0]);
     repo.git(&["rm", "-q", "--cached", "a/one.rs"]);
     let _ = fs::remove_file(repo.root().join("a/one.rs"));
     repo.commit("delete");
@@ -1071,7 +1231,14 @@ fn a_removed_file_whose_content_is_missing_says_so() {
     let (folder, name) = file.entry.blob.split_at(2);
     let object = repo.root().join(".git/objects").join(folder).join(name);
     fs::remove_file(object).unwrap();
-    let said = screen_without(&repo);
+    // While the file is there, what it holds cannot be told.
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("of a/one.rs is not in this clone"), "{said}");
+
+    repo.git(&["rm", "-q", "--cached", "a/one.rs"]);
+    repo.git(&["commit", "-q", "-m", "delete"]);
+    let said = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
     assert!(said.contains("is not in this clone"), "{said}");
 }
 
