@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use karet_core::{BytePos, HighlightSpan, Highlights, ThemeRole, TokenSpan};
 use karet_diff::view::{DiffPalette, pad_diff_lines, unified_lines};
-use karet_diff::{DiffOptions, PreparedDiff, diff_text};
+use karet_diff::{DiffOptions, PreparedDiff, diff_text, unified_row};
 use karet_editor::{Editor, EditorState};
 use karet_syntax::LayeredHighlighter;
 use karet_text::TextBuffer;
@@ -30,7 +30,8 @@ enum Body {
         state: Box<EditorState>,
     },
     Diff {
-        lines: Vec<Line<'static>>,
+        /// Each with the column its text starts in, after the line numbers and the marker.
+        lines: Vec<(usize, Line<'static>)>,
         /// `lines` broken to fit `width`, so nothing sits past the edge of the pane.
         rows: Vec<Line<'static>>,
         width: u16,
@@ -193,7 +194,7 @@ impl Preview {
                     *width = area.width;
                     *rows = lines
                         .iter()
-                        .flat_map(|line| wrap(line, area.width))
+                        .flat_map(|(text, line)| wrap(line, *text, area.width))
                         .collect();
                     pad_diff_lines(rows, area.width);
                 }
@@ -206,21 +207,30 @@ impl Preview {
 }
 
 /// Break `line` into rows of at most `width` cells, keeping its colors.
-fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
+///
+/// Rows after the first start at column `text`, so what the line says cannot pass for the numbers and
+/// marker of another. In a pane too narrow for that they keep two cells, enough for any character.
+fn wrap(line: &Line<'static>, text: usize, width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let indent = text.min(width.saturating_sub(2));
+    let mut start = 0;
     let mut rows = vec![Vec::new()];
     let mut used = 0;
     for grapheme in line.styled_graphemes(Style::default()) {
         let span = Span::styled(grapheme.symbol.to_owned(), grapheme.style);
-        if used + span.width() > usize::from(width) && used > 0 {
-            rows.push(Vec::new());
-            used = 0;
+        if used + span.width() > width && used > start {
+            start = indent;
+            rows.push(vec![Span::raw(" ".repeat(indent))]);
+            used = indent;
         }
         used += span.width();
         if let Some(row) = rows.last_mut() {
             row.push(span);
         }
     }
-    rows.into_iter().map(Line::from).collect()
+    rows.into_iter()
+        .map(|row| Line::from(row).style(line.style))
+        .collect()
 }
 
 /// Spell out what a terminal hides, so nothing in the file can go unseen.
@@ -411,7 +421,8 @@ fn tokens(path: &str, text: &str) -> Vec<Vec<TokenSpan>> {
         .collect()
 }
 
-fn diff(path: &str, old: &str, new: &str) -> Vec<Line<'static>> {
+/// The lines of the diff, each with the column its text starts in.
+fn diff(path: &str, old: &str, new: &str) -> Vec<(usize, Line<'static>)> {
     let options = DiffOptions {
         path_hint: Some(path.to_owned()),
         ..DiffOptions::default()
@@ -422,7 +433,7 @@ fn diff(path: &str, old: &str, new: &str) -> Vec<Line<'static>> {
         tokens(path, new),
     );
     let role = |role| THEME.role(role).to_ratatui();
-    unified_lines(
+    let lines = unified_lines(
         &prepared,
         &DiffPalette {
             foreground: role(ThemeRole::Foreground),
@@ -438,7 +449,13 @@ fn diff(path: &str, old: &str, new: &str) -> Vec<Line<'static>> {
             dim: crate::tui::MUTED,
             token_fg: &|token| THEME.color(token).to_ratatui(),
         },
-    )
+    );
+    let text = |row| unified_row(&prepared, row).map_or(0, |row| row.gutter_width.into());
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(row, line)| (text(row), line))
+        .collect()
 }
 
 #[cfg(test)]
@@ -589,9 +606,61 @@ mod tests {
     #[test]
     fn wrapping_loses_nothing() {
         let line = Line::from(vec![Span::raw("ab"), Span::raw("行c"), Span::raw("def")]);
-        let rows: Vec<String> = wrap(&line, 3).iter().map(Line::to_string).collect();
+        let rows: Vec<String> = wrap(&line, 0, 3).iter().map(Line::to_string).collect();
         assert_eq!(rows, ["ab", "行c", "def"]);
-        assert_eq!(wrap(&Line::default(), 3).len(), 1);
+        assert_eq!(wrap(&Line::default(), 0, 3).len(), 1);
+    }
+
+    #[test]
+    fn a_wrapped_line_cannot_pass_for_another() {
+        let forged = format!("// a{}   2    2  fn forged() {{}} 行行", " ".repeat(51));
+        // The second time, line numbers of five digits move the text to the right.
+        for (before, column) in [(0, 11), (10_000, 12)] {
+            let old = "\n".repeat(before) + "fn one() {}\n";
+            let new = format!("{}{forged}\nfn one() {{}}\n", "\n".repeat(before));
+            let lines = diff("a.rs", &old, &new);
+            let found = lines
+                .iter()
+                .find(|(_, line)| line.to_string().contains("forged"));
+            let (text, line) = found.expect("the forged line is in the diff");
+            assert_eq!(*text, column);
+            assert_eq!(line.to_string()[column..], forged);
+            for width in 2..100 {
+                let rows = wrap(line, *text, width);
+                let indent = column.min(usize::from(width) - 2);
+                let mut whole = rows[0].to_string();
+                for row in &rows[1..] {
+                    let row = row.to_string();
+                    assert!(row[..indent].trim().is_empty(), "{width}: {row:?}");
+                    whole += &row[indent..];
+                }
+                assert_eq!(whole, line.to_string(), "{width}");
+                assert!(rows.iter().all(|row| row.width() <= width.into()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrapped_line_keeps_its_background_from_edge_to_edge() {
+        let mut preview = Preview {
+            title: String::new(),
+            body: Body::Diff {
+                lines: diff("a.txt", "", "one two three\n"),
+                rows: Vec::new(),
+                width: 0,
+                top: 0,
+            },
+            height: 0,
+        };
+        let area = Rect::new(0, 0, 20, 3);
+        let mut buf = Buffer::empty(area);
+        preview.render(area, &mut buf);
+        let row = |y| -> String { (0..20).map(|x| buf[(x, y)].symbol()).collect() };
+        assert_eq!(row(1), "        1 +one two t");
+        assert_eq!(row(2), "           hree     ");
+        for x in 0..20 {
+            assert_eq!(buf[(x, 2)].bg, Color::Rgb(30, 50, 38), "column {x}");
+        }
     }
 
     #[test]
