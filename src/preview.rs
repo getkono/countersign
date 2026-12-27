@@ -537,6 +537,16 @@ mod tests {
     }
 
     #[test]
+    fn go_and_sql_are_highlighted() {
+        for (path, text) in [
+            ("main.go", "package main\n\nfunc main() {}\n"),
+            ("schema.sql", "SELECT id FROM users;\n"),
+        ] {
+            assert!(!highlight(path, text).all().is_empty(), "{path}");
+        }
+    }
+
+    #[test]
     fn tokens_stay_inside_their_lines() {
         let text = "/* a\n b */\nfn main() {}\n";
         for (line, row) in text.lines().zip(tokens("a.rs", text)) {

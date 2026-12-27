@@ -27,12 +27,14 @@ karet-theme = { version = "0.8", features = ["view"] }
 karet-treesitter = { version = "0.8", features = [
   "lang-bash",
   "lang-c",
+  "lang-go",
   # karet-treesitter 0.8 does not compile `lang-typescript` without this one.
   "lang-javascript",
   "lang-json",
   "lang-markdown",
   "lang-python",
   "lang-rust",
+  "lang-sql",
   "lang-toml",
   "lang-typescript",
   "lang-yaml",
