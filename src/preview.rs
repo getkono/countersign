@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
-use karet_core::{Highlights, ThemeRole, TokenSpan};
+use karet_core::{BytePos, HighlightSpan, Highlights, ThemeRole, TokenSpan};
 use karet_diff::view::{DiffPalette, pad_diff_lines, unified_lines};
 use karet_diff::{DiffOptions, PreparedDiff, diff_text};
 use karet_editor::{Editor, EditorState};
@@ -325,11 +325,59 @@ fn is_hidden(c: char) -> bool {
         || Span::raw(c.encode_utf8(&mut [0; 4]) as &str).width() == 0
 }
 
-fn highlight(path: &str, text: &str) -> Highlights {
-    language_id_from_path(Path::new(path))
-        .and_then(|language| LayeredParser::new().parse(language, text).ok())
-        .map(|tree| LayeredHighlighter::new().highlight(&tree, text))
-        .unwrap_or_default()
+/// Highlight what `visible` made, by what the file itself says: a grammar takes `⇥` for a word.
+fn highlight(path: &str, shown: &str) -> Highlights {
+    let Some(language) = language_id_from_path(Path::new(path)) else {
+        return Highlights::default();
+    };
+    let (text, moves) = original(shown);
+    let Ok(tree) = LayeredParser::new().parse(language, &text) else {
+        return Highlights::default();
+    };
+    let place = |at: BytePos| {
+        let after = moves.partition_point(|(from, _)| *from <= at.0);
+        let (from, to) = after.checked_sub(1).map_or((0, 0), |last| moves[last]);
+        BytePos(to + at.0 - from)
+    };
+    let spans = LayeredHighlighter::new().highlight(&tree, &text);
+    let spans = spans.all().iter().map(|found| HighlightSpan {
+        span: karet_core::Span::new(place(found.span.start), place(found.span.end)),
+        ..*found
+    });
+    Highlights::from_sorted_spans(spans.collect())
+}
+
+/// Undo `visible`, with U+FFFD for each byte that is not UTF-8.
+///
+/// Beside the text is where it picks up again after each stand-in: its offset there, and in `shown`.
+fn original(shown: &str) -> (String, Vec<(usize, usize)>) {
+    let mut text = String::with_capacity(shown.len());
+    let mut moves = Vec::new();
+    let mut rest = shown;
+    while let Some(at) = rest.find(is_stand_in) {
+        text.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("⇥   ") {
+            text.push('\t');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('␍') {
+            text.push('\r');
+            rest = after;
+        } else if let Some((name, after)) = rest.split_once('⟩') {
+            if name == "⟨no newline" {
+                return (text, moves);
+            }
+            let code = name.strip_prefix("⟨U+");
+            let c = code.and_then(|code| char::from_u32(u32::from_str_radix(code, 16).ok()?));
+            text.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+            rest = after;
+        } else {
+            break;
+        }
+        moves.push((text.len(), shown.len() - rest.len()));
+    }
+    text.push_str(rest);
+    (text, moves)
 }
 
 fn tokens(path: &str, text: &str) -> Vec<Vec<TokenSpan>> {
@@ -396,6 +444,8 @@ fn diff(path: &str, old: &str, new: &str) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use karet_core::TokenId;
 
     use super::*;
 
@@ -524,6 +574,14 @@ mod tests {
                     .entry(visible(content))
                     .or_insert_with(|| content.clone());
                 assert_eq!(first, content);
+                let lossy: String = content
+                    .utf8_chunks()
+                    .flat_map(|chunk| {
+                        let invalid = chunk.invalid().iter().map(|_| '\u{fffd}');
+                        chunk.valid().chars().chain(invalid)
+                    })
+                    .collect();
+                assert_eq!(original(&visible(content)).0, lossy);
             }
         }
     }
@@ -548,6 +606,40 @@ mod tests {
         ] {
             assert!(!highlight(path, text).all().is_empty(), "{path}");
         }
+    }
+
+    /// The text and token of everything in `content` that has a color.
+    fn colored(path: &str, content: &str) -> Vec<(String, TokenId)> {
+        let shown = visible(content);
+        highlight(path, &shown)
+            .all()
+            .iter()
+            .map(|found| {
+                let text = &shown[found.span.start.0..found.span.end.0];
+                (text.to_owned(), found.token)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stand_ins_do_not_change_the_colors_around_them() {
+        for (path, text) in [
+            ("a.css", "p {\n\tcolor: red;\n\tmargin: 0;\n}\n"),
+            ("a.sql", "CREATE TABLE a (\n\tname text,\n\tid int\n);\n"),
+            ("a.go", "package a\n\nfunc b() {\n\treturn\n}\n"),
+            ("a.html", "<p>\n\t<b class=\"c\">d</b>\n</p>\n"),
+            ("Containerfile", "FROM a\nRUN b && \\\n\tc d\nUSER e\n"),
+        ] {
+            let plain = colored(path, &text.replace('\t', "    "));
+            assert!(!plain.is_empty(), "{path}");
+            assert_eq!(colored(path, text), plain, "{path}");
+            let crlf = text.replace('\n', "\r\n");
+            assert_eq!(colored(path, &crlf), plain, "{path} with CRLF");
+            let cut = text.trim_end();
+            assert_eq!(colored(path, cut), plain, "{path} with no last newline");
+        }
+        let property = colored("a.css", "p {\n\tcolor: red;\n}\n");
+        assert!(property.iter().any(|(text, _)| text == "color"));
     }
 
     #[test]
