@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{CONFIG, Config, SIGNERS, Signers, Tier, parse_signers};
 use crate::git::{Entry, Repo, text};
-use crate::record::{self, Kind, Pin, Record};
+use crate::record::{self, Body, Kind, Pin, Record, Removal};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -19,7 +19,7 @@ pub enum State {
         on: String,
         reason: String,
     },
-    /// Audited before, but not with this content. Holds the last audited blob.
+    /// Audited before, but not as it is now. Holds the last audited blob.
     Changed {
         base: String,
         on: String,
@@ -30,7 +30,10 @@ pub enum State {
 
 #[derive(Clone, Debug)]
 pub struct File {
+    /// What is there now or, when it is `gone`, what a record last said was there.
     pub entry: Entry,
+    /// Recorded once, and not in this revision.
+    pub gone: bool,
     pub tier: Tier,
     pub state: State,
 }
@@ -55,9 +58,8 @@ impl File {
 
 pub struct Report {
     pub commit: String,
+    /// Every file in the revision, and every one gone from it without an audit of the removal.
     pub files: Vec<File>,
-    /// Audited once, gone now.
-    pub removed: Vec<String>,
     /// Reasons to block that belong to no file.
     pub problems: Vec<String>,
     /// Records that do not count, and why.
@@ -73,7 +75,22 @@ impl Report {
         !self.problems.is_empty() || self.files.iter().any(File::blocks)
     }
 
-    /// What a record says about `file`.
+    /// A record of `kind` about `files`, whether they are there or gone.
+    pub fn body(&self, kind: Kind, reason: Option<String>, files: &[&File]) -> Body {
+        let (gone, there): (Vec<&File>, Vec<&File>) = files.iter().partition(|file| file.gone);
+        let removal = |file: &File| Removal {
+            path: file.entry.path.clone(),
+            base: file.entry.blob.clone(),
+        };
+        Body::new(
+            kind,
+            reason,
+            there.into_iter().map(|file| self.pin(file)).collect(),
+            gone.into_iter().map(removal).collect(),
+        )
+    }
+
+    /// What a record says about `file`, which must be there.
     pub fn pin(&self, file: &File) -> Pin {
         let base = if file.entry.path == SIGNERS {
             self.signers_base.clone()
@@ -194,20 +211,23 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
             .map(|record| format!("record {}: {} may not sign", record.id, record.key)),
     );
 
-    let mut pins: HashMap<&str, Vec<(&Record, &Pin)>> = HashMap::new();
+    let mut history: HashMap<&str, Vec<Said>> = HashMap::new();
     for record in &records {
         for pin in &record.body.files {
-            pins.entry(&pin.path).or_default().push((record, pin));
+            let said = history.entry(&pin.path).or_default();
+            said.push((record, Some(pin)));
+        }
+        for removal in &record.body.removed {
+            let said = history.entry(&removal.path).or_default();
+            said.push((record, None));
         }
     }
 
     let paths: BTreeSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
-    let removed = pins
-        .keys()
-        .filter(|path| !paths.contains(*path) && config.tier(path) == Tier::Locked)
-        .map(|path| (*path).to_owned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+    let gone: Vec<File> = history
+        .iter()
+        .filter(|(path, _)| !paths.contains(*path) && !path.starts_with(".countersign/"))
+        .filter_map(|(path, said)| gone(path, said, config.tier(path), &trust))
         .collect();
 
     let mut problems = Vec::new();
@@ -220,11 +240,14 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
         }
     }
 
-    let files = entries
+    let mut files: Vec<File> = entries
         .into_iter()
         .map(|entry| {
             let tier = config.tier(&entry.path);
-            let known = pins.get(entry.path.as_str()).map_or(&[][..], Vec::as_slice);
+            let known = history
+                .get(entry.path.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            let standing = standing(known, false);
             let state = match entry.path.as_str() {
                 _ if tier == Tier::Outside => State::Outside,
                 SIGNERS => match &trust.approved {
@@ -241,21 +264,27 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
                 // Only the newest approval counts, so going back to an older config, which may
                 // lock less, needs a signature again.
                 CONFIG => state(
-                    &entry,
-                    &known[known.len().saturating_sub(1)..],
+                    Some(&entry),
+                    &standing[standing.len().saturating_sub(1)..],
                     known,
                     &trust,
                 ),
-                _ => state(&entry, known, known, &trust),
+                _ => state(Some(&entry), standing, known, &trust),
             };
-            File { entry, tier, state }
+            File {
+                entry,
+                gone: false,
+                tier,
+                state,
+            }
         })
         .collect();
+    files.extend(gone);
+    files.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
 
     Ok(Report {
         commit,
         files,
-        removed,
         problems,
         refused,
         signers: trust.signers,
@@ -263,15 +292,57 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
     })
 }
 
-fn state(
-    entry: &Entry,
-    current: &[(&Record, &Pin)],
-    all: &[(&Record, &Pin)],
-    trust: &Trust,
-) -> State {
+/// One thing a record says about a path: what was there, or `None` when it was gone.
+type Said<'a> = (&'a Record, Option<&'a Pin>);
+
+/// What still counts of `all`, oldest first, for a path that is there or `gone`.
+///
+/// A removal ends every approval of the content before it, and content ends every removal.
+fn standing<'a, 'b>(all: &'b [Said<'a>], gone: bool) -> &'b [Said<'a>] {
+    let ended = all.iter().rposition(|(_, pin)| pin.is_none() != gone);
+    &all[ended.map_or(0, |index| index + 1)..]
+}
+
+/// The last content of a path that a person audited.
+fn last_audited<'a>(all: &[Said<'a>]) -> Option<(&'a Record, &'a Pin)> {
+    all.iter()
+        .rev()
+        .filter(|(record, _)| record.body.kind == Kind::Audit)
+        .find_map(|(record, pin)| Some((*record, (*pin)?)))
+}
+
+/// A recorded path with no file, or `None` when nobody has to know about it any more.
+fn gone(path: &str, all: &[Said], tier: Tier, trust: &Trust) -> Option<File> {
+    let state = state(None, standing(all, true), all, trust);
+    if tier == Tier::Outside || matches!(state, State::Audited { .. }) {
+        return None;
+    }
+    let pin = match last_audited(all) {
+        Some((_, pin)) => pin,
+        None => all.iter().rev().find_map(|(_, pin)| *pin)?,
+    };
+    Some(File {
+        entry: Entry {
+            path: path.to_owned(),
+            mode: pin.mode.clone(),
+            blob: pin.blob.clone(),
+        },
+        gone: true,
+        tier,
+        state,
+    })
+}
+
+/// The state of a path that holds `entry`, or nothing, when only `current` can approve that.
+fn state(entry: Option<&Entry>, current: &[Said], all: &[Said], trust: &Trust) -> State {
     let covering = |kind| {
         current.iter().rev().find(move |(record, pin)| {
-            record.body.kind == kind && pin.blob == entry.blob && pin.mode == entry.mode
+            record.body.kind == kind
+                && match (pin, entry) {
+                    (Some(pin), Some(entry)) => pin.blob == entry.blob && pin.mode == entry.mode,
+                    (None, None) => true,
+                    _ => false,
+                }
         })
     };
     if let Some((record, _)) = covering(Kind::Audit) {
@@ -287,11 +358,7 @@ fn state(
             reason: record.body.reason.clone().unwrap_or_default(),
         };
     }
-    match all
-        .iter()
-        .rev()
-        .find(|(record, _)| record.body.kind == Kind::Audit)
-    {
+    match last_audited(all) {
         Some((record, pin)) => State::Changed {
             base: pin.blob.clone(),
             on: day(record),
@@ -300,7 +367,7 @@ fn state(
     }
 }
 
-/// Audited files that `HEAD` itself changed, and files it added beside audited ones.
+/// Audited files that `HEAD` itself changed or removed, and files it added beside audited ones.
 pub fn touched(repo: &Repo, config: &Config) -> Result<Vec<String>> {
     let Ok(parent) = repo.commit("HEAD^") else {
         return Ok(Vec::new());

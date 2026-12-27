@@ -16,7 +16,7 @@ use crate::audit::{self, File, Report, State};
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
 use crate::git::Repo;
 use crate::preview::Preview;
-use crate::record::{self, Body, Kind, Pin};
+use crate::record::{self, Body, Kind};
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
 pub const GREEN: Color = Color::Rgb(166, 209, 137);
@@ -43,7 +43,7 @@ q               quit
 
 ✓ audited    ● changed    ◆ never audited
 ~ waived     ! changed, never blocks
-· outside every scope";
+✗ removed    · outside every scope";
 
 struct Node {
     name: String,
@@ -333,18 +333,19 @@ impl App {
     /// One audit, plus one waiver for each distinct reason.
     fn bodies(&self) -> Vec<Body> {
         let mut audited = Vec::new();
-        let mut waived: BTreeMap<&str, Vec<Pin>> = BTreeMap::new();
+        let mut waived: BTreeMap<&str, Vec<&File>> = BTreeMap::new();
         for (index, mark) in &self.marks {
-            let pin = self.report.pin(&self.report.files[*index]);
+            let file = &self.report.files[*index];
             match mark {
-                Mark::Audit => audited.push(pin),
-                Mark::Waive(reason) => waived.entry(reason).or_default().push(pin),
+                Mark::Audit => audited.push(file),
+                Mark::Waive(reason) => waived.entry(reason).or_default().push(file),
             }
         }
-        let audit = (!audited.is_empty()).then(|| Body::new(Kind::Audit, None, audited));
-        let waivers = waived
-            .into_iter()
-            .map(|(reason, pins)| Body::new(Kind::Waive, Some(reason.to_owned()), pins));
+        let audit = (!audited.is_empty()).then(|| self.report.body(Kind::Audit, None, &audited));
+        let waivers = waived.into_iter().map(|(reason, files)| {
+            self.report
+                .body(Kind::Waive, Some(reason.to_owned()), &files)
+        });
         audit.into_iter().chain(waivers).collect()
     }
 
@@ -450,12 +451,15 @@ impl App {
             (State::Audited { .. }, _) => ("✓", GREEN),
             (State::Waived { .. }, _) => ("~", PEACH),
             (_, Tier::Warn) => ("!", PEACH),
+            _ if file_state.gone => ("✗", RED),
             (State::Changed { .. }, _) => ("●", AMBER),
             (State::New, _) => ("◆", ACCENT),
         };
         let name = Span::raw(format!(" {}", node.name));
         let name = if file_state.tier == Tier::Outside {
             name.fg(MUTED)
+        } else if file_state.gone {
+            name.crossed_out()
         } else {
             name
         };
@@ -508,14 +512,23 @@ impl App {
             }
             (_, Some((color, message))) => Line::from(format!(" {message}").fg(*color)),
             _ => {
-                let about = match self.current().map(|(_, file)| &file.state) {
-                    Some(State::Audited { by, on }) => format!("audited by {by} on {on}"),
-                    Some(State::Waived { by, on, reason }) => {
+                let about = match self.current().map(|(_, file)| (&file.state, file.gone)) {
+                    Some((State::Changed { on, .. }, true)) => {
+                        format!("removed since the audit of {on}")
+                    }
+                    Some((State::New, true)) => "removed, never audited".to_owned(),
+                    Some((State::Waived { by, on, reason }, true)) => {
+                        format!("removal waived by {by} on {on}: {reason}")
+                    }
+                    Some((State::Audited { by, on }, _)) => format!("audited by {by} on {on}"),
+                    Some((State::Waived { by, on, reason }, false)) => {
                         format!("waived by {by} on {on}: {reason}")
                     }
-                    Some(State::Changed { on, .. }) => format!("changed since the audit of {on}"),
-                    Some(State::New) => "never audited".to_owned(),
-                    Some(State::Outside) => "outside every scope".to_owned(),
+                    Some((State::Changed { on, .. }, false)) => {
+                        format!("changed since the audit of {on}")
+                    }
+                    Some((State::New, false)) => "never audited".to_owned(),
+                    Some((State::Outside, _)) => "outside every scope".to_owned(),
                     None => String::new(),
                 };
                 let mut spans = Vec::new();
