@@ -560,6 +560,21 @@ fn a_withdrawal_at_the_same_instant_as_an_audit_blocks() {
 }
 
 #[test]
+fn an_audit_under_another_mode_does_not_lift_a_withdrawal() {
+    let repo = Fixture::audited("sha256");
+    repo.sign("alice", Kind::Withdraw, &["a/one.rs"]);
+    repo.git(&["update-index", "--chmod=+x", "a/one.rs"]);
+    repo.git(&["commit", "-q", "-m", "chmod"]);
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), [""; 0]);
+    repo.git(&["update-index", "--chmod=-x", "a/one.rs"]);
+    repo.git(&["commit", "-q", "-m", "undo"]);
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("withdrawn  a/one.rs"), "{said}");
+}
+
+#[test]
 fn the_control_files_can_be_withdrawn_and_audited_again() {
     let repo = Fixture::audited("sha256");
     repo.sign("alice", Kind::Withdraw, &[CONFIG, SIGNERS]);
@@ -1105,6 +1120,35 @@ fn the_tui_withdraws_the_last_audit_along_with_signing_the_fix() {
     assert_eq!(press(&mut app, "w"), Flow::Stay);
     let said = screen(&mut app);
     assert!(said.contains("Only a new audit covers it again"), "{said}");
+}
+
+#[test]
+fn content_audited_and_withdrawn_together_blocks() {
+    let repo = Fixture::audited("sha256");
+    // A clock ahead of this one, so that only the order they are signed in can tell the two apart.
+    repo.sign_at(Timestamp::now() + SignedDuration::from_hours(24));
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.commit("bring it back");
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+
+    // The withdrawal goes first, because marking the only file waiting may move the cursor.
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "xbad\na");
+    let bodies = app.bodies();
+    let [audit, withdrawal] = &bodies[..] else {
+        panic!("{bodies:?}")
+    };
+    assert_eq!(audit.files[0].blob, withdrawal.files[0].blob);
+    assert!(audit.created < withdrawal.created);
+    for body in &bodies {
+        record::sign(&repo.repo(), &repo.key("alice"), body, |_| true).unwrap();
+    }
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("withdrawn  a/one.rs"), "{said}");
 }
 
 #[test]
