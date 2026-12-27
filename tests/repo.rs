@@ -285,9 +285,64 @@ fn removing_a_file_that_was_only_waived_blocks() {
     let (code, said) = repo.cli(&["check"]);
     assert_eq!(code, 1, "{said}");
     assert!(
-        said.contains("removed  a/three.rs  (never audited)"),
+        said.contains("removed  a/three.rs  (no audit of it counts)"),
         "{said}"
     );
+}
+
+#[test]
+fn a_removal_outlives_the_key_that_audited_the_file() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    repo.write(SIGNERS, &repo.signer("bob"));
+    repo.commit("hand over");
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.sign("bob", Kind::Audit, &[CONFIG, "a/Cargo.toml", "a/two.rs"]);
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.contains("removed  a/one.rs  (no audit of it counts)"),
+        "{said}"
+    );
+    let shown = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+    assert!(shown.contains("fn one() {}"), "{shown}");
+
+    // Alice may no longer approve it, and what she once recorded still approves nothing.
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), [""; 0]);
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.commit("bring it back");
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+}
+
+#[test]
+fn a_removal_shows_and_records_what_was_last_there() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { waived() }\n");
+    repo.commit("edit");
+    repo.sign("alice", Kind::Waive, &["a/one.rs"]);
+    let blob = |report: &Report| {
+        let mut files = report.files.iter();
+        let file = files.find(|file| file.entry.path == "a/one.rs").unwrap();
+        file.entry.blob.clone()
+    };
+    let waived = blob(&repo.report());
+    // A key that may not sign does not decide what is shown.
+    repo.write("a/one.rs", "fn one() { stranger() }\n");
+    repo.commit("edit again");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    let report = repo.report();
+    let gone = report.files.iter().find(|file| file.gone).unwrap();
+    let body = report.body(Kind::Audit, None, &[gone]);
+    assert_eq!(body.removed[0].base, waived);
+    let said = screen(&mut App::new(repo.repo(), report, "HEAD"));
+    assert!(said.contains("waived()"), "{said}");
 }
 
 #[test]
