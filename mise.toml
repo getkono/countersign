@@ -18,7 +18,12 @@ run = "cargo fmt --all --check"
 run = "cargo clippy --all-targets --locked -- -D warnings"
 
 [tasks.test]
-run = "cargo test --locked"
+# In a linked worktree git gives its hooks GIT_DIR, which would point the fixtures at this repository.
+run = '''
+git_vars=$(git rev-parse --local-env-vars)
+unset $git_vars
+cargo test --locked
+'''
 
 [tasks.fix]
 run = ["cargo fmt --all", "cargo clippy --all-targets --fix --allow-dirty --allow-staged"]
