@@ -516,7 +516,7 @@ impl App {
                     Some((State::Changed { on, .. }, true)) => {
                         format!("removed since the audit of {on}")
                     }
-                    Some((State::New, true)) => "removed, never audited".to_owned(),
+                    Some((State::New, true)) => "removed, no audit of it counts".to_owned(),
                     Some((State::Waived { by, on, reason }, true)) => {
                         format!("removal waived by {by} on {on}: {reason}")
                     }

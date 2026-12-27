@@ -30,7 +30,7 @@ pub enum State {
 
 #[derive(Clone, Debug)]
 pub struct File {
-    /// What is there now or, when it is `gone`, what a record last said was there.
+    /// What is there now or, when it is `gone`, what was last recorded there.
     pub entry: Entry,
     /// Recorded once, and not in this revision.
     pub gone: bool,
@@ -210,6 +210,15 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
         .map(|record| format!("record {}: {} may not sign", record.id, record.key))
         .collect();
 
+    // Dropping a key ends what it approved, not the fact that its files were there. The last
+    // content recorded by a key that may sign wins over any other.
+    let named: BTreeMap<&str, &Pin> = unknown
+        .iter()
+        .chain(&records)
+        .flat_map(|record| &record.body.files)
+        .map(|pin| (pin.path.as_str(), pin))
+        .collect();
+
     let mut history: HashMap<&str, Vec<Said>> = HashMap::new();
     for record in &records {
         for pin in &record.body.files {
@@ -223,10 +232,13 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
     }
 
     let paths: BTreeSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
-    let gone: Vec<File> = history
-        .iter()
-        .filter(|(path, _)| !paths.contains(*path) && !path.starts_with(".countersign/"))
-        .filter_map(|(path, said)| gone(path, said, config.tier(path), &trust))
+    let gone: Vec<File> = named
+        .into_iter()
+        .filter(|(path, _)| !paths.contains(path) && !path.starts_with(".countersign/"))
+        .filter_map(|(path, pin)| {
+            let known = history.get(path).map_or(&[][..], Vec::as_slice);
+            gone(pin, known, config.tier(path), &trust)
+        })
         .collect();
 
     // What a broken record names cannot be believed, so a removed file may be hidden in it.
@@ -311,19 +323,16 @@ fn last_audited<'a>(all: &[Said<'a>]) -> Option<(&'a Record, &'a Pin)> {
         .find_map(|(record, pin)| Some((*record, (*pin)?)))
 }
 
-/// A recorded path with no file, or `None` when nobody has to know about it any more.
-fn gone(path: &str, all: &[Said], tier: Tier, trust: &Trust) -> Option<File> {
+/// A path with no file where `pin` was last recorded, or `None` when nobody has to know about it
+/// any more.
+fn gone(pin: &Pin, all: &[Said], tier: Tier, trust: &Trust) -> Option<File> {
     let state = state(None, standing(all, true), all, trust);
     if tier == Tier::Outside || matches!(state, State::Audited { .. }) {
         return None;
     }
-    let pin = match last_audited(all) {
-        Some((_, pin)) => pin,
-        None => all.iter().rev().find_map(|(_, pin)| *pin)?,
-    };
     Some(File {
         entry: Entry {
-            path: path.to_owned(),
+            path: pin.path.clone(),
             mode: pin.mode.clone(),
             blob: pin.blob.clone(),
         },

@@ -75,7 +75,8 @@ conflict.
 - `config.toml` and `signers` are always locked.
 - A change to `signers` counts only when signed by a key that was on the list before it. The first
   signature is trusted as it is.
-- Removing a key drops every audit it signed. To rotate a key you still trust, leave its line in place.
+- Removing a key drops every audit it signed, removals included. A file that only a dropped key recorded
+  still counts as removed once it is gone. To rotate a key you still trust, leave its line in place.
 - A record that cannot be read, or whose signature is missing or wrong, blocks until it is restored or
   deleted: there is no telling which files it named.
 
@@ -86,8 +87,8 @@ conflict.
   any SSH agent your coding agents can reach.
 - **It is not tamper-proof.** Someone who can push can remove the check from CI. It stops accidents and
   makes approvals attributable.
-- **It knows a removed file only by its records.** Delete a file together with every record that names
-  it and nothing is left to miss it. Look twice at a commit that deletes anything in `records/`.
+- **It knows a removed file only by its records.** Delete a file together with every record of what
+  it held and nothing is left to miss it. Look twice at a commit that deletes anything in `records/`.
 - **It sees files, not behavior.** Code outside every scope can change what locked code does: a
   dependency, a feature flag, the compiler, or a new file that a locked one starts to include. In that
   last case the including line does need review, and its diff is where you would notice. Audit in
