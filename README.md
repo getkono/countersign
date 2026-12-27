@@ -1,0 +1,89 @@
+# countersign
+
+Agents merge all day. `countersign` makes sure a person has read the code you consider settled before
+you **release** it, without slowing a single merge.
+
+You list the folders you have audited. When you audit a file, you sign its exact content with your SSH
+key. Any later change to it, by anyone, shows up as waiting for review, and a release check fails until
+you sign or waive it. Undo the change and the old signature counts again.
+
+> Release candidate. The record format may still change before 0.1.0.
+
+## Install
+
+```sh
+mise use github:getkono/countersign@0.1.0-rc.1
+```
+
+Or download a Linux or macOS binary from the [releases](https://github.com/getkono/countersign/releases).
+It needs `git` and `ssh-keygen` (OpenSSH 8.2 or newer) on `PATH`.
+
+## Use
+
+```sh
+countersign init --key ~/.ssh/countersign --user octocat   # once per clone
+countersign                                                # review and sign
+countersign check                                          # the release gate
+```
+
+`countersign` opens the files of `origin/master` in a tree, with the diff since your last audit beside
+it. Fetch first. Press `n` for the next file waiting, `a` once you have read it, `s` to sign everything
+you marked, and `?` for the rest. Then commit `.countersign/`.
+
+`check` looks at `HEAD`. Run it where your release is decided, with full history (`fetch-depth: 0`):
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Every locked file is audited or waived |
+| 1 | Something needs review |
+| 2 | It could not tell |
+
+`check --report` prints the same and always exits 0. For ordinary pull requests, use that.
+
+`countersign notice` belongs in a `post-commit` hook. It tells whoever made the commit, person or agent,
+that they changed audited code, and says nothing otherwise.
+
+## `.countersign/`
+
+```toml
+# config.toml
+base = "origin/master"        # what the review opens
+warn = ["**/Cargo.toml"]      # reported when changed, never blocks
+
+[scope.core]
+paths = ["crates/core/**"]    # `*` stays within a folder, `**` does not
+ignore = ["crates/core/CHANGELOG.md"]
+```
+
+```
+# signers
+SHA256:jYl7…  octocat
+```
+
+`records/` holds one signed file per review. Records are only ever added, so parallel reviews do not
+conflict.
+
+- A file passes when a signed record covers its current path, mode and content. Commits are not
+  consulted, so squashing and rebasing change nothing.
+- A new file in a scope needs review. So does a moved one.
+- A waiver covers one exact version. The next diff still starts from the last real audit.
+- `config.toml` and `signers` are always locked.
+- A change to `signers` counts only when signed by a key that was on the list before it. The first
+  signature is trusted as it is.
+- Removing a key drops every audit it signed. To rotate a key you still trust, leave its line in place.
+
+## What it cannot do
+
+- **It proves who approved which bytes, not that they were right.**
+- **It cannot protect a key.** Whoever can use the key can sign. Give it a passphrase and keep it out of
+  any SSH agent your coding agents can reach.
+- **It is not tamper-proof.** Someone who can push can remove the check from CI. It stops accidents and
+  makes approvals attributable.
+- **It sees files, not behavior.** Code outside every scope can change what locked code does: a
+  dependency, a feature flag, the compiler, or a new file that a locked one starts to include. In that
+  last case the including line does need review, and its diff is where you would notice. Audit in
+  dependency order, lock whole folders, and put manifests under `warn`.
+
+## License
+
+MIT or Apache-2.0, at your option.
