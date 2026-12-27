@@ -341,6 +341,22 @@ fn a_record_without_a_sha256_still_covers_a_submodule() {
 }
 
 #[test]
+fn a_malformed_blob_id_does_not_confuse_the_others() {
+    both(|repo| {
+        repo.sign_all("alice");
+        let named = format!("blob = \"{}\"", blob_of(repo, "a/one.rs"));
+        // Git would take this for two IDs, and answer twice, before it gets to any other.
+        repo.rewrite_records(|text| {
+            assert!(text.contains(&named));
+            text.replace(&named, r#"blob = "0\n0""#)
+        });
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 1, "{said}");
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+    });
+}
+
+#[test]
 fn a_withdrawal_holds_without_a_sha256() {
     let repo = Fixture::new("sha1");
     repo.sign_all("alice");
