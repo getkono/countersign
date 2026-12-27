@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{CONFIG, Config, SIGNERS, Signers, Tier, parse_signers};
 use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
+use crate::preview::visible_path;
 use crate::record::{self, Body, Kind, Pin, Record, Removal};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,6 +413,7 @@ fn read_contents(
     for entry in unread {
         let Entry { path, blob, .. } = &*entry;
         let digest = digests.get(blob).with_context(|| {
+            let path = visible_path(path);
             format!("blob {blob} of {path} is not in this clone (is it shallow?)")
         })?;
         entry.sha256 = Some(digest.clone());

@@ -1179,6 +1179,76 @@ fn notice_speaks_only_when_audited_code_changes() {
 }
 
 #[test]
+fn check_and_notice_spell_out_what_a_terminal_would_hide_in_a_path() {
+    let paths = ["a/evil\r  ready    fine\u{1b}[2K.rs", "a/one\u{200b}.rs"];
+    let shown = [
+        "a/evil⟨U+000D⟩  ready    fine⟨U+001B⟩[2K.rs",
+        "a/one⟨U+200B⟩.rs",
+    ];
+    both(|repo| {
+        let says = |command, code, rows: [String; 2]| {
+            let (exit, said) = repo.cli(&[command]);
+            assert_eq!(exit, code, "{said}");
+            for row in rows {
+                assert!(said.lines().any(|line| line.starts_with(&row)), "{said}");
+            }
+            assert!(!said.contains(['\r', '\u{1b}', '\u{200b}']), "{said}");
+        };
+        let rows = |label: &str| shown.map(|path| format!("  {label}{path}"));
+        repo.sign_all("alice");
+        for path in paths {
+            repo.write(path, "fn hidden() {}\n");
+        }
+        repo.commit("add");
+        says("check", 1, rows("new      "));
+        says("notice", 0, rows(""));
+
+        repo.sign("alice", Kind::Waive, &paths);
+        says("check", 0, rows("waived   "));
+        // What is signed, and compared, is the path as it is.
+        let report = repo.report();
+        let waived = report.files.iter();
+        let waived = waived.filter(|file| matches!(file.state, State::Waived { .. }));
+        let waived: Vec<&str> = waived.map(|file| file.entry.path.as_str()).collect();
+        assert_eq!(waived, paths);
+
+        repo.sign("alice", Kind::Audit, &paths);
+        assert_eq!(repo.waiting(), [""; 0]);
+        repo.sign("alice", Kind::Withdraw, &paths);
+        says("check", 1, rows("withdrawn  "));
+        repo.sign("alice", Kind::Audit, &paths);
+        for path in paths {
+            repo.write(path, "fn edited() {}\n");
+        }
+        repo.commit("edit");
+        says("check", 1, rows("changed  "));
+        says("notice", 0, rows(""));
+        for path in paths {
+            fs::remove_file(repo.root().join(path)).unwrap();
+        }
+        repo.commit("delete");
+        says("check", 1, rows("removed  "));
+    });
+}
+
+#[test]
+fn a_missing_blob_is_named_with_its_path_spelled_out() {
+    both(|repo| {
+        let path = "a/evil\r\u{1b}[2K.rs";
+        repo.write(path, "fn hidden() {}\n");
+        repo.commit("add");
+        let blob = blob_of(repo, path);
+        let (folder, name) = blob.split_at(2);
+        let object = repo.root().join(".git/objects").join(folder).join(name);
+        fs::remove_file(object).unwrap();
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 2, "{said}");
+        let error = format!("blob {blob} of a/evil⟨U+000D⟩⟨U+001B⟩[2K.rs is not in this clone");
+        assert!(said.contains(&error), "{said}");
+    });
+}
+
+#[test]
 fn init_lists_the_key_and_keeps_an_existing_config() {
     let repo = Fixture::new("sha256");
     fs::remove_file(repo.root().join(SIGNERS)).unwrap();

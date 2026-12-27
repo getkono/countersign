@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use countersign::audit::{self, Report, State, read};
 use countersign::config::{CONFIG, Config, SIGNERS, STARTER, Tier};
 use countersign::git::Repo;
+use countersign::preview::visible_path;
 use countersign::{record, tui};
 
 /// Signed human audits of source files. With no command, opens the review.
@@ -91,7 +92,7 @@ fn print(report: &Report) {
         println!("  problem  {problem}");
     }
     for file in &report.files {
-        let path = &file.entry.path;
+        let path = visible_path(&file.entry.path);
         let label = if file.tier == Tier::Warn {
             "warning"
         } else {
@@ -152,7 +153,7 @@ fn notice(repo: &Repo) -> Result<()> {
     }
     println!("countersign: this commit changes code a person has audited:");
     for path in &touched {
-        println!("  {path}");
+        println!("  {}", visible_path(path));
     }
     println!("That is allowed and blocks no merge, but a person must review it again before the");
     println!("next release. If you did not mean to change it, consider undoing that part.");
