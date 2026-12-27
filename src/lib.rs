@@ -3,4 +3,6 @@
 pub mod audit;
 pub mod config;
 pub mod git;
+pub mod preview;
 pub mod record;
+pub mod tui;

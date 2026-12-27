@@ -16,6 +16,27 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"
 jiff = { version = "1", features = ["serde"] }
+karet-core = "0.8"
+karet-diff = { version = "0.8", features = ["view"] }
+karet-editor = "0.8"
+karet-filetype = "0.8"
+karet-syntax = "0.8"
+karet-text = "0.8"
+karet-theme = { version = "0.8", features = ["view"] }
+karet-treesitter = { version = "0.8", features = [
+  "lang-bash",
+  "lang-c",
+  # karet-treesitter 0.8 does not compile `lang-typescript` without this one.
+  "lang-javascript",
+  "lang-json",
+  "lang-markdown",
+  "lang-python",
+  "lang-rust",
+  "lang-toml",
+  "lang-typescript",
+  "lang-yaml",
+] }
+ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 

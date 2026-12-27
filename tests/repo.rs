@@ -4,10 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use countersign::audit::{self, Report};
+use countersign::audit::{self, Report, State};
 use countersign::config::{CONFIG, Config, RECORDS, SIGNERS};
 use countersign::git::Repo;
 use countersign::record::{self, Body, Kind};
+use countersign::tui::{App, Flow};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tempfile::TempDir;
 
 const SCOPE: &str = "base = 'HEAD'\nwarn = ['a/Cargo.toml']\n[scope.a]\npaths = ['a/**']\n";
@@ -454,4 +458,109 @@ fn init_lists_the_key_and_keeps_an_existing_config() {
     let signers = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
     assert!(signers.contains(repo.signer("bob").trim()));
     assert_eq!(fs::read_to_string(repo.root().join(CONFIG)).unwrap(), SCOPE);
+}
+
+fn press(app: &mut App, keys: &str) -> Flow {
+    let mut flow = Flow::Stay;
+    for key in keys.chars() {
+        let code = if key == '\n' {
+            KeyCode::Enter
+        } else {
+            KeyCode::Char(key)
+        };
+        flow = app.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    flow
+}
+
+fn screen(app: &mut App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    terminal.backend().to_string()
+}
+
+#[test]
+fn the_tui_walks_the_waiting_files_and_shows_their_diff() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { changed() }\n");
+    repo.write("a/two.rs", "fn two() { also() }\n");
+    repo.commit("edit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let first = screen(&mut app);
+    assert!(first.contains("● 2 to review"), "{first}");
+    assert!(
+        first.contains("changed()") && first.contains("since last audit"),
+        "{first}"
+    );
+
+    assert_eq!(press(&mut app, "s"), Flow::Stay);
+    press(&mut app, "a");
+    let second = screen(&mut app);
+    assert!(
+        second.contains("marked") && second.contains("also()"),
+        "{second}"
+    );
+    press(&mut app, "wtoo urgent\n");
+    let third = screen(&mut app);
+    assert!(
+        third.contains("waive") && third.contains("sign 2 marked"),
+        "{third}"
+    );
+    assert_eq!(press(&mut app, "q"), Flow::Stay);
+    assert_eq!(press(&mut app, "n"), Flow::Stay);
+    assert_eq!(press(&mut app, "s"), Flow::Sign);
+}
+
+#[test]
+fn the_tui_does_not_mark_folders() {
+    let repo = Fixture::new("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "ga");
+    let said = screen(&mut app);
+    assert!(said.contains("Folders cannot be marked"), "{said}");
+}
+
+#[test]
+fn a_file_never_audited_is_shown_whole() {
+    let repo = Fixture::new("sha256");
+    let report = repo.report();
+    assert!(report.files.iter().any(|file| file.state == State::New));
+    let mut app = App::new(repo.repo(), report, "HEAD");
+    press(&mut app, "nnn");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("fn one() {}") && said.contains("never audited"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_first_signature_must_cover_the_signers() {
+    let repo = Fixture::new("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    assert_eq!(press(&mut app, "as"), Flow::Stay);
+    let said = screen(&mut app);
+    assert!(said.contains("no signature counts"), "{said}");
+    assert_eq!(press(&mut app, "as"), Flow::Sign);
+}
+
+#[test]
+fn nothing_hides_past_the_edge_of_the_pane() {
+    let repo = Fixture::audited("sha256");
+    let long = format!("fn one() {{}} //{}evil()\n", " ".repeat(200));
+    repo.write("a/one.rs", &long);
+    repo.write("a/three.rs", &long);
+    repo.commit("edit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let diff = screen(&mut app);
+    assert!(
+        diff.contains("since last audit") && diff.contains("evil()"),
+        "{diff}"
+    );
+    press(&mut app, "n");
+    let whole = screen(&mut app);
+    assert!(
+        whole.contains("a/three.rs") && whole.contains("evil()"),
+        "{whole}"
+    );
 }

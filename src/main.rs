@@ -6,14 +6,20 @@ use clap::{Parser, Subcommand};
 use countersign::audit::{self, Report, State, read};
 use countersign::config::{CONFIG, Config, SIGNERS, STARTER, Tier};
 use countersign::git::Repo;
-use countersign::record;
+use countersign::{record, tui};
 
-/// Signed human audits of source files.
+/// Signed human audits of source files. With no command, opens the review.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    /// Review this revision instead of the config's `base`
+    #[arg(long)]
+    rev: Option<String>,
+    /// SSH key to sign with, instead of `git config countersign.key`
+    #[arg(long)]
+    key: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -43,7 +49,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let forgiving = matches!(
         cli.command,
-        Command::Check { report: true, .. } | Command::Notice
+        Some(Command::Check { report: true, .. } | Command::Notice)
     );
     match run(cli) {
         Ok(true) => ExitCode::SUCCESS,
@@ -62,13 +68,14 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<bool> {
     let repo = Repo::discover(Path::new("."))?;
     match cli.command {
-        Command::Check { rev, report } => {
+        None => tui::run(repo, cli.rev.as_deref(), cli.key).map(|()| true),
+        Some(Command::Check { rev, report }) => {
             let found = audit::report(&repo, &config(&repo)?, &rev)?;
             print(&found);
             Ok(report || !found.blocked())
         }
-        Command::Notice => notice(&repo).map(|()| true),
-        Command::Init { key, user } => init(&repo, &key, &user).map(|()| true),
+        Some(Command::Notice) => notice(&repo).map(|()| true),
+        Some(Command::Init { key, user }) => init(&repo, &key, &user).map(|()| true),
     }
 }
 
