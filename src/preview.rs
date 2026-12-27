@@ -312,6 +312,10 @@ fn is_hidden(c: char) -> bool {
             | '\u{fffc}'
             | '\u{13441}'..='\u{13442}'
             | '\u{1d159}'
+            // Format controls that only act on the text around them.
+            | '\u{70f}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{13430}'..='\u{13440}'
             // Private use: whatever the font makes of it, often nothing.
             | '\u{e000}'..='\u{f8ff}'
             | '\u{f0000}'..='\u{10ffff}')
@@ -416,6 +420,19 @@ mod tests {
         }
         // Composed and not, the same letter to look at.
         assert_eq!(visible("\u{e9} e\u{301}\n"), "\u{e9} e⟨U+0301⟩\n");
+    }
+
+    #[test]
+    fn format_controls_without_a_shape_are_spelled_out() {
+        for c in "\u{70f}"
+            .chars()
+            .chain('\u{fff9}'..='\u{fffb}')
+            .chain('\u{13430}'..='\u{13442}')
+        {
+            assert_eq!(visible(format!("{c}\n")), format!("⟨U+{:04X}⟩\n", c as u32));
+        }
+        // These are drawn, though Unicode has them as format controls too.
+        assert_eq!(visible("\u{600}\u{6dd}\n"), "\u{600}\u{6dd}\n");
     }
 
     #[test]
