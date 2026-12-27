@@ -5,7 +5,7 @@ you **release** it, without slowing a single merge.
 
 You list the folders you have audited. When you audit a file, you sign its exact content with your SSH
 key. Any later change to it, by anyone, shows up as waiting for review, and a release check fails until
-you sign or waive it. Undo the change and the old signature counts again.
+you sign or waive it. Deleting it is a change too. Undo the change and the old signature counts again.
 
 > Release candidate. The record format may still change before 0.1.0.
 
@@ -67,6 +67,10 @@ conflict.
 - A file passes when a signed record covers its current path, mode and content. Commits are not
   consulted, so squashing and rebasing change nothing.
 - A new file in a scope needs review. So does a moved one.
+- Removing a file needs a signature or a waiver too, and so does the old path of a moved one. It covers
+  the path until a file is there again. That file then needs review, even with its old content.
+- A file that a record names but the checked revision lacks counts as removed, even when it was audited
+  on a branch that is not merged yet.
 - A waiver covers one exact version. The next diff still starts from the last real audit.
 - `config.toml` and `signers` are always locked.
 - A change to `signers` counts only when signed by a key that was on the list before it. The first
@@ -80,6 +84,8 @@ conflict.
   any SSH agent your coding agents can reach.
 - **It is not tamper-proof.** Someone who can push can remove the check from CI. It stops accidents and
   makes approvals attributable.
+- **It knows a removed file only by its records.** Delete a file together with every record that names
+  it and nothing is left to miss it. Look twice at a commit that deletes anything in `records/`.
 - **It sees files, not behavior.** Code outside every scope can change what locked code does: a
   dependency, a feature flag, the compiler, or a new file that a locked one starts to include. In that
   last case the including line does need review, and its diff is where you would notice. Audit in
