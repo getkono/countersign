@@ -234,6 +234,8 @@ pub fn visible(content: impl AsRef<[u8]>) -> String {
         let text = chunk.valid();
         let mut word_end = 0;
         let mut ascii_word = false;
+        let mut spaces_end = 0;
+        let mut ends_line = false;
         for (index, c) in text.char_indices() {
             if index >= word_end {
                 let rest = &text[index..];
@@ -241,10 +243,16 @@ pub fn visible(content: impl AsRef<[u8]>) -> String {
                 word_end = index + word.len();
                 ascii_word = word.contains(|c: char| c.is_ascii_alphabetic());
             }
+            if c == ' ' && index >= spaces_end {
+                let after = text[index..].trim_start_matches(' ');
+                spaces_end = text.len() - after.len();
+                ends_line = after.starts_with('\n');
+            }
             match c {
                 '\n' => out.push(c),
                 '\t' => out.push_str("⇥   "),
                 '\r' if text[index + 1..].starts_with('\n') => out.push('␍'),
+                ' ' if ends_line => out.push_str("⟨U+0020⟩"),
                 _ if is_stand_in(c) || is_hidden(c) || ascii_word && LOOKALIKES.contains(c) => {
                     out.push_str(&format!("⟨U+{:04X}⟩", c as u32));
                 }
@@ -440,6 +448,14 @@ mod tests {
     fn stand_ins_in_the_file_are_spelled_out() {
         assert_eq!(visible("⇥   ␍\n"), "⟨U+21E5⟩   ⟨U+240D⟩\n");
         assert_eq!(visible("⟨FF⟩\n"), "⟨U+27E8⟩FF⟩\n");
+    }
+
+    #[test]
+    fn spaces_that_end_a_line_are_spelled_out() {
+        assert_eq!(visible(" a b  \n"), " a b⟨U+0020⟩⟨U+0020⟩\n");
+        assert_eq!(visible(" \n\t \n"), "⟨U+0020⟩\n⇥   ⟨U+0020⟩\n");
+        // Something to see comes after these already.
+        assert_eq!(visible("a \r\nb "), "a ␍\nb ⟨no newline⟩");
     }
 
     #[test]
