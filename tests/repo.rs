@@ -1484,3 +1484,32 @@ fn a_change_the_terminal_would_hide_is_shown() {
         assert!(said.contains(removed) && said.contains(added), "{said}");
     }
 }
+
+#[test]
+fn only_a_mode_change_is_called_the_same_content() {
+    for content in ["fn one() {}\n", "a\0b"] {
+        let repo = Fixture::new("sha256");
+        repo.write("a/one.rs", content);
+        repo.commit("old");
+        repo.sign_all("alice");
+        repo.git(&["update-index", "--chmod=+x", "a/one.rs"]);
+        repo.git(&["commit", "-q", "-m", "mode"]);
+        let said = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+        for part in ["a/one.rs  mode 100755", "Same content as the last audit."] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+    let said = screen_after(b"a\0b", b"a\0c");
+    assert!(said.contains("Binary file, 3 bytes."), "{said}");
+}
+
+/// Git can give two contents of a control file one blob ID, because it filters what it hashes.
+#[test]
+fn a_control_file_that_differs_only_on_disk_shows_its_change() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["config", "core.autocrlf", "input"]);
+    repo.write(CONFIG, &SCOPE.replace('\n', "\r\n"));
+    assert_eq!(repo.waiting(), [CONFIG]);
+    let said = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+    assert!(said.contains("+[scope.a]␍"), "{said}");
+}

@@ -77,6 +77,13 @@ impl Preview {
         } else {
             format!("  mode {}", file.entry.mode)
         };
+        // Compared as bytes: a control file on disk may differ from what git made its blob ID of.
+        if old.as_ref() == Some(&new) {
+            return Self::note(
+                format!("{path}{mode}"),
+                "Same content as the last audit. Its mode changed, or it was removed and is back.",
+            );
+        }
         if new.contains(&0) || old.as_ref().is_some_and(|old| old.contains(&0)) {
             let note = format!("Binary file, {} bytes. Blob {}", new.len(), file.entry.blob);
             return Self::note(format!("{path}{mode}"), note);
@@ -85,12 +92,6 @@ impl Preview {
         let (title, body) = match old {
             Some(old) => {
                 let old = visible(&old);
-                if old == new {
-                    return Self::note(
-                        path,
-                        "Same content as the last audit. Its mode changed, or it was removed and is back.",
-                    );
-                }
                 (
                     format!("{path}{mode}  since last audit"),
                     Body::Diff {
