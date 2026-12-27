@@ -389,14 +389,15 @@ impl App {
             let file = &self.report.files[*index];
             withdrawn.entry(reason).or_default().push(file);
         }
-        let mut bodies = Vec::new();
+        let mut bodies: Vec<Body> = Vec::new();
         if !audited.is_empty() {
             bodies.push(self.report.body(Kind::Audit, None, &audited));
         }
         for (kind, reasons) in [(Kind::Waive, waived), (Kind::Withdraw, withdrawn)] {
             for (reason, files) in reasons {
                 let reason = Some(reason.to_owned());
-                bodies.push(self.report.body(kind, reason, &files));
+                let last = bodies.last().map(|body| body.created);
+                bodies.push(self.report.body(kind, reason, &files).after(last));
             }
         }
         bodies

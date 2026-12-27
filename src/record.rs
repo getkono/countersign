@@ -71,6 +71,16 @@ impl Body {
             removed,
         }
     }
+
+    /// Dated later than `earlier`, however far behind this clock runs.
+    pub fn after(mut self, earlier: Option<jiff::Timestamp>) -> Self {
+        if let Some(earlier) = earlier {
+            // Nothing is later than the last timestamp there is. `load` settles that tie.
+            let next = earlier.checked_add(jiff::SignedDuration::from_nanos(1));
+            self.created = self.created.max(next.unwrap_or(earlier));
+        }
+        self
+    }
 }
 
 /// A record whose signature is valid. Whether its key is allowed is decided later.
@@ -111,7 +121,11 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
             Err(err) => broken.push(format!("record {id}: {err}")),
         }
     }
-    records.sort_by(|a, b| (a.body.created, &a.id).cmp(&(b.body.created, &b.id)));
+    // At the same instant a withdrawal is last, so that a tie blocks.
+    records.sort_by_cached_key(|record| {
+        let withdraws = record.body.kind == Kind::Withdraw;
+        (record.body.created, withdraws, record.id.clone())
+    });
     Ok((records, broken))
 }
 

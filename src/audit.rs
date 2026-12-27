@@ -82,6 +82,8 @@ pub struct Report {
     pub signers: Signers,
     /// The signers blob the next change of signers must be compared with.
     pub signers_base: Option<String>,
+    /// When the newest record was made. The next one must be later to count as newer.
+    pub newest: Option<jiff::Timestamp>,
 }
 
 impl Report {
@@ -95,7 +97,7 @@ impl Report {
     pub fn body(&self, kind: Kind, reason: Option<String>, files: &[&File]) -> Body {
         if kind == Kind::Withdraw {
             let pins = files.iter().filter_map(|file| file.audited.clone());
-            return Body::new(kind, reason, pins.collect(), Vec::new());
+            return Body::new(kind, reason, pins.collect(), Vec::new()).after(self.newest);
         }
         let (gone, there): (Vec<&File>, Vec<&File>) = files.iter().partition(|file| file.gone);
         let removal = |file: &File| Removal {
@@ -108,6 +110,7 @@ impl Report {
             there.into_iter().map(|file| self.pin(file)).collect(),
             gone.into_iter().map(removal).collect(),
         )
+        .after(self.newest)
     }
 
     /// What a record says about `file`, which must be there.
@@ -338,6 +341,7 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
         refused,
         signers: trust.signers,
         signers_base: trust.approved.map(|ok| ok.blob),
+        newest: records.last().map(|record| record.body.created),
     })
 }
 

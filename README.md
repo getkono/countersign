@@ -79,6 +79,8 @@ conflict.
 - A withdrawal takes back every earlier audit and waiver of one exact version of a file, and says
   why. That version blocks whenever it is at that path, also after a revert, until a newer audit covers
   it. A waiver cannot. 0.1.0-rc.2 and older skip withdrawals, so check with a newer version.
+- Records count in the order of their dates. A new one is dated after every record already in its clone,
+  even when the signer's clock is behind. Reviews made apart in two clones go by their clocks.
 - `config.toml` and `signers` are always locked.
 - A change to `signers` counts only when signed by a key that was on the list before it. The first
   signature is trusted as it is.

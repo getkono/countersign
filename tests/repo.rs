@@ -9,6 +9,7 @@ use countersign::config::{CONFIG, Config, RECORDS, SIGNERS};
 use countersign::git::Repo;
 use countersign::record::{self, Kind};
 use countersign::tui::{App, Flow};
+use jiff::{SignedDuration, Timestamp};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -135,6 +136,16 @@ impl Fixture {
         let body = report.body(kind, reason, &files);
         // Any key may sign here: refusing the wrong ones is what the tests look at.
         record::sign(&self.repo(), &self.key(key), &body, |_| true).unwrap();
+    }
+
+    /// An audit of `a/one.rs` by alice, whose clock says `created`.
+    fn sign_at(&self, created: Timestamp) {
+        let report = self.report();
+        let mut files = report.files.iter();
+        let file = files.find(|file| file.entry.path == "a/one.rs").unwrap();
+        let mut body = report.body(Kind::Audit, None, &[file]);
+        body.created = created;
+        record::sign(&self.repo(), &self.key("alice"), &body, |_| true).unwrap();
     }
 
     /// A record countersign itself would not write, with a valid signature.
@@ -518,6 +529,34 @@ fn withdrawing_what_is_there_now_blocks_at_once() {
     repo.commit("fix");
     let (_, said) = repo.cli(&["check"]);
     assert!(said.contains("changed  a/one.rs"), "{said}");
+}
+
+#[test]
+fn a_clock_that_runs_behind_does_not_reorder_records() {
+    let repo = Fixture::audited("sha256");
+    repo.sign_at(Timestamp::now() + SignedDuration::from_hours(24));
+    repo.sign("alice", Kind::Withdraw, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
+fn a_withdrawal_at_the_same_instant_as_an_audit_blocks() {
+    let repo = Fixture::audited("sha256");
+    // Nothing can be dated later than this.
+    repo.sign_at(Timestamp::MAX);
+    // Named to sort after the withdrawal, so that only the kinds can put them in order.
+    let mut records = repo.records().into_iter();
+    let latest = |path: &PathBuf| path.to_str().unwrap().contains("/9999");
+    let old = records.find(latest).unwrap().with_extension("");
+    let old = old.with_extension("toml");
+    let text = fs::read_to_string(&old).unwrap();
+    fs::remove_file(old.with_extension("toml.sig")).unwrap();
+    fs::remove_file(&old).unwrap();
+    repo.write_record("alice", &old.with_file_name("z.toml"), &text);
+    repo.sign("alice", Kind::Withdraw, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
 }
 
 #[test]
