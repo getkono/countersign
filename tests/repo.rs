@@ -137,6 +137,16 @@ impl Fixture {
         record::sign(&self.repo(), &self.key(key), &body, |_| true).unwrap();
     }
 
+    /// A record countersign itself would not write, with a valid signature.
+    fn write_record(&self, key: &str, path: &Path, text: &str) {
+        fs::write(path, text).unwrap();
+        let _ = fs::remove_file(path.with_extension("toml.sig"));
+        let (key, path) = (self.key(key), path.to_str().unwrap());
+        let key = key.to_str().unwrap();
+        let args = ["-q", "-Y", "sign", "-n", "countersign", "-f", key, path];
+        run(&self.root(), "ssh-keygen", &args);
+    }
+
     fn sign_all(&self, key: &str) {
         let report = self.report();
         let waiting: Vec<&str> = report
@@ -425,11 +435,7 @@ fn a_broken_record_cannot_hide_a_removal() {
         let sig = toml.with_extension("toml.sig");
         fs::remove_file(&sig).unwrap();
         if signed {
-            fs::write(toml, "not a record").unwrap();
-            let (key, toml) = (repo.key("alice"), toml.to_str().unwrap());
-            let key = key.to_str().unwrap();
-            let args = ["-q", "-Y", "sign", "-n", "countersign", "-f", key, toml];
-            run(&repo.root(), "ssh-keygen", &args);
+            repo.write_record("alice", toml, "not a record");
         }
         repo.git(&["rm", "-q", "a/one.rs"]);
         repo.commit("delete");
@@ -440,6 +446,26 @@ fn a_broken_record_cannot_hide_a_removal() {
         assert!(said.contains("problem  record "), "{said}");
         assert_eq!(said.contains("missing or invalid signature"), !signed);
     }
+}
+
+#[test]
+fn a_record_in_a_later_format_is_not_a_pass() {
+    let repo = Fixture::audited("sha256");
+    let path = repo.root().join(RECORDS).join("later.toml");
+    for text in [
+        "version = 2\n",
+        "version = 2\nkind = 'later'\ncreated = 'never'\n[[else]]\nx = 1\n",
+    ] {
+        repo.write_record("alice", &path, text);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("record later is format 2"), "{said}");
+    }
+    // Without a format it is no record at all, which is known, so it blocks.
+    repo.write_record("alice", &path, "kind = 'audit'\n");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("problem  record later"), "{said}");
 }
 
 #[test]

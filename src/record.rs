@@ -14,6 +14,9 @@ use crate::git::Repo;
 /// Keeps a signature made for anything else from counting here.
 const NAMESPACE: &str = "countersign";
 
+/// The record format written and read here.
+const VERSION: u32 = 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -58,7 +61,7 @@ pub struct Body {
 impl Body {
     pub fn new(kind: Kind, reason: Option<String>, files: Vec<Pin>, removed: Vec<Removal>) -> Self {
         Self {
-            version: 1,
+            version: VERSION,
             kind,
             created: jiff::Timestamp::now(),
             reason,
@@ -94,24 +97,40 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
             broken.push(format!("record {id}: missing or invalid signature"));
             continue;
         };
-        match std::str::from_utf8(&bytes)
-            .map_err(anyhow::Error::from)
-            .and_then(|text| Ok(toml::from_str::<Body>(text)?))
-        {
-            Ok(body) if body.version == 1 => records.push(Record {
+        match parse(&bytes) {
+            Ok(Parsed::Body(body)) => records.push(Record {
                 id: id.into_owned(),
                 key,
                 body,
             }),
-            Ok(body) => bail!(
-                "record {id} is format {}; this countersign is too old to read it",
-                body.version
-            ),
+            Ok(Parsed::Newer(version)) => {
+                bail!("record {id} is format {version}; this countersign is too old to read it")
+            }
             Err(err) => broken.push(format!("record {id}: {err}")),
         }
     }
     records.sort_by(|a, b| (a.body.created, &a.id).cmp(&(b.body.created, &b.id)));
     Ok((records, broken))
+}
+
+enum Parsed {
+    Body(Body),
+    /// Written in this other format, so nothing else in it can be understood.
+    Newer(u32),
+}
+
+/// The format comes first: a later one may hold fields and kinds that do not parse here.
+fn parse(bytes: &[u8]) -> Result<Parsed> {
+    #[derive(Deserialize)]
+    struct Format {
+        version: u32,
+    }
+    let text = std::str::from_utf8(bytes)?;
+    let Format { version } = toml::from_str(text)?;
+    if version != VERSION {
+        return Ok(Parsed::Newer(version));
+    }
+    Ok(Parsed::Body(toml::from_str(text)?))
 }
 
 /// Write `body` and sign it with `key`. Returns the record's id.
