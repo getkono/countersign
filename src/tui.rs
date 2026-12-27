@@ -38,6 +38,7 @@ ctrl-d ctrl-u   half a page of the file
 
 a               mark as audited, or unmark
 w               waive with a reason
+x               withdraw the last audit, with a reason
 s               sign everything marked
 q               quit
 
@@ -67,7 +68,8 @@ enum Mark {
 enum Mode {
     Browse,
     Help,
-    Reason(String),
+    /// Why the selected file is waived, or its last audit withdrawn.
+    Reason(Kind, String),
     Leave,
 }
 
@@ -86,6 +88,8 @@ pub struct App {
     selected: usize,
     top: usize,
     marks: BTreeMap<usize, Mark>,
+    /// Reasons to withdraw the last audited version. That version may not be the one a mark is for.
+    withdrawals: BTreeMap<usize, String>,
     preview: Option<Preview>,
     mode: Mode,
     message: Option<(Color, String)>,
@@ -105,6 +109,7 @@ impl App {
             selected: 0,
             top: 0,
             marks: BTreeMap::new(),
+            withdrawals: BTreeMap::new(),
             preview: None,
             mode: Mode::Browse,
             message: None,
@@ -210,6 +215,24 @@ impl App {
         None
     }
 
+    /// Whether the selected file has an audit to withdraw, or a message saying why not.
+    fn withdrawable(&mut self) -> Option<usize> {
+        let problem = match self.current() {
+            None => "Select a file to withdraw its last audit.",
+            Some((_, file)) if file.tier == Tier::Outside => "This file is outside every scope.",
+            Some((index, file)) if file.audited.is_some() => return Some(index),
+            Some(_) => "There is no audit to withdraw here.",
+        };
+        self.message = Some((AMBER, problem.to_owned()));
+        None
+    }
+
+    /// The files something will be signed about.
+    fn marked(&self) -> usize {
+        let both = self.withdrawals.keys();
+        self.marks.len() + both.filter(|file| !self.marks.contains_key(file)).count()
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Flow {
         self.message = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -226,14 +249,19 @@ impl App {
                     Flow::Stay
                 };
             }
-            Mode::Reason(mut reason) => {
+            Mode::Reason(kind, mut reason) => {
                 match key.code {
                     KeyCode::Esc => return Flow::Stay,
                     KeyCode::Enter if !reason.trim().is_empty() => {
                         if let Some((index, _)) = self.current() {
                             let reason = reason.trim().to_owned();
-                            self.marks.insert(index, Mark::Waive(reason));
-                            self.seek(true, true);
+                            if kind == Kind::Withdraw {
+                                // Stay here: what replaced that version may still need review.
+                                self.withdrawals.insert(index, reason);
+                            } else {
+                                self.marks.insert(index, Mark::Waive(reason));
+                                self.seek(true, true);
+                            }
                         }
                         return Flow::Stay;
                     }
@@ -243,7 +271,7 @@ impl App {
                     KeyCode::Char(c) if !ctrl => reason.push(c),
                     _ => {}
                 }
-                self.mode = Mode::Reason(reason);
+                self.mode = Mode::Reason(kind, reason);
                 return Flow::Stay;
             }
         }
@@ -251,7 +279,7 @@ impl App {
         match key.code {
             KeyCode::Char('d') if ctrl => self.scroll(page),
             KeyCode::Char('u') if ctrl => self.scroll(-page),
-            KeyCode::Char('q') if self.marks.is_empty() => return Flow::Quit,
+            KeyCode::Char('q') if self.marked() == 0 => return Flow::Quit,
             KeyCode::Char('q') => self.mode = Mode::Leave,
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('j') | KeyCode::Down => self.step(1),
@@ -305,10 +333,17 @@ impl App {
                 if let Some(index) = self.markable(Kind::Waive)
                     && self.marks.remove(&index).is_none()
                 {
-                    self.mode = Mode::Reason(String::new());
+                    self.mode = Mode::Reason(Kind::Waive, String::new());
                 }
             }
-            KeyCode::Char('s') if self.marks.is_empty() => {
+            KeyCode::Char('x') => {
+                if let Some(index) = self.withdrawable()
+                    && self.withdrawals.remove(&index).is_none()
+                {
+                    self.mode = Mode::Reason(Kind::Withdraw, String::new());
+                }
+            }
+            KeyCode::Char('s') if self.marked() == 0 => {
                 self.message = Some((AMBER, "Mark files with `a` first.".to_owned()));
             }
             KeyCode::Char('s') if !self.signers_settled() => {
@@ -336,10 +371,13 @@ impl App {
         }
     }
 
-    /// One audit, plus one waiver for each distinct reason.
-    fn bodies(&self) -> Vec<Body> {
+    /// One audit, plus one waiver and one withdrawal for each distinct reason.
+    ///
+    /// Withdrawals are last, so nothing signed along with one covers what it takes back.
+    pub fn bodies(&self) -> Vec<Body> {
         let mut audited = Vec::new();
         let mut waived: BTreeMap<&str, Vec<&File>> = BTreeMap::new();
+        let mut withdrawn: BTreeMap<&str, Vec<&File>> = BTreeMap::new();
         for (index, mark) in &self.marks {
             let file = &self.report.files[*index];
             match mark {
@@ -347,12 +385,21 @@ impl App {
                 Mark::Waive(reason) => waived.entry(reason).or_default().push(file),
             }
         }
-        let audit = (!audited.is_empty()).then(|| self.report.body(Kind::Audit, None, &audited));
-        let waivers = waived.into_iter().map(|(reason, files)| {
-            self.report
-                .body(Kind::Waive, Some(reason.to_owned()), &files)
-        });
-        audit.into_iter().chain(waivers).collect()
+        for (index, reason) in &self.withdrawals {
+            let file = &self.report.files[*index];
+            withdrawn.entry(reason).or_default().push(file);
+        }
+        let mut bodies = Vec::new();
+        if !audited.is_empty() {
+            bodies.push(self.report.body(Kind::Audit, None, &audited));
+        }
+        for (kind, reasons) in [(Kind::Waive, waived), (Kind::Withdraw, withdrawn)] {
+            for (reason, files) in reasons {
+                let reason = Some(reason.to_owned());
+                bodies.push(self.report.body(kind, reason, &files));
+            }
+        }
+        bodies
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
@@ -475,9 +522,14 @@ impl App {
             Some(Mark::Waive(_)) => "waive".fg(PEACH),
             None => Span::raw(""),
         };
+        let withdraw = match (self.withdrawals.get(&file), &mark) {
+            (None, _) => "",
+            (Some(_), mark) if mark.content.is_empty() => "withdraw",
+            (Some(_), _) => "withdraw + ",
+        };
         (
             Line::from(vec![indent, " ".into(), glyph.fg(color), name]),
-            mark.into(),
+            Line::from(vec![withdraw.fg(RED), mark]),
         )
     }
 
@@ -508,8 +560,11 @@ impl App {
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
         let line = match (&self.mode, &self.message) {
-            (Mode::Reason(reason), _) => Line::from(vec![
-                " Reason for waiving: ".fg(PEACH),
+            (Mode::Reason(kind, reason), _) => Line::from(vec![
+                match kind {
+                    Kind::Withdraw => " Reason for withdrawing the last audit: ".fg(RED),
+                    _ => " Reason for waiving: ".fg(PEACH),
+                },
                 reason.as_str().into(),
                 "▏".fg(ACCENT),
                 "  enter to confirm, esc to cancel".fg(MUTED),
@@ -542,18 +597,25 @@ impl App {
                     None => String::new(),
                 };
                 let mut spans = Vec::new();
+                let current = self.current().map(|(_, file)| file);
+                let withdrawable = current
+                    .is_some_and(|file| file.tier != Tier::Outside && file.audited.is_some());
                 for (key, does) in [
                     ("a", "audited"),
                     ("w", "waive"),
+                    ("x", "withdraw"),
                     ("n", "next"),
                     ("?", "help"),
                 ] {
+                    if key == "x" && !withdrawable {
+                        continue;
+                    }
                     spans.push(format!(" {key} ").fg(ACCENT));
                     spans.push(format!("{does} ").fg(MUTED));
                 }
-                if !self.marks.is_empty() {
+                if self.marked() > 0 {
                     spans.push(
-                        format!(" s sign {} marked ", self.marks.len())
+                        format!(" s sign {} marked ", self.marked())
                             .fg(GREEN)
                             .bold(),
                     );
@@ -701,11 +763,11 @@ fn sign(app: &App, key: Option<&Path>) -> Result<usize> {
             .ok()
             .context("no signing key; pass --key or run `git config countersign.key <path>`")?,
     };
-    println!("Signing {} files with {}", app.marks.len(), key.display());
+    println!("Signing {} files with {}", app.marked(), key.display());
     for body in app.bodies() {
         record::sign(&app.repo, &key, &body, |key| {
             app.report.signers.contains_key(key)
         })?;
     }
-    Ok(app.marks.len())
+    Ok(app.marked())
 }

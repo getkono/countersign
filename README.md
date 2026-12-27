@@ -32,6 +32,9 @@ countersign check                                          # the release gate
 it. Fetch first. Press `n` for the next file waiting, `a` once you have read it, `s` to sign everything
 you marked, and `?` for the rest. Then commit `.countersign/`.
 
+Found a flaw in something you audited? Press `x` on the file to withdraw its last audit and say why.
+Do it before you sign the fix, or together with it: `x` always means the last audited version.
+
 `check` looks at `HEAD`. Run it where your release is decided, with full history (`fetch-depth: 0`):
 
 | Exit | Meaning |
@@ -73,7 +76,7 @@ conflict.
 - A file that a record names but the checked revision lacks counts as removed, even when it was audited
   on a branch that is not merged yet.
 - A waiver covers one exact version. The next diff still starts from the last real audit.
-- A signed withdrawal takes back every earlier audit and waiver of one exact version of a file, and says
+- A withdrawal takes back every earlier audit and waiver of one exact version of a file, and says
   why. That version blocks whenever it is at that path, also after a revert, until a newer audit covers
   it. A waiver cannot. 0.1.0-rc.2 and older skip withdrawals, so check with a newer version.
 - `config.toml` and `signers` are always locked.

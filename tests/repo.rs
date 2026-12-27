@@ -1022,6 +1022,100 @@ fn a_removed_file_whose_content_is_missing_says_so() {
 }
 
 #[test]
+fn the_tui_withdraws_the_last_audit_along_with_signing_the_fix() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { fixed() }\n");
+    repo.commit("fix");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    assert!(screen(&mut app).contains("x withdraw"));
+    press(&mut app, "xleaks");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("Reason for withdrawing the last audit: leaks"),
+        "{said}"
+    );
+    press(&mut app, "\n");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("sign 1 marked") && said.contains("● one.rs"),
+        "{said}"
+    );
+    // A second press takes it off again, and an empty reason is not taken.
+    press(&mut app, "x");
+    assert!(!screen(&mut app).contains("marked"));
+    press(&mut app, "x\nleaks\na");
+    let said = screen(&mut app);
+    assert!(said.contains("withdraw + marked"), "{said}");
+    assert!(said.contains("sign 1 marked"), "{said}");
+    assert_eq!(press(&mut app, "q"), Flow::Stay);
+    assert_eq!(press(&mut app, "n"), Flow::Stay);
+    assert_eq!(press(&mut app, "s"), Flow::Sign);
+    for body in app.bodies() {
+        record::sign(&repo.repo(), &repo.key("alice"), &body, |_| true).unwrap();
+    }
+    assert_eq!(repo.waiting(), [""; 0]);
+
+    repo.git(&["revert", "--no-edit", "HEAD"]);
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.contains("withdrawn  a/one.rs") && said.contains(": leaks)"),
+        "{said}"
+    );
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    assert_eq!(press(&mut app, "w"), Flow::Stay);
+    let said = screen(&mut app);
+    assert!(said.contains("Only a new audit covers it again"), "{said}");
+}
+
+#[test]
+fn the_tui_withdraws_only_what_was_audited() {
+    let repo = Fixture::new("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    assert!(!screen(&mut app).contains("x withdraw"));
+    press(&mut app, "x");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("There is no audit to withdraw here"),
+        "{said}"
+    );
+    press(&mut app, "gx");
+    let said = screen(&mut app);
+    assert!(said.contains("Select a file to withdraw"), "{said}");
+
+    // What is there now can be withdrawn too, but only once.
+    repo.sign_all("alice");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "jxbad\n");
+    let bodies = app.bodies();
+    assert_eq!(bodies.len(), 1);
+    record::sign(&repo.repo(), &repo.key("alice"), &bodies[0], |_| true).unwrap();
+    assert_eq!(repo.waiting(), [CONFIG]);
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "x");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("There is no audit to withdraw here"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_help_fits() {
+    let repo = Fixture::new("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "?");
+    let said = screen(&mut app);
+    for part in [
+        "withdraw the last audit",
+        "⊘ withdrawn",
+        "outside every scope",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+}
+
+#[test]
 fn the_tui_does_not_mark_folders() {
     let repo = Fixture::new("sha256");
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
