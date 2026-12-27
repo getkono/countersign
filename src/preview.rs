@@ -271,7 +271,7 @@ pub fn visible(content: impl AsRef<[u8]>) -> String {
 
 /// Cyrillic and Greek letters drawn like an ASCII one. In a word that has ASCII letters too, they are
 /// spelled out.
-const LOOKALIKES: &str = "АВЕЅІЈКМНОРСТУХҮԌԚԜаеорсухѕіјһӏԁԛԝΑΒΕΖΗΙΚΜΝΟΡΤΥΧϹͿονϲϳ";
+const LOOKALIKES: &str = "АВЕЅІЈКМНОРСТУХѴҮӀԌԚԜаеорсухѕіјѵүһӏԁԛԝΑΒΕΖΗΙΚΜΝΟΡΤΥΧϹͿονϲϳ";
 
 fn in_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -439,6 +439,10 @@ mod tests {
     fn letters_that_pass_for_ascii_are_spelled_out_among_ascii_ones() {
         assert_eq!(visible("is_\u{430}dmin()\n"), "is_⟨U+0430⟩dmin()\n");
         assert_eq!(visible("\u{39f}K \u{440}ay\n"), "⟨U+039F⟩K ⟨U+0440⟩ay\n");
+        assert_eq!(
+            visible("\u{4c0}f is_\u{4af} \u{474}ec \u{475}ec\n"),
+            "⟨U+04C0⟩f is_⟨U+04AF⟩ ⟨U+0474⟩ec ⟨U+0475⟩ec\n"
+        );
         let plain = "// просто текст, not а word; Δx = 2а\n";
         assert_eq!(visible(plain), plain);
     }
