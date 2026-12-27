@@ -1,0 +1,26 @@
+[package]
+name = "countersign"
+version = "0.1.0-rc.1"
+edition = "2024"
+rust-version = "1.92"
+description = "Signed human audits of source files: agents keep merging, releases wait for a person."
+authors = ["Justin Chung"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/getkono/countersign"
+keywords = ["audit", "review", "release", "ssh", "tui"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["/src", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

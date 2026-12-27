@@ -1,0 +1,29 @@
+# Rust is pinned by rust-toolchain.toml, not here.
+[tools]
+hk = "2.18.0" # older versions cannot open a SHA-256 repository
+pkl = "0.33.2"
+"github:convco/convco" = "0.7.2"
+
+[hooks]
+postinstall = 'test -n "$CI" || hk install --mise'
+
+[tasks.check]
+description = "Every gate CI runs"
+depends = ["fmt", "lint", "test"]
+
+[tasks.fmt]
+run = "cargo fmt --all --check"
+
+[tasks.lint]
+run = "cargo clippy --all-targets --locked -- -D warnings"
+
+[tasks.test]
+run = "cargo test --locked"
+
+[tasks.fix]
+run = ["cargo fmt --all", "cargo clippy --all-targets --fix --allow-dirty --allow-staged"]
+
+[tasks.commits]
+description = "Conventional Commits since a revision"
+usage = 'arg "[base]" default="origin/master"'
+run = 'convco check "${usage_base?}..HEAD"'
