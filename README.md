@@ -76,6 +76,8 @@ conflict.
 - A change to `signers` counts only when signed by a key that was on the list before it. The first
   signature is trusted as it is.
 - Removing a key drops every audit it signed. To rotate a key you still trust, leave its line in place.
+- A record that cannot be read, or whose signature is missing or wrong, blocks until it is restored or
+  deleted: there is no telling which files it named.
 
 ## What it cannot do
 
