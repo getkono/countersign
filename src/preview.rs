@@ -59,8 +59,9 @@ impl Preview {
         if file.gone {
             return Self::removed(repo, file);
         }
+        let name = visible_path(path);
         if file.entry.mode == "160000" {
-            return Self::note(path, format!("Submodule at commit {}", file.entry.blob));
+            return Self::note(name, format!("Submodule at commit {}", file.entry.blob));
         }
         // The control files may not be committed yet, so they are read from disk.
         let new = if path.starts_with(".countersign/") {
@@ -71,7 +72,7 @@ impl Preview {
         let old = file.base().map(|base| repo.blob(base)).transpose();
         let (new, old) = match (new, old) {
             (Ok(new), Ok(old)) => (new, old),
-            (Err(err), _) | (_, Err(err)) => return Self::note(path, format!("{err:#}")),
+            (Err(err), _) | (_, Err(err)) => return Self::note(name, format!("{err:#}")),
         };
         let mode = if file.entry.mode == "100644" {
             String::new()
@@ -81,20 +82,20 @@ impl Preview {
         // Compared as bytes: a control file on disk may differ from what git made its blob ID of.
         if old.as_ref() == Some(&new) {
             return Self::note(
-                format!("{path}{mode}"),
+                format!("{name}{mode}"),
                 "Same content as the last audit. Its mode changed, or it was removed and is back.",
             );
         }
         if new.contains(&0) || old.as_ref().is_some_and(|old| old.contains(&0)) {
             let note = format!("Binary file, {} bytes. Blob {}", new.len(), file.entry.blob);
-            return Self::note(format!("{path}{mode}"), note);
+            return Self::note(format!("{name}{mode}"), note);
         }
         let new = visible(&new);
         let (title, body) = match old {
             Some(old) => {
                 let old = visible(&old);
                 (
-                    format!("{path}{mode}  since last audit"),
+                    format!("{name}{mode}  since last audit"),
                     Body::Diff {
                         lines: diff(path, &old, &new),
                         rows: Vec::new(),
@@ -104,7 +105,7 @@ impl Preview {
                 )
             }
             None => (
-                format!("{path}{mode}"),
+                format!("{name}{mode}"),
                 Body::File {
                     highlights: highlight(path, &new),
                     buffer: TextBuffer::from_text(&new),
@@ -124,7 +125,7 @@ impl Preview {
         let Entry {
             path, mode, blob, ..
         } = &file.entry;
-        let title = format!("{path}  mode {mode}  removed");
+        let title = format!("{}  mode {mode}  removed", visible_path(path));
         if mode == "160000" {
             return Self::note(title, format!("Removed submodule at commit {blob}"));
         }
@@ -282,6 +283,18 @@ pub fn visible(content: impl AsRef<[u8]>) -> String {
         out.push_str("⟨no newline⟩");
     }
     out
+}
+
+/// Spell out what a terminal hides in a path, each name in it as `visible` does a line.
+///
+/// A line break in a name is spelled out too. Only for the screen: what is signed has the path as it is.
+pub fn visible_path(path: &str) -> String {
+    let name = |name: &str| {
+        let mut shown = visible(format!("{name}\n"));
+        shown.pop();
+        shown.replace('\n', "⟨U+000A⟩")
+    };
+    path.split('/').map(name).collect::<Vec<_>>().join("/")
 }
 
 /// Cyrillic and Greek letters drawn like an ASCII one. In a word that has ASCII letters too, they are
@@ -604,6 +617,53 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(original(&visible(content)).0, lossy);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_characters_in_a_path_are_spelled_out() {
+        for (path, shown) in [
+            ("a/naïve 行.rs", "a/naïve 行.rs"),
+            ("a/one\u{200b}.rs", "a/one⟨U+200B⟩.rs"),
+            ("a\u{202e}/\u{1b}[0m.rs", "a⟨U+202E⟩/⟨U+001B⟩[0m.rs"),
+            ("a/\u{43e}ne.rs", "a/⟨U+043E⟩ne.rs"),
+            ("a /b ", "a⟨U+0020⟩/b⟨U+0020⟩"),
+            ("a\nb\n/c", "a⟨U+000A⟩b⟨U+000A⟩/c"),
+            // A folder, as the tree has it.
+            ("a/b/", "a/b/"),
+        ] {
+            assert_eq!(visible_path(path), shown);
+        }
+    }
+
+    #[test]
+    fn different_paths_are_never_shown_the_same() {
+        let pieces = [
+            "a",
+            " ",
+            "\t",
+            "\r",
+            "\n",
+            "/",
+            "⟨",
+            "⇥",
+            "␍",
+            "⇥   ",
+            "⟨U+000A⟩",
+            "\u{200b}",
+        ];
+        let mut shown: HashMap<String, String> = HashMap::new();
+        let mut paths = vec![String::new()];
+        for _ in 0..4 {
+            paths = paths
+                .iter()
+                .flat_map(|path| pieces.map(|piece| format!("{path}{piece}")))
+                .collect();
+            for path in &paths {
+                let seen = visible_path(path);
+                assert!(!seen.contains('\n'), "{path:?}");
+                assert_eq!(shown.entry(seen).or_insert_with(|| path.clone()), path);
             }
         }
     }

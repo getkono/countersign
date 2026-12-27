@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use crate::audit::{self, File, Report, State};
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
 use crate::git::Repo;
-use crate::preview::Preview;
+use crate::preview::{Preview, visible_path};
 use crate::record::{self, Body, Kind};
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
@@ -490,7 +490,8 @@ impl App {
         let indent = Span::raw("  ".repeat(node.depth));
         let Some(file) = node.file else {
             let color = if node.locked > 0 { ACCENT } else { MUTED };
-            let name = format!(" {} {}", chevron(node.open, IconStyle::Unicode), node.name);
+            let chevron = chevron(node.open, IconStyle::Unicode);
+            let name = format!(" {chevron} {}", visible_path(&node.name));
             let done = node.locked - node.waiting;
             let count = match (node.locked, node.waiting) {
                 (0, _) => Span::raw(""),
@@ -510,7 +511,7 @@ impl App {
             (State::Changed { .. }, _) => ("●", AMBER),
             (State::New, _) => ("◆", ACCENT),
         };
-        let name = Span::raw(format!(" {}", node.name));
+        let name = Span::raw(format!(" {}", visible_path(&node.name)));
         let name = if file_state.tier == Tier::Outside {
             name.fg(MUTED)
         } else if file_state.gone {
@@ -545,7 +546,7 @@ impl App {
                         (all, 0) => format!("All {all} files in scope are settled."),
                         (all, waiting) => format!("{waiting} of {all} files need review."),
                     };
-                    Preview::note(node.path.clone(), note)
+                    Preview::note(visible_path(&node.path), note)
                 }
             };
             self.preview = Some(preview);

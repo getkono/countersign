@@ -1529,6 +1529,52 @@ fn a_change_the_terminal_would_hide_is_shown() {
 }
 
 #[test]
+fn a_path_the_terminal_would_hide_is_shown_and_signed_as_it_is() {
+    let paths = ["a/one\u{200b}.rs", "a/z\u{1b}\u{2028}/x\n.rs"];
+    let repo = Fixture::audited("sha256");
+    for path in paths {
+        repo.write(path, "fn one() {}\n");
+    }
+    repo.commit("add");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let folder = "z⟨U+001B⟩⟨U+2028⟩";
+    // Folders come first.
+    let said = screen(&mut app);
+    for part in [
+        format!("▼ {folder} "),
+        "◆ x⟨U+000A⟩.rs ".to_owned(),
+        format!(" a/{folder}/x⟨U+000A⟩.rs "),
+        "◆ one⟨U+200B⟩.rs ".to_owned(),
+        "✓ one.rs ".to_owned(),
+    ] {
+        assert!(said.contains(&part), "{part}: {said}");
+    }
+    press(&mut app, "h");
+    let said = screen(&mut app);
+    assert!(said.contains(&format!(" a/{folder}/ ")), "{said}");
+    press(&mut app, "nana");
+    let said = screen(&mut app);
+    assert!(said.contains("sign 2 marked"), "{said}");
+    let bodies = app.bodies();
+    let mut signed: Vec<_> = bodies[0].files.iter().map(|pin| &pin.path).collect();
+    signed.sort();
+    assert_eq!(signed, paths);
+
+    repo.sign_all("alice");
+    assert_eq!(repo.waiting(), [""; 0]);
+    repo.write(paths[0], "fn two() {}\n");
+    repo.commit("edit");
+    let said = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+    let title = " a/one⟨U+200B⟩.rs  since last audit ";
+    assert!(said.contains(title), "{said}");
+    fs::remove_file(repo.root().join(paths[0])).unwrap();
+    repo.commit("delete");
+    let said = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+    let title = " a/one⟨U+200B⟩.rs  mode 100644  removed ";
+    assert!(said.contains(title), "{said}");
+}
+
+#[test]
 fn only_a_mode_change_is_called_the_same_content() {
     for content in ["fn one() {}\n", "a\0b"] {
         let repo = Fixture::new("sha256");
