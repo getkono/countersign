@@ -20,6 +20,12 @@ Or download a Linux binary (x86_64 or arm64) from the
 [releases](https://github.com/getkono/countersign/releases). On macOS, clone the repository and run
 `cargo install --path . --locked` for now. It needs `git` and `ssh-keygen` (OpenSSH 8.2 or newer) on `PATH`.
 
+Releases after 0.1.0-rc.2 are attested. To check that this repository built the archive you downloaded:
+
+```sh
+gh attestation verify countersign-x86_64-unknown-linux-musl.tgz --repo getkono/countersign
+```
+
 ## Use
 
 ```sh

@@ -104,6 +104,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write # signs the attestation
+      attestations: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
@@ -113,6 +115,9 @@ jobs:
         with:
           merge-multiple: true
       - run: sha256sum -- *.tgz > SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: "*.tgz"
       - name: Create the release for a tag pushed by hand
         run: |
           gh release view "$TAG" >/dev/null 2>&1 ||
