@@ -232,12 +232,20 @@ pub fn visible(content: impl AsRef<[u8]>) -> String {
     let mut out = String::with_capacity(content.len());
     for chunk in content.utf8_chunks() {
         let text = chunk.valid();
+        let mut word_end = 0;
+        let mut ascii_word = false;
         for (index, c) in text.char_indices() {
+            if index >= word_end {
+                let rest = &text[index..];
+                let word = &rest[..rest.find(|c| !in_word(c)).unwrap_or(rest.len())];
+                word_end = index + word.len();
+                ascii_word = word.contains(|c: char| c.is_ascii_alphabetic());
+            }
             match c {
                 '\n' => out.push(c),
                 '\t' => out.push_str("⇥   "),
                 '\r' if text[index + 1..].starts_with('\n') => out.push('␍'),
-                _ if is_stand_in(c) || is_hidden(c) => {
+                _ if is_stand_in(c) || is_hidden(c) || ascii_word && LOOKALIKES.contains(c) => {
                     out.push_str(&format!("⟨U+{:04X}⟩", c as u32));
                 }
                 _ => out.push(c),
@@ -251,6 +259,14 @@ pub fn visible(content: impl AsRef<[u8]>) -> String {
         out.push_str("⟨no newline⟩");
     }
     out
+}
+
+/// Cyrillic and Greek letters drawn like an ASCII one. In a word that has ASCII letters too, they are
+/// spelled out.
+const LOOKALIKES: &str = "АВЕЅІЈКМНОРСТУХҮԌԚԜаеорсухѕіјһӏԁԛԝΑΒΕΖΗΙΚΜΝΟΡΤΥΧϹͿονϲϳ";
+
+fn in_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// Whether `visible` writes `c` for something else.
@@ -395,6 +411,14 @@ mod tests {
     }
 
     #[test]
+    fn letters_that_pass_for_ascii_are_spelled_out_among_ascii_ones() {
+        assert_eq!(visible("is_\u{430}dmin()\n"), "is_⟨U+0430⟩dmin()\n");
+        assert_eq!(visible("\u{39f}K \u{440}ay\n"), "⟨U+039F⟩K ⟨U+0440⟩ay\n");
+        let plain = "// просто текст, not а word; Δx = 2а\n";
+        assert_eq!(visible(plain), plain);
+    }
+
+    #[test]
     fn every_character_takes_room_on_screen() {
         for c in ('\0'..=char::MAX).filter(|c| *c != '\n') {
             let shown = visible(format!("{c}\n"));
@@ -428,7 +452,7 @@ mod tests {
     /// Every way to put up to four of these pieces together.
     #[test]
     fn different_contents_are_never_shown_the_same() {
-        let pieces: [&[u8]; 20] = [
+        let pieces: [&[u8]; 21] = [
             b"a",
             b" ",
             b"\t",
@@ -449,6 +473,7 @@ mod tests {
             "⟨no newline⟩".as_bytes(),
             "\u{200b}".as_bytes(),
             "\u{fffd}".as_bytes(),
+            "\u{430}".as_bytes(),
         ];
         let mut shown: HashMap<String, Vec<u8>> = HashMap::new();
         let mut contents = vec![Vec::new()];
