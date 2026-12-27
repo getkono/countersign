@@ -13,7 +13,7 @@ use karet_theme::Theme;
 use karet_treesitter::{LayeredParser, language_id_from_path};
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, StatefulWidget, Widget};
 
@@ -212,6 +212,9 @@ impl Preview {
 /// Rows after the first start at column `text`, so what the line says cannot pass for the numbers and
 /// marker of another. In a pane too narrow for that they keep three cells, enough for any character. A
 /// cluster of characters too wide for a row is broken too, as the screen would drop all of it.
+///
+/// A wide character can leave cells empty at the end of the row before it. Each has a `GAP` in it, so
+/// that it cannot pass for a space.
 pub fn wrap(line: &Line<'_>, text: usize, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width);
     let indent = text.min(width.saturating_sub(3));
@@ -224,6 +227,10 @@ pub fn wrap(line: &Line<'_>, text: usize, width: u16) -> Vec<Line<'static>> {
         let too_wide = cells(symbol) > width - indent;
         for part in symbol.split_inclusive(|_| too_wide) {
             if used + cells(part) > width && used > start {
+                if let Some(row) = rows.last_mut() {
+                    let gap = width.saturating_sub(used);
+                    row.push(GAP.to_string().repeat(gap).fg(crate::tui::MUTED));
+                }
                 start = indent;
                 rows.push(vec![Span::raw(" ".repeat(indent))]);
                 used = indent;
@@ -242,7 +249,7 @@ pub fn wrap(line: &Line<'_>, text: usize, width: u16) -> Vec<Line<'static>> {
 /// Spell out what a terminal hides, so nothing in the file can go unseen.
 ///
 /// Two different contents never come out the same. Every stand-in starts with `⟨`, `⇥` or `␍`, and
-/// where the file itself has one of those it is spelled out too.
+/// where the file itself has one of those, or a `GAP`, it is spelled out too.
 pub fn visible(content: impl AsRef<[u8]>) -> String {
     let content = content.as_ref();
     let mut out = String::with_capacity(content.len());
@@ -305,9 +312,12 @@ fn in_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Whether `visible` writes `c` for something else.
+/// What `wrap` puts in a cell at the end of a row that the next character is too wide for.
+const GAP: char = '↴';
+
+/// Whether `visible` or `wrap` writes `c` for something else.
 fn is_stand_in(c: char) -> bool {
-    matches!(c, '⟨' | '⇥' | '␍')
+    matches!(c, '⟨' | '⇥' | '␍' | GAP)
 }
 
 /// Whether a terminal would show nothing for `c`, a blank, or no shape of its own.
@@ -554,6 +564,7 @@ mod tests {
     fn stand_ins_in_the_file_are_spelled_out() {
         assert_eq!(visible("⇥   ␍\n"), "⟨U+21E5⟩   ⟨U+240D⟩\n");
         assert_eq!(visible("⟨FF⟩\n"), "⟨U+27E8⟩FF⟩\n");
+        assert_eq!(visible("↴\n"), "⟨U+21B4⟩\n");
     }
 
     #[test]
@@ -672,8 +683,32 @@ mod tests {
     fn wrapping_loses_nothing() {
         let line = Line::from(vec![Span::raw("ab"), Span::raw("行c"), Span::raw("def")]);
         let rows: Vec<String> = wrap(&line, 0, 3).iter().map(Line::to_string).collect();
-        assert_eq!(rows, ["ab", "行c", "def"]);
+        assert_eq!(rows, ["ab↴", "行c", "def"]);
         assert_eq!(wrap(&Line::default(), 0, 3).len(), 1);
+    }
+
+    /// Every way to put up to six of these pieces together, as rows on the screen.
+    #[test]
+    fn different_paths_are_never_wrapped_the_same() {
+        // They take one, one, two, three and one cells.
+        let pieces = ["a", " ", "行", "\u{17d8}", "↴"];
+        for width in [3, 4, 5] {
+            let mut shown: HashMap<Vec<String>, String> = HashMap::new();
+            let mut paths = vec![String::new()];
+            for _ in 0..6 {
+                paths = paths
+                    .iter()
+                    .flat_map(|path| pieces.map(|piece| format!("{path}{piece}")))
+                    .collect();
+                for path in &paths {
+                    let rows = wrap(&Line::from(visible_path(path)), 0, width);
+                    // Blank cells at the end of a row look like the rest of the pane.
+                    let seen = rows.iter().map(|row| row.to_string().trim_end().to_owned());
+                    let first = shown.entry(seen.collect()).or_insert_with(|| path.clone());
+                    assert_eq!(first, path, "{width}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -699,6 +734,8 @@ mod tests {
                     assert!(row[..indent].trim().is_empty(), "{width}: {row:?}");
                     whole += &row[indent..];
                 }
+                // Neither has one of its own.
+                let whole = whole.replace(GAP, "");
                 assert_eq!(whole, line.to_string(), "{width}");
                 assert!(rows.iter().all(|row| row.width() <= width.into()));
             }
@@ -730,7 +767,7 @@ mod tests {
                 let mut buf = Buffer::empty(area);
                 Paragraph::new(rows).render(area, &mut buf);
                 let shown: String = buf.content.iter().map(|cell| cell.symbol()).collect();
-                let shown = shown.replace(' ', "");
+                let shown = shown.replace([' ', GAP], "");
                 assert!(shown.ends_with(&text), "{width}: {:.60}", text);
             }
         }
