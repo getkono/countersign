@@ -16,9 +16,7 @@ permissions: {}
 jobs:
   # Opened as the app, because a pull request opened with GITHUB_TOKEN would not start CI.
   pull-request:
-    if: >-
-      github.repository == 'getkono/countersign' && github.ref_type == 'branch' &&
-      vars.RELEASE_APP_CLIENT_ID != ''
+    if: github.repository == 'getkono/countersign' && github.ref_type == 'branch'
     runs-on: ubuntu-24.04
     concurrency:
       group: release-pull-request
@@ -26,8 +24,8 @@ jobs:
       - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: app
         with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_CLIENT_SECRET }}
           permission-contents: write
           permission-pull-requests: write
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
