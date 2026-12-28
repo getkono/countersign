@@ -2056,6 +2056,40 @@ fn a_path_too_long_for_the_screen_is_wrapped_and_its_name_marked_as_cut() {
 }
 
 #[test]
+fn a_space_that_ends_a_wrapped_row_is_told_from_a_cell_left_empty() {
+    // 47 cells of the 48 there are, so the wide character starts the next row either way.
+    let start = format!("a/{}", "x".repeat(45));
+    let repo = Fixture::audited("sha256");
+    repo.write(&format!("{start}漢.rs"), "fn one() {}\n");
+    repo.write(&format!("{start} 漢.rs"), "fn one() {}\n");
+    repo.commit("add");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let mut firsts = Vec::new();
+    for _ in 0..2 {
+        let said = screen_at(&mut app, 80);
+        let rows = preview_rows(&said);
+        assert!(rows[1].starts_with('漢'), "{said}");
+        firsts.push(rows[0].clone());
+        press(&mut app, "n");
+    }
+    firsts.sort();
+    assert_eq!(firsts, [start.clone(), format!("{start}↴")]);
+}
+
+#[test]
+fn a_name_cut_before_a_wide_character_has_the_cell_left_empty_marked() {
+    let repo = Fixture::audited("sha256");
+    // The wide character starts in the last cell before the `…`, then one cell sooner.
+    let start = "x".repeat(20);
+    repo.write(&format!("a/{start}漢漢.rs"), "fn one() {}\n");
+    repo.write(&format!("a/{}漢漢漢.rs", &start[1..]), "fn one() {}\n");
+    repo.commit("add");
+    let said = screen_at(&mut App::new(repo.repo(), repo.report(), "HEAD"), 80);
+    assert!(said.contains(&format!("◆ {start}↴…")), "{said}");
+    assert!(said.contains(&format!("◆ {}漢…", &start[1..])), "{said}");
+}
+
+#[test]
 fn a_path_longer_than_the_preview_leaves_room_for_the_file() {
     let path = format!("a/{}one.rs", "\u{200b}".repeat(60));
     let repo = Fixture::audited("sha256");

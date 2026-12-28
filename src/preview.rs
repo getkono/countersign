@@ -215,6 +215,9 @@ impl Preview {
 /// Rows after the first start at column `text`, so what the line says cannot pass for the numbers and
 /// marker of another. In a pane too narrow for that they keep three cells, enough for any character. A
 /// cluster of characters too wide for a row is broken too, as the screen would drop all of it.
+///
+/// A wide character can leave cells empty at the end of the row before it. Each has a `GAP` in it, so
+/// that it cannot pass for a space.
 pub fn wrap(line: &Line<'_>, text: usize, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width);
     let indent = text.min(width.saturating_sub(3));
@@ -227,6 +230,10 @@ pub fn wrap(line: &Line<'_>, text: usize, width: u16) -> Vec<Line<'static>> {
         let too_wide = cells(symbol) > width - indent;
         for part in symbol.split_inclusive(|_| too_wide) {
             if used + cells(part) > width && used > start {
+                if let Some(row) = rows.last_mut() {
+                    let gap = width.saturating_sub(used);
+                    row.push(GAP.to_string().repeat(gap).fg(crate::tui::MUTED));
+                }
                 start = indent;
                 rows.push(vec![Span::raw(" ".repeat(indent))]);
                 used = indent;
@@ -245,7 +252,7 @@ pub fn wrap(line: &Line<'_>, text: usize, width: u16) -> Vec<Line<'static>> {
 /// Spell out what a terminal hides, so nothing in the file can go unseen.
 ///
 /// Two different contents never come out the same. Every stand-in starts with `⟨`, `⇥` or `␍`, and
-/// where the file itself has one of those it is spelled out too.
+/// where the file itself has one of those, or a `GAP`, it is spelled out too.
 pub fn visible(content: impl AsRef<[u8]>) -> String {
     let content = content.as_ref();
     let mut out = String::with_capacity(content.len());
@@ -308,9 +315,12 @@ fn in_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Whether `visible` writes `c` for something else.
+/// What stands in a cell left empty at the end of a row, where its line goes on in the next.
+const GAP: char = '↴';
+
+/// Whether the preview writes `c` for something else.
 fn is_stand_in(c: char) -> bool {
-    matches!(c, '⟨' | '⇥' | '␍')
+    matches!(c, '⟨' | '⇥' | '␍' | GAP)
 }
 
 /// Whether a terminal would show nothing for `c`, a blank, or no shape of its own.
@@ -585,6 +595,7 @@ mod tests {
     fn stand_ins_in_the_file_are_spelled_out() {
         assert_eq!(visible("⇥   ␍\n"), "⟨U+21E5⟩   ⟨U+240D⟩\n");
         assert_eq!(visible("⟨FF⟩\n"), "⟨U+27E8⟩FF⟩\n");
+        assert_eq!(visible("↴\n"), "⟨U+21B4⟩\n");
     }
 
     #[test]
@@ -703,8 +714,115 @@ mod tests {
     fn wrapping_loses_nothing() {
         let line = Line::from(vec![Span::raw("ab"), Span::raw("行c"), Span::raw("def")]);
         let rows: Vec<String> = wrap(&line, 0, 3).iter().map(Line::to_string).collect();
-        assert_eq!(rows, ["ab", "行c", "def"]);
+        assert_eq!(rows, ["ab↴", "行c", "def"]);
         assert_eq!(wrap(&Line::default(), 0, 3).len(), 1);
+    }
+
+    #[test]
+    fn every_cell_a_wide_character_leaves_empty_is_marked() {
+        // It takes three cells, and finds two.
+        let rows = wrap(&Line::from("ab\u{17d8}c"), 0, 4);
+        let rows: Vec<String> = rows.iter().map(Line::to_string).collect();
+        assert_eq!(rows, ["ab↴↴", "\u{17d8}c"]);
+    }
+
+    /// Every way to put up to six of these pieces together, as rows on the screen.
+    #[test]
+    fn different_paths_are_never_wrapped_the_same() {
+        // They take one, one, two, three and one cells.
+        let pieces = ["a", " ", "行", "\u{17d8}", "↴"];
+        for width in [3, 4, 5] {
+            let mut shown: HashMap<Vec<String>, String> = HashMap::new();
+            let mut paths = vec![String::new()];
+            for _ in 0..6 {
+                paths = paths
+                    .iter()
+                    .flat_map(|path| pieces.map(|piece| format!("{path}{piece}")))
+                    .collect();
+                for path in &paths {
+                    let rows = wrap(&Line::from(visible_path(path)), 0, width);
+                    // Blank cells at the end of a row look like the rest of the pane.
+                    let seen = rows.iter().map(|row| row.to_string().trim_end().to_owned());
+                    let first = shown.entry(seen.collect()).or_insert_with(|| path.clone());
+                    assert_eq!(first, path, "{width}");
+                }
+            }
+        }
+    }
+
+    /// The rows of a whole file, without the line numbers, as they are on the screen.
+    fn whole_file(content: &str, width: u16, height: u16, scroll: isize) -> Vec<String> {
+        let mut preview = Preview {
+            title: String::new(),
+            body: Body::Text(Text::new(whole("a.txt", &visible(content)))),
+            height: 0,
+        };
+        // Away from the corner of the screen, as in the review.
+        let area = Rect::new(2, 1, width + 4, height);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width + 8, height + 2));
+        preview.render(area, &mut buf);
+        preview.scroll(scroll);
+        preview.render(area, &mut buf);
+        let mut rows = Vec::new();
+        for y in area.top()..area.bottom() {
+            let mut row = String::new();
+            let mut x = area.left() + 4;
+            while x < area.right() {
+                row += buf[(x, y)].symbol();
+                x += buf[(x, y)].symbol().cell_width().max(1);
+            }
+            assert_eq!(buf[(area.right(), y)].symbol(), " ");
+            rows.push(row.trim_end().to_owned());
+        }
+        rows
+    }
+
+    #[test]
+    fn a_row_of_a_whole_file_is_marked_where_it_ends_early() {
+        let start = "x".repeat(16);
+        let shown = |text: &str| whole_file(text, 17, 3, 0);
+        let wide = format!("{start}漢b\n");
+        assert_eq!(shown(&wide), [format!("{start}↴"), "漢b".into(), "".into()]);
+        let space = format!("{start} 漢b\n");
+        assert_eq!(shown(&space), [start, "漢b".into(), "".into()]);
+        // Where the rest is below the pane, and where the row before is above it.
+        assert_eq!(whole_file("abcde漢\n", 6, 1, 0), ["abcde↴"]);
+        assert_eq!(whole_file("abcdef漢ghi漢\n", 6, 1, 1), ["漢ghi↴"]);
+        // A row that is full, or the last of its line, has none.
+        assert_eq!(whole_file("abcdef\nab\n", 6, 3, 0), ["abcdef", "ab", ""]);
+        assert_eq!(
+            whole_file("abcd\u{1100}가e\n", 6, 2, 0),
+            ["abcd↴↴", "\u{1100}가e"]
+        );
+        // Nor has one filled by a wide character that the one after joins.
+        for joined in ["👍🏽", "🇫🇷"] {
+            assert_eq!(
+                whole_file(&format!("abcd{joined}e\n"), 6, 2, 0),
+                [format!("abcd{joined}"), "e".into()]
+            );
+        }
+    }
+
+    /// Every way to put up to five of these pieces together, as rows on the screen.
+    #[test]
+    fn different_files_are_never_wrapped_the_same() {
+        let pieces = ["a", " ", "行", "\u{17d8}"];
+        for width in [4, 5] {
+            let mut shown: HashMap<Vec<String>, String> = HashMap::new();
+            let mut files = vec![String::new()];
+            for _ in 0..5 {
+                files = files
+                    .iter()
+                    .flat_map(|file| pieces.map(|piece| format!("{file}{piece}")))
+                    .collect();
+                for file in &files {
+                    // The `.` keeps a space from the end of the line, where it is spelled out.
+                    let rows = whole_file(&format!("{file}.\n"), width, 8, 0);
+                    let first = shown.entry(rows).or_insert_with(|| file.clone());
+                    assert_eq!(first, file, "{width}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -730,6 +848,8 @@ mod tests {
                     assert!(row[..indent].trim().is_empty(), "{width}: {row:?}");
                     whole += &row[indent..];
                 }
+                // Neither has one of its own.
+                let whole = whole.replace(GAP, "");
                 assert_eq!(whole, line.to_string(), "{width}");
                 assert!(rows.iter().all(|row| row.width() <= width.into()));
             }
@@ -762,7 +882,7 @@ mod tests {
                     let mut buf = Buffer::empty(area);
                     Paragraph::new(rows).render(area, &mut buf);
                     let shown: String = buf.content.iter().map(|cell| cell.symbol()).collect();
-                    let shown = shown.replace(' ', "");
+                    let shown = shown.replace([' ', GAP], "");
                     assert!(shown.ends_with(&text), "{width}: {:.60}", text);
                 }
             }
