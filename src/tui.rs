@@ -72,6 +72,7 @@ z              fold function bodies, or open them
 enter          open the fold on this line
 tab shift-tab  choose the next, previous name
 enter          go to where that is defined
+u              list where it is used
 ctrl-o         back to before the jump
                (or backspace)
 o              the outline: choose, enter to go there
@@ -620,6 +621,7 @@ impl App {
         match key {
             _ if ctrl => return false,
             KeyCode::Char('o') => self.open_outline(),
+            KeyCode::Char('u') => self.list_uses(),
             KeyCode::Tab => self.next_name(true),
             KeyCode::BackTab => self.next_name(false),
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
@@ -1201,6 +1203,7 @@ impl App {
             button(KeyCode::Esc, "esc", "files", MUTED);
             if chosen {
                 button(KeyCode::Enter, "enter", "definition", MUTED);
+                button(KeyCode::Char('u'), "u", "uses", MUTED);
             }
             if jumped {
                 button(KeyCode::Backspace, "ctrl-o", "back", MUTED);

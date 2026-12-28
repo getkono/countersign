@@ -171,8 +171,36 @@ impl App {
                     self.jump_to(&place, &name);
                 }
             }
-            count => self.pick(format!(" {shown}: {count} definitions "), name, places),
+            count => self.pick(format!(" {shown}: {count} definitions "), name, places, 0),
         }
+    }
+
+    /// List where the chosen name appears.
+    pub(super) fn list_uses(&mut self) {
+        let Some(picked) = self.picked() else {
+            return;
+        };
+        let Some(index) = self.index() else {
+            return;
+        };
+        let name = picked.name().to_owned();
+        let places = index.used(&name);
+        let files: BTreeSet<&str> = places.iter().map(|place| &place.path[..]).collect();
+        let mut title = format!(
+            " {}: on {} lines of {} files ",
+            visible_line(&name),
+            places.len(),
+            files.len()
+        );
+        if index.skipped > 0 {
+            title += &format!("({} files over 1 MiB not searched) ", index.skipped);
+        }
+        let here = &self.nodes[self.selected].path;
+        let line = self.previews.get(&self.selected);
+        let line = line.and_then(|preview| preview.text_ref()?.number());
+        let here = |place: &Place| place.path == *here && Some(place.line) == line;
+        let at = places.iter().position(here);
+        self.pick(title, name, places, at.unwrap_or(0));
     }
 
     /// What `self` is where the reader is.
@@ -184,12 +212,12 @@ impl App {
         around.find_map(|name| name.within.clone())
     }
 
-    pub(super) fn pick(&mut self, title: String, name: String, places: Vec<Place>) {
+    fn pick(&mut self, title: String, name: String, places: Vec<Place>, at: usize) {
         self.mode = Mode::Pick(Pick {
             title,
             places,
             name,
-            list: List::default(),
+            list: List::at(at),
             area: Rect::default(),
         });
     }

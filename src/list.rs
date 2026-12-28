@@ -10,6 +10,14 @@ pub struct List {
 }
 
 impl List {
+    /// A list with the row `at` chosen.
+    pub fn at(at: usize) -> Self {
+        Self {
+            at,
+            ..Self::default()
+        }
+    }
+
     /// Keep the chosen row in view, and both inside a list of `len` rows.
     pub fn fit(&mut self, height: u16, len: usize) {
         // Without a row to draw in, the list still scrolls as if it had one.

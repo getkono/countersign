@@ -2678,3 +2678,35 @@ fn tab_chooses_the_names_that_are_defined() {
     let said = press_with_names(&mut app, KeyCode::Enter);
     assert!(said.contains("This is where one is defined"), "{said}");
 }
+
+#[test]
+fn a_name_lists_where_it_is_used() {
+    let repo = linked();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn\n");
+    press(&mut app, "u");
+    assert!(screen(&mut app).contains("Choose a name first"));
+    click(&mut app, "far();");
+    let said = press_with_names(&mut app, KeyCode::Char('u'));
+    for part in [
+        "far: on 3 lines of 2 files",
+        "a/one.rs:1  /// Calls [`far`]",
+        "a/one.rs:3  far();",
+        "b/deep/far.rs:3  fn  pub fn far() {}",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // It starts at the use the list was opened from.
+    press(&mut app, "j\n");
+    assert!(screen(&mut app).contains(" b/deep/far.rs "));
+    press_with_names(&mut app, KeyCode::Backspace);
+    // A key below the list does not reach the file.
+    press(&mut app, "u");
+    press(&mut app, "a");
+    press(&mut app, "q");
+    let said = screen(&mut app);
+    assert!(
+        said.contains(" a/one.rs ") && !said.contains("marked"),
+        "{said}"
+    );
+}

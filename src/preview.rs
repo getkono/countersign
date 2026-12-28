@@ -159,6 +159,13 @@ impl Preview {
         }
     }
 
+    pub fn text_ref(&self) -> Option<&Text> {
+        match &self.body {
+            Body::Note(_) => None,
+            Body::Text(text) => Some(text),
+        }
+    }
+
     /// The rows a page moves by, with one left to read on from.
     pub fn page(&self) -> isize {
         self.height.saturating_sub(1).max(1) as isize

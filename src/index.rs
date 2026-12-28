@@ -10,6 +10,7 @@ use karet_treesitter::ParserPool;
 
 use crate::code::{Code, IMPL, Name};
 use crate::git::{Entry, Repo, SUBMODULE};
+use crate::preview::in_word;
 
 /// Larger files are data. They are left out, and `Index::skipped` says how many.
 const LARGEST: u64 = 1 << 20;
@@ -105,6 +106,44 @@ impl Index {
         })
     }
 
+    /// Every line that has `name` in it as a whole word, by path.
+    pub fn used(&self, name: &str) -> Vec<Place> {
+        let mut found = Vec::new();
+        let sites = self.names.get(name).map_or(&[][..], Vec::as_slice);
+        for (file, Source { path, text }) in self.sources.iter().enumerate() {
+            let (mut line, mut start) = (1, 0);
+            let mut seen = 0;
+            for (at, _) in text.match_indices(name) {
+                let before = text[..at].chars().next_back();
+                let after = text[at + name.len()..].chars().next();
+                if before.is_some_and(in_word) || after.is_some_and(in_word) {
+                    continue;
+                }
+                let breaks = text[start..at].matches('\n').count();
+                line += breaks;
+                if breaks > 0 {
+                    start = text[..at].rfind('\n').map_or(0, |at| at + 1);
+                }
+                // Once for a line, however often it has the name.
+                if seen == line {
+                    continue;
+                }
+                seen = line;
+                let site = sites
+                    .iter()
+                    .find(|site| (site.file, site.line) == (file, line));
+                found.push(Place {
+                    path: path.clone(),
+                    line,
+                    kind: site.map_or("", |site| site.kind),
+                    within: site.and_then(|site| site.within.clone()),
+                    text: text[start..].lines().next().unwrap_or("").to_owned(),
+                });
+            }
+        }
+        found
+    }
+
     /// Whether `name` is defined anywhere.
     pub fn has(&self, name: &str) -> bool {
         self.names.contains_key(name)
@@ -189,4 +228,46 @@ fn definitions(sources: &[Source]) -> Vec<Vec<Name>> {
     });
     found.sort_by_key(|(index, _)| *index);
     found.into_iter().map(|(_, names)| names).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_use_is_a_whole_word_and_counts_once_a_line() {
+        let source = |path: &str, text: &str| Source {
+            path: path.to_owned(),
+            text: text.to_owned(),
+        };
+        let site = Site {
+            file: 0,
+            line: 1,
+            kind: "fn",
+            within: None,
+        };
+        let index = Index {
+            sources: vec![
+                source(
+                    "a.rs",
+                    "fn on() {}\n\non(on);\ncannot(one, on_, _on)\n  // on",
+                ),
+                source("b.md", "\r\nnone\r\non\r\n"),
+            ],
+            names: HashMap::from([("on".to_owned(), vec![site])]),
+            skipped: 0,
+        };
+        let found = index.used("on");
+        let found: Vec<_> = found
+            .iter()
+            .map(|place| (&place.path[..], place.line, place.kind, &place.text[..]))
+            .collect();
+        let all = [
+            ("a.rs", 1, "fn", "fn on() {}"),
+            ("a.rs", 3, "", "on(on);"),
+            ("a.rs", 5, "", "  // on"),
+            ("b.md", 3, "", "on"),
+        ];
+        assert_eq!(found, all);
+    }
 }
