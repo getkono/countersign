@@ -1712,6 +1712,16 @@ fn the_help_fits() {
     assert!(said.contains("outside every scope"), "{said}");
     press(&mut app, "?");
     assert!(!screen(&mut app).contains(" help ─"));
+    // An open file has keys of its own.
+    press(&mut app, "n\n?");
+    let said = screen(&mut app);
+    for part in [
+        "In an open file",
+        "back to the files",
+        "outside every scope",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
 }
 
 #[test]
@@ -2502,4 +2512,40 @@ fn reading_again_keeps_the_marks_that_still_fit() {
     let old = std::mem::replace(&mut app, checkout(&repo));
     assert_eq!(app.resume(old), 1);
     assert!(screen(&mut app).contains("sign 3 marked"));
+}
+
+#[test]
+fn folded_bodies_say_so_until_they_are_opened() {
+    let repo = Fixture::audited("sha256");
+    let body = |name: &str| format!("fn {name}(\n) {{\n    // of {name}\n    done()\n}}\n\n");
+    repo.write("a/one.rs", &(body("first") + &body("second")));
+    repo.commit("edit");
+    // Never audited, so nothing in it is a change.
+    repo.write("a/three.rs", &(body("third") + &body("fourth")));
+    repo.commit("add");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "n\nz");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("fn third(") && said.contains("fn fourth("),
+        "{said}"
+    );
+    assert!(!said.contains("// of"), "{said}");
+    assert_eq!(said.matches("3 lines folded").count(), 2, "{said}");
+    press(&mut app, "a");
+    let said = screen(&mut app);
+    assert!(said.contains("6 lines are still folded away"), "{said}");
+    press(&mut app, "ajj\n");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("// of third") && !said.contains("// of fourth"),
+        "{said}"
+    );
+    // Folding never hides a change.
+    press(&mut app, "N");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("// of first") && said.contains("// of second"),
+        "{said}"
+    );
 }

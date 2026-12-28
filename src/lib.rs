@@ -1,6 +1,7 @@
 //! Internals of the `countersign` binary, split out so tests can reach them. No API promise.
 
 pub mod audit;
+pub mod code;
 pub mod config;
 pub mod git;
 pub mod preview;

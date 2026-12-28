@@ -29,13 +29,14 @@ pub const ACCENT: Color = Color::Rgb(137, 180, 250);
 pub const GREEN: Color = Color::Rgb(166, 209, 137);
 pub const RED: Color = Color::Rgb(243, 139, 168);
 pub const MUTED: Color = Color::Rgb(127, 132, 156);
-const AMBER: Color = Color::Rgb(249, 226, 175);
+pub const AMBER: Color = Color::Rgb(249, 226, 175);
 const PEACH: Color = Color::Rgb(250, 179, 135);
 pub const SELECTED: Color = Color::Rgb(49, 50, 68);
 
 /// Rows a turn of the wheel moves by.
 const WHEEL: isize = 3;
 
+/// Beside the tree. An open file has `READING` instead.
 const KEYS: &str = "\
 # Files
 ↑ ↓  j k       choose, past what is not reviewed
@@ -47,6 +48,11 @@ E C            open, close all folders
 r              read the checkout again
 pgup pgdn      scroll the file beside the tree
 
+# Mouse
+Click a file, a folder, the text or a key below.
+Hold shift to select text.";
+
+const READING: &str = "\
 # In an open file
 ↑ ↓  j k       a line up, down
 J K            scroll
@@ -54,11 +60,9 @@ pgup pgdn      a page, also with space
 g G            top, bottom
 c C            next, previous change
 f              mark what changed, or do not
-← h  esc       back to the files
-
-# Mouse
-Click a file, a folder, the text or a key below.
-Hold shift to select text.";
+z              fold function bodies, or open them
+enter          open the fold on this line
+← h  esc       back to the files";
 
 const MEANINGS: &str = "\
 # What you can say about a file
@@ -155,6 +159,8 @@ pub struct App {
     previews: BTreeMap<usize, Preview>,
     /// Files shown whole although they were audited before.
     whole: BTreeSet<usize>,
+    /// Whether function bodies are folded, in every file.
+    folded: bool,
     /// Whether the selected file is open, with the keys for it and the screen to itself.
     reading: bool,
     /// Whether the tree has to show the selected row. The wheel may leave it behind.
@@ -186,6 +192,7 @@ impl App {
             withdrawals: BTreeMap::new(),
             previews: BTreeMap::new(),
             whole: BTreeSet::new(),
+            folded: false,
             reading: false,
             follow: true,
             mode: Mode::Browse,
@@ -218,6 +225,7 @@ impl App {
     /// changed since. Returns how many marks no longer fit.
     pub fn resume(&mut self, mut old: Self) -> usize {
         let marked = old.marked();
+        self.folded = old.folded;
         let nodes = self.nodes.iter().enumerate();
         let known: BTreeMap<String, usize> = nodes.map(|(i, n)| (n.path.clone(), i)).collect();
         for (from, node) in old.nodes.iter().enumerate() {
@@ -506,6 +514,13 @@ impl App {
                     } else {
                         // Stay here, so nobody loses their place or signs a file they have not seen.
                         self.marks.insert(index, Mark::Audit);
+                        let hidden = self.text().map_or(0, |text| text.hidden());
+                        if hidden > 0 {
+                            let text = format!(
+                                "Marked as audited, but {hidden} lines are still folded away here."
+                            );
+                            self.message = Some((AMBER, text));
+                        }
                     }
                 }
             }
@@ -569,7 +584,13 @@ impl App {
                 self.reading = false;
                 self.follow = true;
             }
-            KeyCode::Enter | KeyCode::Char('l' | 'E') | KeyCode::Right => {}
+            KeyCode::Char('z') => self.toggle_folds(),
+            KeyCode::Enter => {
+                if let Some(text) = self.text() {
+                    text.unfold();
+                }
+            }
+            KeyCode::Char('l' | 'E') | KeyCode::Right => {}
             _ => return false,
         }
         true
@@ -608,6 +629,20 @@ impl App {
         if let Some((number, above)) = place {
             self.go_to(number, Some(above));
         }
+    }
+
+    /// Fold the function bodies of every file, or open them.
+    fn toggle_folds(&mut self) {
+        self.folded = !self.folded;
+        let previews = self.previews.values_mut();
+        let texts = previews.filter_map(Preview::text);
+        texts.for_each(|text| text.fold(self.folded));
+        let text = if self.folded {
+            "Function bodies are folded, in every file. z opens them."
+        } else {
+            "Function bodies are open."
+        };
+        self.message = Some((MUTED, text.to_owned()));
     }
 
     fn page(&self) -> isize {
@@ -765,14 +800,15 @@ impl App {
     }
 
     fn draw_help(&mut self, frame: &mut Frame) {
+        let keys = if self.reading { READING } else { KEYS };
         let Mode::Help(top) = &mut self.mode else {
             return;
         };
         let wide = frame.area().width >= 104;
         let columns = if wide {
-            vec![help(KEYS), help(MEANINGS)]
+            vec![help(keys), help(MEANINGS)]
         } else {
-            vec![[help(KEYS), vec![Line::default()], help(MEANINGS)].concat()]
+            vec![[help(keys), vec![Line::default()], help(MEANINGS)].concat()]
         };
         let rows = columns.iter().map(Vec::len).max().unwrap_or(0) as u16;
         let area = frame.area().centered(
@@ -945,6 +981,10 @@ impl App {
                     Preview::note(visible_path(&node.path), note)
                 }
             };
+            let mut preview = preview;
+            if let Some(text) = preview.text().filter(|_| self.folded) {
+                text.fold(true);
+            }
             self.previews.insert(self.selected, preview);
         }
     }
@@ -976,7 +1016,11 @@ impl App {
         self.preview_area = body;
         if let Some((top, height, all)) = preview.text().and_then(|text| text.position()) {
             let last = all - height;
-            let seen = format!(" {}% ", (top + height) * 100 / all);
+            let hidden = preview.text().map_or(0, |text| text.hidden());
+            let seen = match hidden {
+                0 => format!(" {}% ", (top + height) * 100 / all),
+                _ => format!(" {}%, {hidden} folded ", (top + height) * 100 / all),
+            };
             let end = Rect {
                 x: area.right().saturating_sub(seen.len() as u16 + 2),
                 y: area.bottom().saturating_sub(1),
@@ -1070,6 +1114,7 @@ impl App {
             Mode::Leave => return,
             Mode::Browse | Mode::Help(_) => {}
         }
+        let folds = self.text().is_some_and(|text| text.has_folds());
         let mark = self.current().and_then(|(index, _)| self.marks.get(&index));
         let mut spans = Vec::new();
         let mut buttons = Vec::new();
@@ -1109,6 +1154,10 @@ impl App {
             if self.reading && !whole {
                 button(KeyCode::Char('c'), "c", "next change", MUTED);
             }
+        }
+        if self.reading && folds {
+            let does = if self.folded { "unfold" } else { "fold" };
+            button(KeyCode::Char('z'), "z", does, MUTED);
         }
         button(KeyCode::Char('n'), "n", "next", MUTED);
         button(KeyCode::Char('?'), "?", "help", MUTED);

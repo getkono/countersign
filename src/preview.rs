@@ -8,7 +8,7 @@ use karet_diff::view::{DiffPalette, unified_lines};
 use karet_diff::{DiffOptions, LineKind, PreparedDiff, diff_text, unified_row};
 use karet_syntax::LayeredHighlighter;
 use karet_theme::Theme;
-use karet_treesitter::{LayeredParser, language_id_from_path};
+use karet_treesitter::{LayeredParser, ParserPool, language_id_from_path};
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style, Stylize};
@@ -16,6 +16,7 @@ use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Widget};
 
 use crate::audit::{File, State};
+use crate::code::Code;
 use crate::git::{Entry, Repo};
 use crate::text::{Shown, Text};
 
@@ -91,6 +92,9 @@ impl Preview {
             return Self::note(format!("{name}{mode}"), note);
         }
         let new = visible(&new);
+        let (code, _) = original(&new);
+        let code = Code::parse(&mut ParserPool::new(), path, &code);
+        let bodies = code.map_or(Vec::new(), |code| code.bodies());
         let (title, lines) = match old {
             Some(old) if !whole_file => {
                 let old = visible(&old);
@@ -106,7 +110,7 @@ impl Preview {
         };
         Self {
             title,
-            body: Body::Text(Text::new(lines)),
+            body: Body::Text(Text::new(lines).foldable(bodies)),
             height: 0,
         }
     }

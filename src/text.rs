@@ -3,12 +3,12 @@
 use karet_diff::view::pad_diff_lines;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget};
 
 use crate::preview::wrap;
-use crate::tui::SELECTED;
+use crate::tui::{AMBER, SELECTED};
 
 /// One line of a file or a diff, as the screen has it.
 pub struct Shown {
@@ -23,14 +23,32 @@ pub struct Shown {
 
 struct Row {
     shown: Line<'static>,
-    /// The line it is from.
+    /// The line it is from, or the first one it stands for.
     from: usize,
+    /// Whether it stands for lines that are folded away.
+    fold: bool,
+}
+
+/// Lines that can be hidden together, by index.
+struct Fold {
+    first: usize,
+    last: usize,
+    closed: bool,
+}
+
+/// What the numbers of a file never have in them, so no line of one passes for a row of ours.
+fn aside(mark: char, text: String, column: usize, color: Color) -> Line<'static> {
+    let mark = format!("{mark:>width$} ", width = column.saturating_sub(1));
+    Line::from(vec![mark.fg(color), text.fg(color)])
 }
 
 /// A file or a diff, broken into rows that fit the pane, so nothing sits past its edge.
 pub struct Text {
     lines: Vec<Shown>,
+    folds: Vec<Fold>,
     rows: Vec<Row>,
+    /// Whether the rows have to be made again although the width is the same.
+    stale: bool,
     width: u16,
     height: usize,
     /// The first row on the screen.
@@ -47,7 +65,9 @@ impl Text {
         let first = lines.iter().position(|line| line.changed);
         Self {
             lines,
+            folds: Vec::new(),
             rows: Vec::new(),
+            stale: false,
             width: 0,
             height: 0,
             top: 0,
@@ -56,30 +76,107 @@ impl Text {
         }
     }
 
-    /// Break the lines again for another width, with the same line at the top.
+    /// Say which lines of the file can be folded, by number.
+    ///
+    /// Not where there is a change: folding must never hide one.
+    pub fn foldable(mut self, ranges: Vec<(usize, usize)>) -> Self {
+        let index = |number: usize| self.lines.iter().position(|l| l.number == Some(number));
+        self.folds = ranges
+            .into_iter()
+            .filter_map(|(first, last)| {
+                let (first, last) = (index(first)?, index(last)?);
+                let kept = self.lines[first..=last].iter().any(|line| line.changed);
+                (!kept).then_some(Fold {
+                    first,
+                    last,
+                    closed: false,
+                })
+            })
+            .collect();
+        self
+    }
+
+    /// Close or open every fold.
+    pub fn fold(&mut self, closed: bool) {
+        self.folds.iter_mut().for_each(|fold| fold.closed = closed);
+        self.stale = true;
+    }
+
+    /// Open the fold the reader is at. Says whether there is one.
+    pub fn unfold(&mut self) -> bool {
+        let folded = self.rows.get(self.cursor).is_some_and(|row| row.fold);
+        folded && self.open(self.at())
+    }
+
+    /// Open the fold that hides a line.
+    fn open(&mut self, line: usize) -> bool {
+        let hides = |fold: &&mut Fold| fold.closed && (fold.first..=fold.last).contains(&line);
+        let fold = self.folds.iter_mut().find(hides);
+        let found = fold.map(|fold| fold.closed = false).is_some();
+        self.stale |= found;
+        found
+    }
+
+    pub fn has_folds(&self) -> bool {
+        !self.folds.is_empty()
+    }
+
+    /// How many lines are folded away.
+    pub fn hidden(&self) -> usize {
+        let closed = self.folds.iter().filter(|fold| fold.closed);
+        closed.map(|fold| fold.last - fold.first + 1).sum()
+    }
+
+    /// Break the lines again when the width or the folds changed.
+    ///
+    /// Another width keeps the line at the top, and a fold keeps the reader's in its place.
     fn fit(&mut self, width: u16) {
-        if self.width == width {
+        if self.width == width && !self.stale {
             return;
         }
+        let above = (self.width == width).then(|| self.above());
+        self.stale = false;
         let line = |row: usize| self.rows.get(row).map_or(0, |row| row.from);
         let (top, at) = (line(self.top), line(self.cursor));
         let into = self.cursor.saturating_sub(self.row(at));
         self.width = width;
         self.rows.clear();
-        for (from, line) in self.lines.iter().enumerate() {
-            for mut shown in wrap(&line.line, line.text, width) {
-                pad_diff_lines(std::slice::from_mut(&mut shown), width);
-                self.rows.push(Row { shown, from });
-            }
+        let mut from = 0;
+        while let Some(line) = self.lines.get(from) {
+            let mut closed = self.folds.iter().filter(|fold| fold.closed);
+            let fold = closed.find(|fold| fold.first == from);
+            let row = |shown| Row {
+                shown,
+                from,
+                fold: fold.is_some(),
+            };
+            let Some(Fold { first, last, .. }) = fold else {
+                for mut shown in wrap(&line.line, line.text, width) {
+                    pad_diff_lines(std::slice::from_mut(&mut shown), width);
+                    self.rows.push(row(shown));
+                }
+                from += 1;
+                continue;
+            };
+            let text = format!("{} lines folded, enter opens them", last - first + 1);
+            let line = aside('⋯', text, line.text, AMBER);
+            let rows = wrap(&line, self.lines[from].text, width);
+            self.rows.extend(rows.into_iter().map(row));
+            from = last + 1;
         }
         self.top = self.row(top);
         let rows = self.rows.iter().filter(|row| row.from == at).count();
         self.cursor = self.row(at) + into.min(rows.saturating_sub(1));
+        if let Some(above) = above {
+            self.top = self.cursor.saturating_sub(above);
+        }
     }
 
-    /// The first row of a line.
+    /// The first row of a line, or of what stands for it.
     fn row(&self, line: usize) -> usize {
-        self.rows.partition_point(|row| row.from < line)
+        let after = self.rows.partition_point(|row| row.from <= line);
+        let from = self.rows[..after].last().map_or(0, |row| row.from);
+        self.rows.partition_point(|row| row.from < from)
     }
 
     /// The line the reader is at.
@@ -161,6 +258,9 @@ impl Text {
     /// Draw the rows, and with `reading` where the reader is.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, reading: bool) {
         self.height = area.height.into();
+        if let Some((line, _)) = self.target {
+            self.open(line);
+        }
         self.fit(area.width);
         if let Some((line, above)) = self.target.take() {
             self.cursor = self.row(line);
@@ -208,7 +308,11 @@ mod tests {
     }
 
     fn draw(text: &mut Text, height: u16) -> (usize, usize) {
-        let area = Rect::new(0, 0, 3, height);
+        draw_at(text, 3, height)
+    }
+
+    fn draw_at(text: &mut Text, width: u16, height: u16) -> (usize, usize) {
+        let area = Rect::new(0, 0, width, height);
         text.render(area, &mut Buffer::empty(area), true);
         (text.top, text.cursor)
     }
@@ -256,6 +360,28 @@ mod tests {
         draw(&mut text, 9);
         assert!(text.change(false) && text.change(false) && !text.change(false));
         assert_eq!(draw(&mut text, 9), (7, 10));
+    }
+
+    #[test]
+    fn folding_says_what_it_hides_and_keeps_the_reader_in_place() {
+        let mut text = text(60, &[], &[45]).foldable(vec![(3, 12), (20, 29), (41, 50)]);
+        text.go_to(20, Some(4));
+        assert_eq!(draw_at(&mut text, 60, 9), (15, 19));
+        text.fold(true);
+        // The change keeps the last one open.
+        assert_eq!(text.hidden(), 20);
+        // Ten lines above it became one row.
+        assert_eq!(draw_at(&mut text, 60, 9), (6, 10));
+        let said: Vec<String> = text.rows.iter().map(|row| row.shown.to_string()).collect();
+        assert!(said.iter().any(|row| row.contains('⋯')), "{said:?}");
+        assert_eq!(text.number(), Some(20));
+        assert!(text.unfold() && !text.unfold());
+        assert_eq!(draw_at(&mut text, 60, 9), (6, 10));
+        assert_eq!(text.hidden(), 10);
+        // Going to a hidden line opens what hides it.
+        text.go_to(5, None);
+        draw_at(&mut text, 60, 9);
+        assert_eq!((text.number(), text.hidden()), (Some(5), 0));
     }
 
     #[test]
