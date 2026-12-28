@@ -19,11 +19,15 @@ use ratatui::widgets::{
 };
 
 use crate::audit::{self, File, Report, State};
+use crate::code::Name;
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
 use crate::git::{Checkout, Repo};
+use crate::list::List;
 use crate::preview::{Preview, compared, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind};
 use crate::text::Text;
+
+mod outline;
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
 pub const GREEN: Color = Color::Rgb(166, 209, 137);
@@ -62,6 +66,7 @@ c C            next, previous change
 f              mark what changed, or do not
 z              fold function bodies, or open them
 enter          open the fold on this line
+o              the outline: choose, enter to go there
 ← h  esc       back to the files";
 
 const MEANINGS: &str = "\
@@ -163,6 +168,9 @@ pub struct App {
     folded: bool,
     /// Whether the selected file is open, with the keys for it and the screen to itself.
     reading: bool,
+    /// Whether the outline of the open file has the keys.
+    outlining: bool,
+    outline_list: List,
     /// Whether the tree has to show the selected row. The wheel may leave it behind.
     follow: bool,
     mode: Mode,
@@ -170,6 +178,7 @@ pub struct App {
     /// Where things were drawn last, for the mouse.
     tree_area: Rect,
     preview_area: Rect,
+    outline_area: Rect,
     buttons: Vec<(Rect, KeyCode)>,
 }
 
@@ -194,11 +203,14 @@ impl App {
             whole: BTreeSet::new(),
             folded: false,
             reading: false,
+            outlining: false,
+            outline_list: List::default(),
             follow: true,
             mode: Mode::Browse,
             message: None,
             tree_area: Rect::default(),
             preview_area: Rect::default(),
+            outline_area: Rect::default(),
             buttons: Vec::new(),
         };
         app.seek(true, true);
@@ -298,6 +310,7 @@ impl App {
     fn select(&mut self, index: usize) {
         self.selected = index;
         self.follow = true;
+        self.outlining = false;
     }
 
     /// Move past the rows nobody has to review.
@@ -566,8 +579,12 @@ impl App {
     /// The keys that mean something else in an open file. Says whether `key` was one.
     fn read(&mut self, key: KeyCode, ctrl: bool) -> bool {
         let page = self.page();
+        if !ctrl && self.outlining && self.outline_key(key) {
+            return true;
+        }
         match key {
             _ if ctrl => return false,
+            KeyCode::Char('o') => self.open_outline(),
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
             KeyCode::Char(' ') => self.scroll(page),
@@ -701,6 +718,9 @@ impl App {
             // Only the keyboard answers these, so a stray click cannot lose what was typed or marked.
             Mode::Reason(..) | Mode::Leave => return Flow::Stay,
         }
+        if self.outline_mouse(at, by) {
+            return Flow::Stay;
+        }
         if by != 0 {
             if self.tree_area.contains(at) {
                 self.top = self.top.saturating_add_signed(by);
@@ -783,10 +803,12 @@ impl App {
         self.draw_header(frame, header);
         if self.reading {
             self.tree_area = Rect::default();
-            self.draw_preview(frame, body);
+            let left = self.draw_outline(frame, body);
+            self.draw_preview(frame, left);
         } else {
             let [left, right] =
                 Layout::horizontal([Constraint::Percentage(38), Constraint::Fill(1)]).areas(body);
+            self.outline_area = Rect::default();
             self.draw_tree(frame, left);
             self.draw_preview(frame, right);
         }
@@ -888,14 +910,8 @@ impl App {
                 Constraint::Length(right.width() as u16 + 1),
             ])
             .areas(area);
-            // A name too long for its row says so. The preview has all of it.
-            if wrap(&left, 0, name.width).len() > 1 {
-                let mut cut = wrap(&left, 0, name.width.saturating_sub(1)).swap_remove(0);
-                cut.push_span("…".fg(MUTED));
-                frame.render_widget(cut, name);
-            } else {
-                frame.render_widget(left, name);
-            }
+            // The preview has all of a name that is cut.
+            frame.render_widget(cut_to(left, name.width), name);
             frame.render_widget(right, count);
             if *index == self.selected {
                 let style = Style::new().bg(SELECTED).add_modifier(Modifier::BOLD);
@@ -1114,6 +1130,8 @@ impl App {
             Mode::Leave => return,
             Mode::Browse | Mode::Help(_) => {}
         }
+        let outline = self.previews.get(&self.selected);
+        let outline = outline.is_some_and(|preview| !preview.outline.is_empty());
         let folds = self.text().is_some_and(|text| text.has_folds());
         let mark = self.current().and_then(|(index, _)| self.marks.get(&index));
         let mut spans = Vec::new();
@@ -1158,6 +1176,9 @@ impl App {
         if self.reading && folds {
             let does = if self.folded { "unfold" } else { "fold" };
             button(KeyCode::Char('z'), "z", does, MUTED);
+        }
+        if self.reading && outline {
+            button(KeyCode::Char('o'), "o", "outline", MUTED);
         }
         button(KeyCode::Char('n'), "n", "next", MUTED);
         button(KeyCode::Char('?'), "?", "help", MUTED);
@@ -1233,6 +1254,16 @@ fn cut(rows: &mut Vec<Line<'_>>, most: u16) {
         let taken = most - 1 - after..rows.len() - after;
         rows.splice(taken, [Line::from("…".fg(MUTED))]);
     }
+}
+
+/// The line, or as much of it as fits in `width` and a `…`.
+fn cut_to(line: Line<'_>, width: u16) -> Line<'_> {
+    if wrap(&line, 0, width).len() == 1 {
+        return line;
+    }
+    let mut cut = wrap(&line, 0, width.saturating_sub(1)).swap_remove(0);
+    cut.push_span("…".fg(MUTED));
+    cut
 }
 
 fn pane(title: String, color: Color) -> Block<'static> {

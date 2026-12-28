@@ -1,8 +1,9 @@
-//! What a grammar knows about a file: where function bodies are.
+//! What a grammar knows about a file: the names it defines, and where function bodies are.
 
 use std::path::Path;
 
-use karet_core::BytePos;
+use karet_core::{BytePos, LineCol, LineIndex, Symbol, SymbolKind};
+use karet_syntax::OutlineExtractor;
 use karet_treesitter::{ParserPool, SyntaxTree, WalkControl, language_id_from_path};
 
 /// Nodes with a `body` that a reader of signatures can skip, in the grammars built in.
@@ -14,6 +15,36 @@ const FUNCTIONS: [&str; 6] = [
     "method_definition",
     "method_declaration",
 ];
+
+/// A definition, or an `impl`, which defines nothing by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Name {
+    pub name: String,
+    /// What it is, in a word.
+    pub kind: &'static str,
+    /// The name of what it is defined in.
+    pub within: Option<String>,
+    /// How many others it is defined in.
+    pub depth: usize,
+    /// The line its name is on, and all the lines it has, from 1.
+    pub line: usize,
+    pub first: usize,
+    pub last: usize,
+}
+
+pub const IMPL: &str = "impl";
+pub const VARIANT: &str = "variant";
+
+/// A name before it is known what it is in.
+struct Found {
+    start: LineCol,
+    end: LineCol,
+    line: usize,
+    name: String,
+    kind: &'static str,
+    /// What the names in it are in, when that is not its own name.
+    holds: Option<String>,
+}
 
 /// A file read by its grammar.
 pub struct Code<'a> {
@@ -29,11 +60,76 @@ impl<'a> Code<'a> {
         Some(Self { tree, text })
     }
 
+    /// Every name the file defines, in order.
+    pub fn names(&self, outlines: &mut OutlineExtractor) -> Vec<Name> {
+        let mut found = Vec::new();
+        flatten(outlines.analyze(&self.tree, self.text), &mut found);
+        self.add_missing(&mut found);
+        found.sort_by_key(|found| (found.start, std::cmp::Reverse(found.end)));
+        let mut around: Vec<(LineCol, String)> = Vec::new();
+        found
+            .into_iter()
+            .map(|found| {
+                around.retain(|(end, _)| found.start < *end);
+                let name = Name {
+                    kind: found.kind,
+                    within: around.last().map(|(_, name)| name.clone()),
+                    depth: around.len(),
+                    line: found.line,
+                    first: found.start.line as usize + 1,
+                    last: found.end.line as usize + 1,
+                    name: found.name.clone(),
+                };
+                around.push((found.end, found.holds.unwrap_or(found.name)));
+                name
+            })
+            .collect()
+    }
+
+    /// What the outline of karet 0.8 leaves out of Rust: constants, variants, functions without a
+    /// body, and `impl`.
+    fn add_missing(&self, found: &mut Vec<Found>) {
+        let starts = LineIndex::new(self.text);
+        let place = |at| starts.line_col(self.text, at);
+        self.tree.walk(|node| {
+            let kind = match node.kind() {
+                "const_item" => "const",
+                "static_item" => "static",
+                "enum_variant" => VARIANT,
+                "function_signature_item" => "fn",
+                "impl_item" => IMPL,
+                _ => return WalkControl::Descend,
+            };
+            let field = if kind == IMPL { "type" } else { "name" };
+            let (Some(text), Some(span)) =
+                (node.child_text(field, self.text), node.child_span(field))
+            else {
+                return WalkControl::Descend;
+            };
+            let of = text.split('<').next().unwrap_or(text);
+            let of = of.rsplit("::").next().unwrap_or(of).trim();
+            let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let name = match node.child_text("trait", self.text) {
+                Some(of) => one_line(&format!("{of} for {text}")),
+                None => one_line(text),
+            };
+            found.push(Found {
+                start: place(node.span().start),
+                end: place(node.span().end),
+                line: place(span.start).line as usize + 1,
+                name,
+                kind,
+                holds: (kind == IMPL).then(|| of.to_owned()),
+            });
+            WalkControl::Descend
+        });
+    }
+
     /// The lines of each function body, from 1, without the line that opens it.
     ///
     /// A line with something else on it is left out, so that folding a body hides nothing more.
     pub fn bodies(&self) -> Vec<(usize, usize)> {
-        let starts = karet_core::LineIndex::new(self.text);
+        let starts = LineIndex::new(self.text);
         let mut found = Vec::new();
         self.tree.walk(|node| {
             let body = node.child_span("body");
@@ -59,9 +155,80 @@ impl<'a> Code<'a> {
     }
 }
 
+fn flatten(symbols: Vec<Symbol>, found: &mut Vec<Found>) {
+    for symbol in symbols {
+        found.push(Found {
+            start: symbol.range.start,
+            end: symbol.range.end,
+            line: symbol.selection_range.start.line as usize + 1,
+            name: symbol.name,
+            kind: match symbol.kind {
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor => "fn",
+                SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum => "type",
+                SymbolKind::Interface => "trait",
+                SymbolKind::Module => "mod",
+                SymbolKind::Constant => "const",
+                SymbolKind::Namespace => "#",
+                _ => "·",
+            },
+            holds: None,
+        });
+        flatten(symbol.children, found);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_know_what_they_are_in() {
+        let text = "\
+const LONG: u8 = 1;
+/// ```
+/// fn example() {}
+/// ```
+enum Kind {
+    One,
+}
+impl<T> From<T> for a::Kind<T>
+where
+    T: Copy,
+{
+    fn from(_: T) -> Self {}
+}
+trait Has {
+    fn it(&self);
+}
+mod tests {
+    fn works() {}
+}
+fn last() {}
+";
+        let code = Code::parse(&mut ParserPool::new(), "a.rs", text).unwrap();
+        let names = code.names(&mut OutlineExtractor::new());
+        let found: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let within = name.within.as_deref().unwrap_or("");
+                (name.kind, &name.name[..], within, name.depth, name.line)
+            })
+            .collect();
+        let all = [
+            ("const", "LONG", "", 0, 1),
+            ("type", "Kind", "", 0, 5),
+            ("variant", "One", "Kind", 1, 6),
+            ("impl", "From<T> for a::Kind<T>", "", 0, 8),
+            ("fn", "from", "Kind", 1, 12),
+            ("trait", "Has", "", 0, 14),
+            ("fn", "it", "Has", 1, 15),
+            ("mod", "tests", "", 0, 17),
+            ("fn", "works", "tests", 1, 18),
+            ("fn", "last", "", 0, 20),
+        ];
+        assert_eq!(found, all);
+        assert_eq!((names[3].first, names[3].last), (8, 13));
+    }
 
     fn bodies(path: &str, text: &str) -> Vec<(usize, usize)> {
         let code = Code::parse(&mut ParserPool::new(), path, text);

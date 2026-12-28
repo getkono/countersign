@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use karet_core::{BytePos, HighlightSpan, Highlights, ThemeRole, TokenSpan};
 use karet_diff::view::{DiffPalette, unified_lines};
 use karet_diff::{DiffOptions, LineKind, PreparedDiff, diff_text, unified_row};
-use karet_syntax::LayeredHighlighter;
+use karet_syntax::{LayeredHighlighter, OutlineExtractor};
 use karet_theme::Theme;
 use karet_treesitter::{LayeredParser, ParserPool, language_id_from_path};
 use ratatui::buffer::{Buffer, CellWidth};
@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Widget};
 
 use crate::audit::{File, State};
-use crate::code::Code;
+use crate::code::{Code, Name, VARIANT};
 use crate::git::{Entry, Repo};
 use crate::text::{Shown, Text};
 
@@ -29,6 +29,8 @@ enum Body {
 
 pub struct Preview {
     pub title: String,
+    /// The names the file defines.
+    pub outline: Vec<Name>,
     body: Body,
     height: usize,
 }
@@ -37,6 +39,7 @@ impl Preview {
     pub fn note(title: impl Into<String>, note: impl Into<String>) -> Self {
         Self {
             title: title.into(),
+            outline: Vec::new(),
             body: Body::Note(note.into()),
             height: 0,
         }
@@ -94,7 +97,10 @@ impl Preview {
         let new = visible(&new);
         let (code, _) = original(&new);
         let code = Code::parse(&mut ParserPool::new(), path, &code);
-        let bodies = code.map_or(Vec::new(), |code| code.bodies());
+        let (bodies, mut outline) = code.map_or_else(Default::default, |code| {
+            (code.bodies(), code.names(&mut OutlineExtractor::new()))
+        });
+        outline.retain(|name| name.kind != VARIANT);
         let (title, lines) = match old {
             Some(old) if !whole_file => {
                 let old = visible(&old);
@@ -110,6 +116,7 @@ impl Preview {
         };
         Self {
             title,
+            outline,
             body: Body::Text(Text::new(lines).foldable(bodies)),
             height: 0,
         }
@@ -138,6 +145,7 @@ impl Preview {
         let old = visible(&old);
         Self {
             title,
+            outline: Vec::new(),
             body: Body::Text(Text::new(diff(path, &old, ""))),
             height: 0,
         }
@@ -748,6 +756,7 @@ mod tests {
     fn whole_file(content: &str, width: u16, height: u16, scroll: isize) -> Vec<String> {
         let mut preview = Preview {
             title: String::new(),
+            outline: Vec::new(),
             body: Body::Text(Text::new(whole("a.txt", &visible(content)))),
             height: 0,
         };
@@ -909,6 +918,7 @@ mod tests {
         let content = "one two three four five six\n".repeat(50);
         let mut preview = Preview {
             title: String::new(),
+            outline: Vec::new(),
             body: Body::Text(Text::new(whole("a.txt", &content))),
             height: 0,
         };
@@ -933,6 +943,7 @@ mod tests {
     fn a_wrapped_line_keeps_its_background_from_edge_to_edge() {
         let mut preview = Preview {
             title: String::new(),
+            outline: Vec::new(),
             body: Body::Text(Text::new(diff("a.txt", "", "one two three\n"))),
             height: 0,
         };

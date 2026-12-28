@@ -2549,3 +2549,36 @@ fn folded_bodies_say_so_until_they_are_opened() {
         "{said}"
     );
 }
+
+#[test]
+fn the_outline_goes_to_what_is_chosen() {
+    let repo = Fixture::new("sha256");
+    let gap = "// gap\n".repeat(40);
+    let text = format!("struct Top;\n{gap}impl Top {{\n    fn deep(&self) {{}}\n}}\n{gap}");
+    repo.write("a/one.rs", &text);
+    repo.commit("long");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn\n");
+    let said = screen(&mut app);
+    for part in [
+        " outline ",
+        "type Top",
+        "impl Top",
+        "fn deep",
+        " 1  struct Top;",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    press(&mut app, "oG\n");
+    let said = screen(&mut app);
+    assert!(said.contains("43      fn deep(&self) {}"), "{said}");
+    click(&mut app, "type Top");
+    assert!(screen(&mut app).contains(" 1  struct Top;"));
+
+    // A narrow screen has it only while something is chosen from it.
+    assert!(!screen_at(&mut app, 80).contains(" outline ─"));
+    press(&mut app, "o");
+    assert!(screen_at(&mut app, 80).contains(" outline ─"));
+    press(&mut app, "o");
+    assert!(!screen_at(&mut app, 80).contains(" outline ─"));
+}
