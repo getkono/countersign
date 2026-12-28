@@ -6,16 +6,14 @@ use std::sync::LazyLock;
 use karet_core::{BytePos, HighlightSpan, Highlights, ThemeRole, TokenSpan};
 use karet_diff::view::{DiffPalette, pad_diff_lines, unified_lines};
 use karet_diff::{DiffOptions, PreparedDiff, diff_text, unified_row};
-use karet_editor::{Editor, EditorState};
 use karet_syntax::LayeredHighlighter;
-use karet_text::TextBuffer;
 use karet_theme::Theme;
 use karet_treesitter::{LayeredParser, language_id_from_path};
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, StyledGrapheme};
-use ratatui::widgets::{Paragraph, StatefulWidget, Widget};
+use ratatui::widgets::{Paragraph, Widget};
 
 use crate::audit::File;
 use crate::git::{Entry, Repo};
@@ -24,19 +22,52 @@ static THEME: LazyLock<Theme> = LazyLock::new(Theme::dark);
 
 enum Body {
     Note(String),
-    File {
-        buffer: TextBuffer,
-        highlights: Highlights,
-        state: Box<EditorState>,
-    },
-    Diff {
-        /// Each with the column its text starts in, after the line numbers and the marker.
-        lines: Vec<(usize, Line<'static>)>,
-        /// `lines` broken to fit `width`, so nothing sits past the edge of the pane.
-        rows: Vec<Line<'static>>,
-        width: u16,
-        top: usize,
-    },
+    Text(Text),
+}
+
+/// A file or a diff, broken into rows that fit the pane, so nothing sits past its edge.
+struct Text {
+    /// Each with the column its text starts in, after the line numbers and the marker.
+    lines: Vec<(usize, Line<'static>)>,
+    rows: Vec<Line<'static>>,
+    /// The line each of `rows` is from.
+    from: Vec<usize>,
+    width: u16,
+    top: usize,
+}
+
+impl Text {
+    fn new(lines: Vec<(usize, Line<'static>)>) -> Self {
+        Self {
+            lines,
+            rows: Vec::new(),
+            from: Vec::new(),
+            width: 0,
+            top: 0,
+        }
+    }
+
+    /// Break the lines again for another width, with the same line at the top.
+    fn fit(&mut self, width: u16) {
+        if self.width == width {
+            return;
+        }
+        let line = self.from.get(self.top).copied();
+        self.width = width;
+        (self.from, self.rows) = self
+            .lines
+            .iter()
+            .enumerate()
+            .flat_map(|(from, (text, line))| {
+                let rows = wrap(line, *text, width).into_iter();
+                rows.map(move |row| (from, row))
+            })
+            .unzip();
+        pad_diff_lines(&mut self.rows, width);
+        if let Some(line) = line {
+            self.top = self.from.partition_point(|from| *from < line);
+        }
+    }
 }
 
 pub struct Preview {
@@ -91,31 +122,22 @@ impl Preview {
             return Self::note(format!("{name}{mode}"), note);
         }
         let new = visible(&new);
-        let (title, body) = match old {
+        let (title, lines) = match old {
             Some(old) => {
                 let old = visible(&old);
                 (
                     format!("{name}{mode}  since last audit"),
-                    Body::Diff {
-                        lines: diff(path, &old, &new),
-                        rows: Vec::new(),
-                        width: 0,
-                        top: 0,
-                    },
+                    diff(path, &old, &new),
                 )
             }
-            None => (
-                format!("{name}{mode}"),
-                Body::File {
-                    highlights: highlight(path, &new),
-                    buffer: TextBuffer::from_text(&new),
-                    state: Box::new(EditorState::new()),
-                },
-            ),
+            None if new.is_empty() => {
+                return Self::note(format!("{name}{mode}"), "This file is empty.");
+            }
+            None => (format!("{name}{mode}"), whole(path, &new)),
         };
         Self {
             title,
-            body,
+            body: Body::Text(Text::new(lines)),
             height: 0,
         }
     }
@@ -143,28 +165,32 @@ impl Preview {
         let old = visible(&old);
         Self {
             title,
-            body: Body::Diff {
-                lines: diff(path, &old, ""),
-                rows: Vec::new(),
-                width: 0,
-                top: 0,
-            },
+            body: Body::Text(Text::new(diff(path, &old, ""))),
             height: 0,
         }
     }
 
+    /// Move by rows. Past either end it stays there.
     pub fn scroll(&mut self, by: isize) {
-        match &mut self.body {
-            Body::Note(_) => {}
-            Body::File { buffer, state, .. } => {
-                state.scroll_rows(buffer, &[], true, by as i32);
-            }
-            Body::Diff { top, .. } => *top = top.saturating_add_signed(by),
+        if let Body::Text(text) = &mut self.body {
+            let last = text.rows.len().saturating_sub(self.height);
+            text.top = text.top.saturating_add_signed(by).min(last);
         }
     }
 
+    /// The rows a page moves by, with one left to read on from.
     pub fn page(&self) -> isize {
-        (self.height / 2).max(1) as isize
+        self.height.saturating_sub(1).max(1) as isize
+    }
+
+    /// The first row shown, how many can be, and how many there are, unless all of them are shown.
+    pub fn position(&self) -> Option<(usize, usize, usize)> {
+        match &self.body {
+            Body::Text(text) if text.rows.len() > self.height => {
+                Some((text.top, self.height, text.rows.len()))
+            }
+            _ => None,
+        }
     }
 
     pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
@@ -173,35 +199,11 @@ impl Preview {
             Body::Note(note) => Paragraph::new(note.as_str())
                 .wrap(ratatui::widgets::Wrap { trim: false })
                 .render(area, buf),
-            Body::File {
-                buffer,
-                highlights,
-                state,
-            } => {
-                Editor::new(buffer)
-                    .theme(&THEME)
-                    .highlights(highlights)
-                    .word_wrap(true)
-                    .read_only(true)
-                    .render(area, buf, state);
-            }
-            Body::Diff {
-                lines,
-                rows,
-                width,
-                top,
-            } => {
-                if *width != area.width {
-                    *width = area.width;
-                    *rows = lines
-                        .iter()
-                        .flat_map(|(text, line)| wrap(line, *text, area.width))
-                        .collect();
-                    pad_diff_lines(rows, area.width);
-                }
-                *top = (*top).min(rows.len().saturating_sub(self.height));
-                let end = rows.len().min(*top + self.height);
-                Paragraph::new(rows[*top..end].to_vec()).render(area, buf);
+            Body::Text(text) => {
+                text.fit(area.width);
+                text.top = text.top.min(text.rows.len().saturating_sub(self.height));
+                let end = text.rows.len().min(text.top + self.height);
+                Paragraph::new(text.rows[text.top..end].to_vec()).render(area, buf);
             }
         }
     }
@@ -435,6 +437,34 @@ fn tokens(path: &str, text: &str) -> Vec<Vec<TokenSpan>> {
             }
             start += line.len();
             row
+        })
+        .collect()
+}
+
+/// The lines of a file with their numbers, each with the column its text starts in.
+fn whole(path: &str, text: &str) -> Vec<(usize, Line<'static>)> {
+    let digits = text.split_inclusive('\n').count().to_string().len();
+    let plain = THEME.role(ThemeRole::Foreground).to_ratatui();
+    let lines = text.split_inclusive('\n').zip(tokens(path, text));
+    lines
+        .enumerate()
+        .map(|(index, (line, tokens))| {
+            let line = line.trim_end_matches('\n');
+            let number = format!(" {:>digits$}  ", index + 1);
+            let start = number.len();
+            let mut spans = vec![number.fg(crate::tui::MUTED)];
+            let mut at = 0;
+            for token in tokens {
+                let from = token.start.max(at);
+                if token.end > from {
+                    spans.push(line[at..from].to_owned().fg(plain));
+                    let color = THEME.color(token.token).to_ratatui();
+                    spans.push(line[from..token.end].to_owned().fg(color));
+                    at = token.end;
+                }
+            }
+            spans.push(line[at..].to_owned().fg(plain));
+            (start, Line::from(spans))
         })
         .collect()
 }
@@ -721,31 +751,74 @@ mod tests {
             "\u{17d8}ｶﾞｶﾞ行a".to_owned(),
         ] {
             for width in [3, 4, 13, 14, 15, 60] {
-                let lines = diff("a.txt", "", &format!("{text}\n"));
-                let rows: Vec<_> = lines
-                    .iter()
-                    .flat_map(|(text, line)| wrap(line, *text, width))
-                    .collect();
-                let area = Rect::new(0, 0, width, rows.len() as u16);
-                let mut buf = Buffer::empty(area);
-                Paragraph::new(rows).render(area, &mut buf);
-                let shown: String = buf.content.iter().map(|cell| cell.symbol()).collect();
-                let shown = shown.replace(' ', "");
-                assert!(shown.ends_with(&text), "{width}: {:.60}", text);
+                let content = format!("{text}\n");
+                for lines in [diff("a.txt", "", &content), whole("a.txt", &content)] {
+                    let rows: Vec<_> = lines
+                        .iter()
+                        .flat_map(|(text, line)| wrap(line, *text, width))
+                        .collect();
+                    let area = Rect::new(0, 0, width, rows.len() as u16);
+                    let mut buf = Buffer::empty(area);
+                    Paragraph::new(rows).render(area, &mut buf);
+                    let shown: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+                    let shown = shown.replace(' ', "");
+                    assert!(shown.ends_with(&text), "{width}: {:.60}", text);
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_whole_file_is_shown_as_it_is_with_its_colors() {
+        let content = "/* a\n b */\n\nfn main() {}\n";
+        let lines = whole("a.rs", content);
+        let shown: Vec<String> = lines
+            .iter()
+            .map(|(start, line)| line.to_string()[*start..].to_owned())
+            .collect();
+        assert_eq!(shown.join("\n") + "\n", content);
+        assert_eq!(lines[3].1.to_string(), " 4  fn main() {}");
+        let color = |text: &str, line: usize| {
+            let spans = &lines[line].1.spans;
+            spans
+                .iter()
+                .find(|span| span.content == text)
+                .unwrap()
+                .style
+        };
+        assert_ne!(color("fn", 3), color("main", 3));
+    }
+
+    #[test]
+    fn a_new_width_keeps_the_line_at_the_top() {
+        let content = "one two three four five six\n".repeat(50);
+        let mut preview = Preview {
+            title: String::new(),
+            body: Body::Text(Text::new(whole("a.txt", &content))),
+            height: 0,
+        };
+        let first = |preview: &mut Preview, width| {
+            let area = Rect::new(0, 0, width, 5);
+            let mut buf = Buffer::empty(area);
+            preview.render(area, &mut buf);
+            let row = buf.content[..width.into()].iter();
+            row.map(|cell| cell.symbol()).collect::<String>()
+        };
+        first(&mut preview, 60);
+        preview.scroll(19);
+        assert!(first(&mut preview, 60).starts_with(" 20  one"));
+        assert!(first(&mut preview, 20).starts_with(" 20  one"));
+        assert!(first(&mut preview, 60).starts_with(" 20  one"));
+        preview.scroll(isize::MAX);
+        assert!(first(&mut preview, 60).starts_with(" 46  one"));
+        assert_eq!(preview.position(), Some((45, 5, 50)));
     }
 
     #[test]
     fn a_wrapped_line_keeps_its_background_from_edge_to_edge() {
         let mut preview = Preview {
             title: String::new(),
-            body: Body::Diff {
-                lines: diff("a.txt", "", "one two three\n"),
-                rows: Vec::new(),
-                width: 0,
-                top: 0,
-            },
+            body: Body::Text(Text::new(diff("a.txt", "", "one two three\n"))),
             height: 0,
         };
         let area = Rect::new(0, 0, 20, 3);
