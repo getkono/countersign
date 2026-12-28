@@ -1862,8 +1862,8 @@ fn signing_keeps_the_place_in_the_tree() {
     );
     assert_eq!(body(&said), body(&read));
 
-    press(&mut fresh, "hN");
-    click(&mut fresh, "✓ f40.rs");
+    press(&mut fresh, "h");
+    press(&mut fresh, &"k".repeat(22));
     let said = screen(&mut fresh);
     assert!(
         said.contains("✓ f40.rs") && said.contains("audited by alice"),
