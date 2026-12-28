@@ -2106,16 +2106,42 @@ fn a_status_line_too_long_for_its_rows_says_that_it_is_cut() {
     assert_eq!(status(&long, 5), [&whole[0], "…", " D"]);
     assert_eq!(status(&long, 4), [&whole[0], "…"]);
 
-    // With one row for it, or none, the mark is all that is left. The rest of its row may hold what
-    // the list of files drew there.
+    // With one row for it, or none, the mark is all that is left.
     for height in [3, 2] {
         let rows = drawn(&long, height);
         let [.., last, keys] = &rows[..] else {
             panic!("{rows:?}")
         };
-        assert!(last.starts_with('…'), "{rows:?}");
+        assert_eq!(last, "…", "{rows:?}");
         assert!(keys.contains("s sign 1 marked"), "{rows:?}");
         assert!(!rows.concat().contains("xxx"), "{rows:?}");
+    }
+}
+
+#[test]
+fn the_file_list_draws_nothing_outside_its_pane_on_a_low_screen() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { fixed() }\n");
+    repo.commit("fix");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "wx\n");
+    // At 3 rows the pane has none, at 4 one border, at 5 both, and at 6 one row between them.
+    for height in 3..=6 {
+        let said = screen_of(&mut app, 110, height);
+        let rows = said.lines().map(|row| row.trim_matches('"').trim_end());
+        let rows: Vec<_> = rows.collect();
+        let [.., above, status, keys] = &rows[..] else {
+            panic!("{said}")
+        };
+        assert_eq!(*status, " marked as waived, not signed yet: x", "{said}");
+        assert!(keys.contains("s sign 1 marked"), "{said}");
+        if height >= 5 {
+            let border = format!("╰{}╯", "─".repeat(40));
+            assert!(above.starts_with(&border), "{said}");
+        }
+        // The row it has, once it has one, is that of the selected file.
+        let listed = rows.iter().any(|row| row.contains(" one.rs"));
+        assert_eq!(listed, height == 6, "{said}");
     }
 }
 
