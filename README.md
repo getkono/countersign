@@ -34,9 +34,36 @@ countersign                                                # review and sign
 countersign check                                          # the release gate
 ```
 
-`countersign` opens the files of `origin/master` in a tree, with the diff since your last audit beside
-it. Fetch first. Press `n` for the next file waiting, `enter` to open it, `a` once you have read it, `s` to
+`countersign` opens the files of your checkout in a tree, with what changed since your last audit beside
+it. Press `n` for the next file waiting, `enter` to open it, `a` once you have read it, `s` to
 sign everything you marked, and `?` for the rest. The mouse works too. Then commit `.countersign/`.
+
+What you sign is what `HEAD` has. A file with changes that are not committed is shown as it is on disk, and
+cannot be signed until you commit it and press `r`. The header warns when `HEAD` is behind `base`, as far as
+your last fetch can tell. `--rev` reviews another revision.
+
+### Reading a file
+
+A file you audited before is shown whole, with what did not change in grey. `c` goes to the next change, and
+`f` turns the marking off and on. On the right is an outline: press `o` to choose from it.
+
+| Key | In an open file |
+| --- | --- |
+| `z` | Fold every function body, so you can read the signatures first. `enter` opens one |
+| `tab`, `shift-tab` | Choose the next or previous name, in code or in a comment |
+| `enter` | Go to where that name is defined, or to the file it names |
+| `u` | List where it is used, tests included |
+| `ctrl-o` | Go back to before the jump |
+| `m` | Write a note on this line |
+| `e` | Open `$VISUAL` or `$EDITOR` at this line, then read the checkout again |
+
+Names are found by their spelling, without a language server. Two things with the same name are both listed,
+and a name from a dependency has no definition here.
+
+Notes are for the small fixes you come across. They stay in your clone, under `.git/countersign/`, and are
+never signed. `M` lists them, and `countersign notes` prints them for an agent to work through.
+
+### When you cannot sign
 
 No time to audit something that must ship? Press `w` to **waive** it: you sign that this exact version may
 go out unread, and why. It still counts as unread, so its next review starts from your last audit.
@@ -61,7 +88,7 @@ that they changed audited code, and says nothing otherwise.
 
 ```toml
 # config.toml
-base = "origin/master"        # what the review opens
+base = "origin/master"        # where audits land; the review warns when you are behind
 warn = ["**/Cargo.toml"]      # reported when changed, never blocks
 generated = ["**/Cargo.lock"] # never signed here, see below
 
