@@ -184,6 +184,7 @@ impl Preview {
                     .word_wrap(true)
                     .read_only(true)
                     .render(area, buf, state);
+                mark_row_ends(buffer, state, area, buf);
             }
             Body::Diff {
                 lines,
@@ -207,6 +208,54 @@ impl Preview {
     }
 }
 
+/// The cells `text` takes. The screen's own measure, but it counts in 16 bits and a cluster has no limit.
+fn cells(text: &str) -> usize {
+    Span::raw(text).width().max(text.cell_width().into())
+}
+
+/// Put a `GAP` after each row in `area` that the editor broke before the edge.
+///
+/// It breaks after a space where it can, so without one nothing tells how many spaces were there. One
+/// is enough: all that comes before it is in the file, and nothing after it is.
+fn mark_row_ends(buffer: &TextBuffer, state: &EditorState, area: Rect, buf: &mut Buffer) {
+    let top = state.viewport().start.line;
+    for line in top..top.saturating_add(area.height.into()) {
+        let shown = state.line_cells(area, buffer, &[], line);
+        if shown.is_empty() {
+            continue;
+        }
+        let text: Vec<char> = buffer
+            .line(line as usize)
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        for row in shown.chunk_by(|a, b| a.2 == b.2) {
+            let (Some(&(from, x, y)), Some(&(to, ..))) = (row.first(), row.last()) else {
+                continue;
+            };
+            // With the character that starts the next row, if there is one.
+            let Some(with_next) = text.get(from as usize..=to as usize + 1) else {
+                continue;
+            };
+            let with_next: String = with_next.iter().collect();
+            let with_next = Span::raw(with_next);
+            let mut clusters: Vec<_> = with_next.styled_graphemes(Style::default()).collect();
+            // Joined to the one before, it is on this row, which is full.
+            if clusters
+                .pop()
+                .is_none_or(|last| last.symbol.chars().count() > 1)
+            {
+                continue;
+            }
+            let used: usize = clusters.iter().map(|cluster| cells(cluster.symbol)).sum();
+            let end = usize::from(x) + used;
+            if end < area.right().into() {
+                buf[(end as u16, y)].set_char(GAP).set_fg(crate::tui::MUTED);
+            }
+        }
+    }
+}
+
 /// Break `line` into rows of at most `width` cells, keeping its colors.
 ///
 /// Rows after the first start at column `text`, so what the line says cannot pass for the numbers and
@@ -221,8 +270,6 @@ pub fn wrap(line: &Line<'_>, text: usize, width: u16) -> Vec<Line<'static>> {
     let mut start = 0;
     let mut rows = vec![Vec::new()];
     let mut used = 0;
-    // The screen's own measure, but it counts in 16 bits and a cluster has no limit.
-    let cells = |text: &str| Span::raw(text).width().max(text.cell_width().into());
     for StyledGrapheme { symbol, style } in line.styled_graphemes(Style::default()) {
         let too_wide = cells(symbol) > width - indent;
         for part in symbol.split_inclusive(|_| too_wide) {
@@ -312,10 +359,10 @@ fn in_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// What `wrap` puts in a cell at the end of a row that the next character is too wide for.
+/// What stands in a cell left empty at the end of a row, where its line goes on in the next.
 const GAP: char = '↴';
 
-/// Whether `visible` or `wrap` writes `c` for something else.
+/// Whether the preview writes `c` for something else.
 fn is_stand_in(c: char) -> bool {
     matches!(c, '⟨' | '⇥' | '␍' | GAP)
 }
@@ -714,6 +761,81 @@ mod tests {
                     let seen = rows.iter().map(|row| row.to_string().trim_end().to_owned());
                     let first = shown.entry(seen.collect()).or_insert_with(|| path.clone());
                     assert_eq!(first, path, "{width}");
+                }
+            }
+        }
+    }
+
+    /// The rows of a whole file, without the line numbers, as they are on the screen.
+    fn whole_file(content: &str, width: u16, height: u16, scroll: isize) -> Vec<String> {
+        let mut preview = Preview {
+            title: String::new(),
+            body: Body::File {
+                buffer: TextBuffer::from_text(&visible(content)),
+                highlights: Highlights::default(),
+                state: Box::new(EditorState::new()),
+            },
+            height: 0,
+        };
+        // Away from the corner of the screen, as in the review.
+        let area = Rect::new(2, 1, width + 3, height);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width + 7, height + 2));
+        preview.render(area, &mut buf);
+        preview.scroll(scroll);
+        preview.render(area, &mut buf);
+        let mut rows = Vec::new();
+        for y in area.top()..area.bottom() {
+            let mut row = String::new();
+            let mut x = area.left() + 3;
+            while x < area.right() {
+                row += buf[(x, y)].symbol();
+                x += buf[(x, y)].symbol().cell_width().max(1);
+            }
+            assert_eq!(buf[(area.right(), y)].symbol(), " ");
+            rows.push(row.trim_end().to_owned());
+        }
+        rows
+    }
+
+    #[test]
+    fn a_row_of_a_whole_file_is_marked_where_it_ends_early() {
+        let start = "x".repeat(16);
+        let shown = |text: &str| whole_file(text, 17, 3, 0);
+        let wide = format!("{start}漢b\n");
+        assert_eq!(shown(&wide), [format!("{start}↴"), "漢b".into(), "".into()]);
+        let space = format!("{start} 漢b\n");
+        assert_eq!(shown(&space), [start, "漢b".into(), "".into()]);
+        // The editor breaks a row after a space where it can.
+        assert_eq!(whole_file("ab cdef\n", 6, 3, 0), ["ab ↴", "cdef", ""]);
+        assert_eq!(whole_file("ab  cdef\n", 6, 3, 0), ["ab  ↴", "cdef", ""]);
+        // Where the rest is below the pane, and where the row before is above it.
+        assert_eq!(whole_file("ab cdef\n", 6, 1, 0), ["ab ↴"]);
+        assert_eq!(whole_file("ab cdef gh\n", 6, 1, 1), ["cdef ↴"]);
+        // A row that is full, or the last of its line, has none.
+        assert_eq!(whole_file("abcdef\nab\n", 6, 3, 0), ["abcdef", "ab", ""]);
+        assert_eq!(
+            whole_file("abcd\u{1100}가e\n", 6, 2, 0),
+            ["abcd↴", "\u{1100}가e"]
+        );
+    }
+
+    /// Every way to put up to five of these pieces together, as rows on the screen.
+    #[test]
+    fn different_files_are_never_wrapped_the_same() {
+        let pieces = ["a", " ", "行", "\u{17d8}"];
+        for width in [4, 5] {
+            let mut shown: HashMap<Vec<String>, String> = HashMap::new();
+            let mut files = vec![String::new()];
+            for _ in 0..5 {
+                files = files
+                    .iter()
+                    .flat_map(|file| pieces.map(|piece| format!("{file}{piece}")))
+                    .collect();
+                for file in &files {
+                    // The `.` keeps a space from the end of the line, where it is spelled out.
+                    let rows = whole_file(&format!("{file}.\n"), width, 8, 0);
+                    let first = shown.entry(rows).or_insert_with(|| file.clone());
+                    assert_eq!(first, file, "{width}");
                 }
             }
         }
