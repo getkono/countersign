@@ -2071,6 +2071,27 @@ fn a_reason_not_signed_yet_is_spelled_out_and_signed_as_it_is() {
     assert_eq!(app.bodies()[0].reason.as_deref(), Some("safe\u{202e}ly"));
 }
 
+#[test]
+fn the_box_that_asks_why_spells_out_a_reason_and_signs_it_as_it_is() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { fixed() }\n");
+    repo.commit("fix");
+    for (key, kind) in [("w", Kind::Waive), ("x", Kind::Withdraw)] {
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        press(&mut app, key);
+        press(&mut app, "safe\u{202e}\u{200b}ly ");
+        let said = screen(&mut app);
+        // The space just typed is shown as it is, since it may yet be the end and is not signed then.
+        assert!(said.contains("Why? safe⟨U+202E⟩⟨U+200B⟩ly ▏"), "{said}");
+        press(&mut app, "so\n");
+        let bodies = app.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].kind, kind);
+        let reason = bodies[0].reason.as_deref();
+        assert_eq!(reason, Some("safe\u{202e}\u{200b}ly so"));
+    }
+}
+
 /// What the review shows after `a/one.rs`, audited with `old` in it, comes to hold `new`.
 fn screen_after(old: &[u8], new: &[u8]) -> String {
     let repo = Fixture::new("sha256");
