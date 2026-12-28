@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use countersign::audit::{self, Report, State, read};
 use countersign::config::{CONFIG, Config, SIGNERS, STARTER, Tier};
 use countersign::git::Repo;
-use countersign::preview::visible_path;
+use countersign::preview::{visible_line, visible_path};
 use countersign::{record, tui};
 
 /// Signed human audits of source files. With no command, opens the review.
@@ -88,6 +88,9 @@ fn config(repo: &Repo) -> Result<Config> {
 }
 
 fn print(report: &Report) {
+    let why = |by: &str, on: &str, reason: &str| {
+        format!("{}, {on}: {}", visible_line(by), visible_line(reason))
+    };
     for problem in &report.problems {
         println!("  problem  {problem}");
     }
@@ -107,10 +110,10 @@ fn print(report: &Report) {
             }
             State::Changed { on, .. } => println!("  {label}  {path}  (last audited {on})"),
             State::Withdrawn { by, on, reason, .. } if file.tier == Tier::Warn => {
-                println!("  {label}  {path}  (withdrawn; {by}, {on}: {reason})");
+                println!("  {label}  {path}  (withdrawn; {})", why(by, on, reason));
             }
             State::Withdrawn { by, on, reason, .. } => {
-                println!("  withdrawn  {path}  ({by}, {on}: {reason})");
+                println!("  withdrawn  {path}  ({})", why(by, on, reason));
             }
             State::New if file.gone && file.tier == Tier::Warn => {
                 println!("  {label}  {path}  (removed, no audit of it counts)");
@@ -118,10 +121,10 @@ fn print(report: &Report) {
             State::New if file.gone => println!("  removed  {path}  (no audit of it counts)"),
             State::New if file.tier == Tier::Locked => println!("  new      {path}"),
             State::Waived { by, on, reason } if file.gone => {
-                println!("  waived   {path}  (removed; {by}, {on}: {reason})");
+                println!("  waived   {path}  (removed; {})", why(by, on, reason));
             }
             State::Waived { by, on, reason } => {
-                println!("  waived   {path}  ({by}, {on}: {reason})");
+                println!("  waived   {path}  ({})", why(by, on, reason));
             }
             _ => {}
         }

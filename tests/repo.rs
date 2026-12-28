@@ -1301,6 +1301,77 @@ fn a_record_is_named_with_its_file_name_spelled_out() {
     });
 }
 
+/// What nobody should be able to send to a terminal, and how it is shown.
+const HIDDEN: &str = "x\r\n  ready\u{1b}[2K\u{202e}";
+const SHOWN: &str = "x␍⟨U+000A⟩  ready⟨U+001B⟩[2K⟨U+202E⟩";
+
+/// Run `check`, which must exit with `code` and print `text`, with nothing hidden.
+fn check_shows(repo: &Fixture, code: i32, text: &str) {
+    let (exit, said) = repo.cli(&["check"]);
+    assert_eq!(exit, code, "{said}");
+    assert!(said.lines().any(|line| line.contains(text)), "{said}");
+    assert!(!said.contains(['\r', '\u{1b}', '\u{202e}']), "{said}");
+    assert!(!said.contains("\n  ready"), "{said}");
+}
+
+#[test]
+fn a_reason_and_a_signer_are_spelled_out() {
+    // A signer's name is on one line, so it cannot have a line break.
+    let name = "ali\rce\u{1b}[2K\u{202e}";
+    let by = "ali⟨U+000D⟩ce⟨U+001B⟩[2K⟨U+202E⟩";
+    let repo = Fixture::new("sha256");
+    repo.write(SIGNERS, &repo.signer("alice").replace("alice", name));
+    repo.sign_all("alice");
+    let sign = |kind| {
+        let report = repo.report();
+        let is_ours = |path: &str| ["a/one.rs", "a/Cargo.toml"].contains(&path);
+        let files = report.files.iter();
+        let files: Vec<_> = files.filter(|file| is_ours(&file.entry.path)).collect();
+        let body = report.body(kind, Some(HIDDEN.to_owned()), &files);
+        record::sign(&repo.repo(), &repo.key("alice"), &body, |_| true).unwrap();
+    };
+    let shows = |code, before: &str| {
+        let (_, said) = repo.cli(&["check"]);
+        let row = said.lines().find(|line| line.starts_with(before));
+        let row = row.unwrap_or_else(|| panic!("{said}"));
+        assert!(row.contains(by), "{said}");
+        check_shows(&repo, code, &format!(": {SHOWN})"));
+    };
+
+    sign(Kind::Withdraw);
+    shows(1, "  withdrawn  a/one.rs  (ali");
+    shows(1, "  warning  a/Cargo.toml  (withdrawn; ali");
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    sign(Kind::Waive);
+    shows(0, "  waived   a/one.rs  (ali");
+    // What was signed is the text as it is.
+    let report = repo.report();
+    let mut files = report.files.iter();
+    let file = files.find(|file| file.entry.path == "a/one.rs").unwrap();
+    let State::Waived { by, reason, .. } = &file.state else {
+        panic!("{:?}", file.state);
+    };
+    assert_eq!((by.as_str(), reason.as_str()), (name, HIDDEN));
+
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    sign(Kind::Waive);
+    shows(0, "  waived   a/one.rs  (removed; ali");
+}
+
+#[test]
+fn a_scope_is_named_with_its_name_spelled_out() {
+    let repo = Fixture::new("sha256");
+    let name = r#""x\r\n  ready\u001b[2K\u202e""#;
+    repo.write(
+        CONFIG,
+        &format!("{SCOPE}[scope.{name}]\npaths = ['c/**']\n"),
+    );
+    let row = format!("  problem  scope `{SHOWN}` matches no file");
+    check_shows(&repo, 1, &row);
+}
+
 #[test]
 fn init_lists_the_key_and_keeps_an_existing_config() {
     let repo = Fixture::new("sha256");
