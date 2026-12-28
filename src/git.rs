@@ -8,6 +8,8 @@ use std::process::{ChildStdout, Command, Stdio};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
+use crate::preview::visible_line;
+
 /// The mode of a submodule, whose `blob` is a commit in another repository.
 pub const SUBMODULE: &str = "160000";
 
@@ -59,7 +61,7 @@ impl Repo {
                 let mut meta = meta.split(' ');
                 let (Some(mode), Some(_), Some(blob)) = (meta.next(), meta.next(), meta.next())
                 else {
-                    bail!("unexpected ls-tree output: {line}");
+                    bail!("unexpected ls-tree output: {}", visible_line(line));
                 };
                 Ok(Entry {
                     path: path.to_owned(),
@@ -88,9 +90,8 @@ impl Repo {
 
     /// The SHA-256 of each blob's content, read in one process. Blobs this clone lacks are left out.
     pub fn digests(&self, ids: BTreeSet<String>) -> Result<BTreeMap<String, String>> {
-        // A record may hold anything here, and git reads one ID per line.
-        let is_id = |id: &String| !id.is_empty() && id.bytes().all(|c| c.is_ascii_hexdigit());
-        let ids: Vec<String> = ids.into_iter().filter(is_id).collect();
+        // Git reads one ID per line.
+        let ids: Vec<String> = ids.into_iter().filter(|id| is_id(id)).collect();
         let asked: String = ids.iter().flat_map(|id| [id, "\n"]).collect();
         let mut child = Command::new("git")
             .current_dir(&self.root)
@@ -116,9 +117,21 @@ impl Repo {
     }
 
     pub fn blob(&self, id: &str) -> Result<Vec<u8>> {
-        self.run(&["cat-file", "blob", id])
-            .with_context(|| format!("blob {id} is not in this clone (is it shallow?)"))
+        let missing = || {
+            let id = visible_line(id);
+            format!("blob {id} is not in this clone (is it shallow?)")
+        };
+        // Git would repeat anything else in its error, line breaks included.
+        if !is_id(id) {
+            bail!(missing());
+        }
+        self.run(&["cat-file", "blob", id]).with_context(missing)
     }
+}
+
+/// Whether `id` can be a blob ID. A record may hold anything there.
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 /// The answers of `git cat-file --batch`, one for each of `ids` in turn.
@@ -167,11 +180,10 @@ fn run(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .output()
         .context("could not run git")?;
     if !out.status.success() {
-        bail!(
-            "git {}: {}",
-            args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        let said = String::from_utf8_lossy(&out.stderr);
+        // Git's own line breaks stay. `check` gives it nothing from a file that could add one.
+        let said: Vec<String> = said.trim().lines().map(visible_line).collect();
+        bail!("git {}: {}", args.first().unwrap_or(&""), said.join("\n"));
     }
     Ok(out.stdout)
 }

@@ -1373,6 +1373,47 @@ fn a_scope_is_named_with_its_name_spelled_out() {
 }
 
 #[test]
+fn an_error_spells_out_what_it_quotes() {
+    let hidden = r#""x\r\n  ready\u001b[2K\u202e""#;
+    let repo = Fixture::audited("sha256");
+    let path = repo.root().join(RECORDS).join("odd.toml");
+    repo.write_record("alice", &path, &format!("version = 1\n{hidden} = 1\n"));
+    let place = "TOML parse error at line 2, column 1";
+    let row = format!("  problem  record odd: {place}: unknown field `{SHOWN}`");
+    check_shows(&repo, 1, &row);
+    // A comment may hold a character as it is, on the line the parser would show.
+    repo.write_record("alice", &path, "version = 'x' # \u{202e}\n");
+    check_shows(
+        &repo,
+        1,
+        "  problem  record odd: TOML parse error at line 1",
+    );
+
+    // As the first list of signers, whose content must be read.
+    let (sha256, created) = ("0".repeat(64), "2026-01-01T00:00:00Z");
+    let head = format!("version = 1\nkind = 'audit'\ncreated = '{created}'\n[[file]]\n");
+    let pin = format!("path = '{SIGNERS}'\nmode = '100644'\nsha256 = '{sha256}'\n");
+    repo.write_record("alice", &path, &format!("{head}{pin}blob = {hidden}\n"));
+    let error = format!("countersign: blob {SHOWN} is not in this clone");
+    check_shows(&repo, 2, &error);
+    fs::remove_file(&path).unwrap();
+
+    repo.write(CONFIG, &format!("{hidden} = 1\n"));
+    let error = format!("invalid {CONFIG}: TOML parse error at line 1, column 1: unknown field");
+    check_shows(&repo, 2, &format!("{error} `{SHOWN}`"));
+    let pattern = hidden.replace("ready", "ready[");
+    repo.write(CONFIG, &format!("warn = [{pattern}]\n"));
+    let shown = SHOWN.replace("ready", "ready[");
+    let error = format!("invalid pattern in {CONFIG}: error parsing glob '{shown}'");
+    check_shows(&repo, 2, &error);
+
+    let repo = Fixture::new("sha256");
+    repo.write(SIGNERS, "x\r  ready\u{1b}[2K\u{202e}\n");
+    let error = "found `x⟨U+000D⟩  ready⟨U+001B⟩[2K⟨U+202E⟩`";
+    check_shows(&repo, 2, error);
+}
+
+#[test]
 fn init_lists_the_key_and_keeps_an_existing_config() {
     let repo = Fixture::new("sha256");
     fs::remove_file(repo.root().join(SIGNERS)).unwrap();
