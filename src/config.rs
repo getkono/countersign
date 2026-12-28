@@ -18,6 +18,9 @@ base = "origin/master"
 # Reported when they change, but never block a release.
 warn = []
 
+# Files a tool writes, like lock files. Nobody signs them: review the dependencies they pin instead.
+generated = []
+
 # [scope.core]
 # paths = ["crates/core/**"]
 # ignore = ["**/CHANGELOG.md"]
@@ -30,6 +33,8 @@ struct Raw {
     base: String,
     #[serde(default)]
     warn: Vec<String>,
+    #[serde(default)]
+    generated: Vec<String>,
     #[serde(default)]
     scope: BTreeMap<String, RawScope>,
 }
@@ -56,6 +61,7 @@ pub struct Config {
     pub base: String,
     pub scopes: Vec<Scope>,
     warn: GlobSet,
+    generated: GlobSet,
 }
 
 /// How much a file matters to a release.
@@ -63,7 +69,16 @@ pub struct Config {
 pub enum Tier {
     Locked,
     Warn,
+    /// Written by a tool and reviewed by other means, even inside a scope.
+    Generated,
     Outside,
+}
+
+impl Tier {
+    /// Whether a person reads and signs files like this one.
+    pub fn reviewed(self) -> bool {
+        matches!(self, Self::Locked | Self::Warn)
+    }
 }
 
 impl Config {
@@ -84,12 +99,15 @@ impl Config {
             base: raw.base,
             scopes,
             warn: globs(&raw.warn)?,
+            generated: globs(&raw.generated)?,
         })
     }
 
     pub fn tier(&self, path: &str) -> Tier {
         if path == CONFIG || path == SIGNERS {
             Tier::Locked
+        } else if self.generated.is_match(path) {
+            Tier::Generated
         } else if self.warn.is_match(path) {
             Tier::Warn
         } else if self.scopes.iter().any(|scope| scope.contains(path)) {
@@ -144,13 +162,14 @@ mod tests {
     #[test]
     fn tiers() {
         let config = Config::parse(
-            "warn = ['**/Cargo.toml']\n[scope.a]\npaths = ['a/**']\nignore = ['a/*.md']",
+            "warn = ['**/Cargo.*', '.countersign/*']\ngenerated = ['**/*.lock', '.countersign/*']\n[scope.a]\npaths = ['a/**']\nignore = ['a/*.md']",
         )
         .unwrap();
         assert_eq!(config.tier("a/src/new.rs"), Tier::Locked);
         assert_eq!(config.tier("a/README.md"), Tier::Outside);
         assert_eq!(config.tier("a/docs/README.md"), Tier::Locked);
         assert_eq!(config.tier("a/Cargo.toml"), Tier::Warn);
+        assert_eq!(config.tier("a/Cargo.lock"), Tier::Generated);
         assert_eq!(config.tier("b/src/lib.rs"), Tier::Outside);
         assert_eq!(config.tier(SIGNERS), Tier::Locked);
     }

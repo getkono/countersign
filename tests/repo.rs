@@ -909,6 +909,29 @@ fn outside_and_warn_files_never_block() {
 }
 
 #[test]
+fn generated_files_are_left_to_other_tools() {
+    let config = SCOPE.replacen("warn", "generated = ['a/Cargo.lock']\nwarn", 1);
+    let repo = Fixture::new("sha256");
+    repo.write(".countersign/config.toml", &config);
+    repo.write("a/Cargo.lock", "pinned\n");
+    repo.commit("lock");
+    repo.sign_all("alice");
+    assert!(!repo.report().blocked());
+    repo.write("a/Cargo.lock", "swapped\n");
+    repo.commit("update");
+    let report = repo.report();
+    assert!(!report.blocked());
+    let lock = report
+        .files
+        .iter()
+        .find(|file| file.entry.path == "a/Cargo.lock");
+    assert!(!lock.unwrap().needs_review());
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("Not covered: 1 generated."), "{said}");
+}
+
+#[test]
 fn squashing_the_audited_commit_away_changes_nothing() {
     let repo = Fixture::new("sha256");
     repo.git(&["checkout", "-q", "-b", "lane"]);

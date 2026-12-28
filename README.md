@@ -60,6 +60,7 @@ that they changed audited code, and says nothing otherwise.
 # config.toml
 base = "origin/master"        # what the review opens
 warn = ["**/Cargo.toml"]      # reported when changed, never blocks
+generated = ["**/Cargo.lock"] # never signed here, see below
 
 [scope.core]
 paths = ["crates/core/**"]    # `*` stays within a folder, `**` does not
@@ -94,6 +95,10 @@ conflict.
   it. A waiver cannot. 0.1.0-rc.2 and older skip withdrawals, so check with a newer version.
 - Records count in the order of their dates. A new one is dated after every record already in its clone,
   even when the signer's clock is behind. Reviews made apart in two clones go by their clocks.
+- Files under `generated` are never offered for review, even inside a scope. That is for lock files: nobody
+  reads one line by line, yet a change can swap a dependency. Review the dependency graph it pins
+  instead, with a tool made for that, such as `cargo vet`, `cargo deny` or `osv-scanner`, and run that
+  tool where your release is decided. `check` says how many files it left to you.
 - `config.toml` and `signers` are always locked.
 - A change to `signers` counts only when signed by a key that was on the list before it. The first
   signature is trusted as it is.
@@ -117,7 +122,7 @@ conflict.
 - **It sees files, not behavior.** Code outside every scope can change what locked code does: a
   dependency, a feature flag, the compiler, or a new file that a locked one starts to include. In that
   last case the including line does need review, and its diff is where you would notice. Audit in
-  dependency order, lock whole folders, and put manifests under `warn`.
+  dependency order, lock whole folders, put manifests under `warn`, and audit your dependencies.
 
 ## Before the first stable release
 

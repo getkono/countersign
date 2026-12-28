@@ -141,6 +141,12 @@ fn print(report: &Report) {
         count(Tier::Locked),
         count(Tier::Outside),
     );
+    let generated = count(Tier::Generated);
+    if generated > 0 {
+        println!(
+            "Not covered: {generated} generated. Review the dependencies they pin with other tools."
+        );
+    }
 }
 
 fn notice(repo: &Repo) -> Result<()> {
