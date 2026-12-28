@@ -1414,6 +1414,16 @@ fn an_error_spells_out_what_it_quotes() {
 }
 
 #[test]
+fn what_git_says_is_spelled_out_but_keeps_its_line_breaks() {
+    let repo = Fixture::new("sha256");
+    // Git repeats both characters in the name as they are.
+    let args = ["cat-file", "blob", "HEAD:x\u{202e}\ny"];
+    let said = repo.repo().run(&args).unwrap_err().to_string();
+    assert!(said.starts_with("git cat-file: "), "{said}");
+    assert!(said.contains("x⟨U+202E⟩\ny"), "{said}");
+}
+
+#[test]
 fn init_lists_the_key_and_keeps_an_existing_config() {
     let repo = Fixture::new("sha256");
     fs::remove_file(repo.root().join(SIGNERS)).unwrap();
