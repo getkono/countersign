@@ -13,7 +13,7 @@ unless you withdrew it.
 ## Install
 
 ```sh
-mise use github:getkono/countersign@0.1.0-rc.3
+mise use github:getkono/countersign@0.1.0-rc.4
 ```
 
 Or download a Linux binary (x86_64 or arm64) from the
