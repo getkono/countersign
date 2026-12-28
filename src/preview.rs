@@ -817,6 +817,13 @@ mod tests {
             whole_file("abcd\u{1100}가e\n", 6, 2, 0),
             ["abcd↴", "\u{1100}가e"]
         );
+        // Nor has one filled by a wide character that the one after joins.
+        for joined in ["👍🏽", "🇫🇷"] {
+            assert_eq!(
+                whole_file(&format!("abcd{joined}e\n"), 6, 2, 0),
+                [format!("abcd{joined}"), "e".into()]
+            );
+        }
     }
 
     /// Every way to put up to five of these pieces together, as rows on the screen.
