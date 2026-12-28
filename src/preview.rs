@@ -687,6 +687,14 @@ mod tests {
         assert_eq!(wrap(&Line::default(), 0, 3).len(), 1);
     }
 
+    #[test]
+    fn every_cell_a_wide_character_leaves_empty_is_marked() {
+        // It takes three cells, and finds two.
+        let rows = wrap(&Line::from("ab\u{17d8}c"), 0, 4);
+        let rows: Vec<String> = rows.iter().map(Line::to_string).collect();
+        assert_eq!(rows, ["ab↴↴", "\u{17d8}c"]);
+    }
+
     /// Every way to put up to six of these pieces together, as rows on the screen.
     #[test]
     fn different_paths_are_never_wrapped_the_same() {

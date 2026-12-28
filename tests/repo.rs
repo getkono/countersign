@@ -1781,6 +1781,19 @@ fn a_space_that_ends_a_wrapped_row_is_told_from_a_cell_left_empty() {
 }
 
 #[test]
+fn a_name_cut_before_a_wide_character_has_the_cell_left_empty_marked() {
+    let repo = Fixture::audited("sha256");
+    // The wide character starts in the last cell before the `…`, then one cell sooner.
+    let start = "x".repeat(20);
+    repo.write(&format!("a/{start}漢漢.rs"), "fn one() {}\n");
+    repo.write(&format!("a/{}漢漢漢.rs", &start[1..]), "fn one() {}\n");
+    repo.commit("add");
+    let said = screen_at(&mut App::new(repo.repo(), repo.report(), "HEAD"), 80);
+    assert!(said.contains(&format!("◆ {start}↴…")), "{said}");
+    assert!(said.contains(&format!("◆ {}漢…", &start[1..])), "{said}");
+}
+
+#[test]
 fn a_path_longer_than_the_preview_leaves_room_for_the_file() {
     let path = format!("a/{}one.rs", "\u{200b}".repeat(60));
     let repo = Fixture::audited("sha256");
