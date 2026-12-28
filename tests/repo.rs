@@ -2017,6 +2017,60 @@ fn waiving_says_what_it_means_before_it_asks_why() {
     );
 }
 
+#[test]
+fn the_status_line_spells_out_a_reason_and_a_signer() {
+    let name = "ali\rce\u{1b}[2K\u{202e}";
+    let by = "by ali⟨U+000D⟩ce⟨U+001B⟩[2K⟨U+202E⟩ on ";
+    let repo = Fixture::new("sha256");
+    repo.write(SIGNERS, &repo.signer("alice").replace("alice", name));
+    repo.sign_all("alice");
+    let sign = |kind| {
+        let report = repo.report();
+        let mut files = report.files.iter();
+        let file = files.find(|file| file.entry.path == "a/one.rs").unwrap();
+        let body = report.body(kind, Some(HIDDEN.to_owned()), &[file]);
+        record::sign(&repo.repo(), &repo.key("alice"), &body, |_| true).unwrap();
+    };
+    // Step to the file, since a review starts on one that waits.
+    let shows = |parts: &[&str]| {
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        press(&mut app, "g");
+        while !screen(&mut app).contains("╭ a/one.rs ") {
+            let before = screen(&mut app);
+            press(&mut app, "j");
+            assert_ne!(screen(&mut app), before, "a/one.rs is not in the tree");
+        }
+        let said = screen_at(&mut app, 200);
+        let line = said.lines().find(|line| line.contains(parts[0]));
+        let line = line.unwrap_or_else(|| panic!("{said}"));
+        assert!(parts.iter().all(|part| line.contains(part)), "{said}");
+    };
+
+    shows(&[" audited by ", by]);
+    sign(Kind::Withdraw);
+    shows(&[" withdrawn by ", by, &format!(": {SHOWN}")]);
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    sign(Kind::Waive);
+    shows(&[" waived by ", by, &format!(": {SHOWN}")]);
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    sign(Kind::Waive);
+    shows(&[" removal waived by ", by, &format!(": {SHOWN}")]);
+}
+
+#[test]
+fn a_reason_not_signed_yet_is_spelled_out_and_signed_as_it_is() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { fixed() }\n");
+    repo.commit("fix");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "wsafe\u{202e}ly\n");
+    let said = screen(&mut app);
+    assert!(said.contains("not signed yet: safe⟨U+202E⟩ly"), "{said}");
+    assert_eq!(app.bodies()[0].reason.as_deref(), Some("safe\u{202e}ly"));
+}
+
 /// What the review shows after `a/one.rs`, audited with `old` in it, comes to hold `new`.
 fn screen_after(old: &[u8], new: &[u8]) -> String {
     let repo = Fixture::new("sha256");

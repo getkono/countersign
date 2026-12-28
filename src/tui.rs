@@ -21,7 +21,7 @@ use ratatui::widgets::{
 use crate::audit::{self, File, Report, State};
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
 use crate::git::Repo;
-use crate::preview::{Preview, visible_path, wrap};
+use crate::preview::{Preview, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind};
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
@@ -895,28 +895,32 @@ impl App {
         match self.current().and_then(|(index, _)| self.marks.get(&index)) {
             Some(Mark::Audit) => return " marked as audited, not signed yet".fg(GREEN).into(),
             Some(Mark::Waive(reason)) => {
+                let reason = visible_line(reason);
                 let text = format!(" marked as waived, not signed yet: {reason}");
                 return text.fg(PEACH).into();
             }
             None => {}
         }
+        let who = |by: &str, on: &str| format!("by {} on {on}", visible_line(by));
+        let why =
+            |by: &str, on: &str, reason: &str| format!("{}: {}", who(by, on), visible_line(reason));
         let about = match self.current().map(|(_, file)| (&file.state, file.gone)) {
             Some((State::Changed { on, .. }, true)) => {
                 format!("removed since the audit of {on}")
             }
             Some((State::New, true)) => "removed, no audit of it counts".to_owned(),
             Some((State::Waived { by, on, reason }, true)) => {
-                format!("removal waived by {by} on {on}: {reason}")
+                format!("removal waived {}", why(by, on, reason))
             }
-            Some((State::Audited { by, on }, _)) => format!("audited by {by} on {on}"),
+            Some((State::Audited { by, on }, _)) => format!("audited {}", who(by, on)),
             Some((State::Waived { by, on, reason }, false)) => {
-                format!("waived by {by} on {on}: {reason}")
+                format!("waived {}", why(by, on, reason))
             }
             Some((State::Changed { on, .. }, false)) => {
                 format!("changed since the audit of {on}")
             }
             Some((State::Withdrawn { by, on, reason, .. }, _)) => {
-                format!("withdrawn by {by} on {on}: {reason}")
+                format!("withdrawn {}", why(by, on, reason))
             }
             Some((State::New, false)) => "never audited".to_owned(),
             Some((State::Outside, _)) if self.current_tier() == Some(Tier::Generated) => {
