@@ -145,6 +145,23 @@ impl Repo {
 
     /// The SHA-256 of each blob's content, read in one process. Blobs this clone lacks are left out.
     pub fn digests(&self, ids: BTreeSet<String>) -> Result<BTreeMap<String, String>> {
+        let mut found = BTreeMap::new();
+        self.blobs(ids, |id, _, content| {
+            let mut hash = Sha256::new();
+            std::io::copy(content, &mut hash)?;
+            found.insert(id.to_owned(), format!("{:x}", hash.finalize()));
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    /// Give `each` the ID, size and content of each blob, read in one process. Blobs this clone lacks
+    /// are left out.
+    pub fn blobs(
+        &self,
+        ids: BTreeSet<String>,
+        each: impl FnMut(&str, u64, &mut dyn Read) -> std::io::Result<()>,
+    ) -> Result<()> {
         // Git reads one ID per line.
         let ids: Vec<String> = ids.into_iter().filter(|id| is_id(id)).collect();
         let asked: String = ids.iter().flat_map(|id| [id, "\n"]).collect();
@@ -157,18 +174,18 @@ impl Repo {
             .context("could not run git")?;
         let mut stdin = child.stdin.take().context("no stdin")?;
         let stdout = child.stdout.take().context("no stdout")?;
-        let found = std::thread::scope(|scope| {
+        let read = std::thread::scope(|scope| {
             // Git answers while it is still being asked, so both must happen at once. If it stops
             // early, reading its answers fails.
             scope.spawn(move || stdin.write_all(asked.as_bytes()));
-            read_batch(stdout, ids)
+            read_batch(stdout, ids, each)
         });
         let status = child.wait()?;
-        let found = found?;
+        read?;
         if !status.success() {
             bail!("git cat-file failed");
         }
-        Ok(found)
+        Ok(())
     }
 
     pub fn blob(&self, id: &str) -> Result<Vec<u8>> {
@@ -190,9 +207,12 @@ fn is_id(id: &str) -> bool {
 }
 
 /// The answers of `git cat-file --batch`, one for each of `ids` in turn.
-fn read_batch(out: ChildStdout, ids: Vec<String>) -> Result<BTreeMap<String, String>> {
+fn read_batch(
+    out: ChildStdout,
+    ids: Vec<String>,
+    mut each: impl FnMut(&str, u64, &mut dyn Read) -> std::io::Result<()>,
+) -> Result<()> {
     let mut out = BufReader::new(out);
-    let mut found = BTreeMap::new();
     for id in ids {
         let mut head = String::new();
         out.read_line(&mut head)?;
@@ -206,18 +226,20 @@ fn read_batch(out: ChildStdout, ids: Vec<String>) -> Result<BTreeMap<String, Str
             _ => bail!("unexpected cat-file output: {head}"),
         };
         let size = size.with_context(|| format!("unexpected cat-file output: {head}"))?;
-        let mut hash = Sha256::new();
-        let read = std::io::copy(&mut out.by_ref().take(size), &mut hash)?;
+        let mut content = out.by_ref().take(size);
+        if kind == "blob" {
+            each(&id, size, &mut content)?;
+        } else {
+            std::io::copy(&mut content, &mut std::io::sink())?;
+        }
+        let left = content.limit();
         let mut end = [0];
         out.read_exact(&mut end)?;
-        if read != size || end != *b"\n" {
+        if left != 0 || end != *b"\n" {
             bail!("unexpected cat-file output for blob {id}");
         }
-        if kind == "blob" {
-            found.insert(id, format!("{:x}", hash.finalize()));
-        }
     }
-    Ok(found)
+    Ok(())
 }
 
 pub fn sha256(bytes: &[u8]) -> String {

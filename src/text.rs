@@ -1,14 +1,17 @@
 //! The lines of a file or a diff in rows that fit the pane, and where the reader is in them.
 
+use std::ops::Range;
+
 use karet_diff::view::pad_diff_lines;
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
-use crate::preview::wrap;
-use crate::tui::{AMBER, SELECTED};
+use crate::code::words;
+use crate::preview::{GAP, in_word, original, shown_at, wrap};
+use crate::tui::{ACCENT, AMBER, SELECTED};
 
 /// One line of a file or a diff, as the screen has it.
 pub struct Shown {
@@ -19,6 +22,75 @@ pub struct Shown {
     pub number: Option<usize>,
     /// Whether it was added or taken out since the last audit.
     pub changed: bool,
+}
+
+impl Shown {
+    /// What it says in the file, and where that is on the screen, as `original` has it.
+    fn said(&self) -> (String, Vec<(usize, usize)>) {
+        original(&self.line.to_string()[self.text..])
+    }
+
+    /// The line as rows of the pane, with the text at `chosen` marked.
+    fn rows(&self, width: u16, chosen: Option<Range<usize>>) -> Vec<Line<'static>> {
+        let mut rows = match chosen {
+            Some(chosen) => wrap(&marked(&self.line, chosen), self.text, width),
+            None => wrap(&self.line, self.text, width),
+        };
+        pad_diff_lines(&mut rows, width);
+        rows
+    }
+}
+
+/// `line` with the text at `chosen` in the colors of a choice.
+fn marked(line: &Line<'static>, chosen: Range<usize>) -> Line<'static> {
+    let mut at = 0;
+    let mut spans = Vec::new();
+    for span in &line.spans {
+        let from = chosen.start.clamp(at, at + span.content.len()) - at;
+        let to = chosen.end.clamp(at, at + span.content.len()) - at;
+        at += span.content.len();
+        for (part, inside) in [
+            (0..from, false),
+            (from..to, true),
+            (to..span.content.len(), false),
+        ] {
+            let mut span = Span::styled(span.content[part].to_owned(), span.style);
+            if inside {
+                span.style = span.style.fg(SELECTED).bg(ACCENT);
+            }
+            spans.push(span);
+        }
+    }
+    Line::from(spans).style(line.style)
+}
+
+/// The name the reader chose, and the line it is on.
+pub struct Picked {
+    line: String,
+    at: Range<usize>,
+}
+
+impl Picked {
+    pub fn name(&self) -> &str {
+        &self.line[self.at.clone()]
+    }
+
+    /// What the code says the name belongs to: `A` in `A::name`, `self` in `self.name`.
+    pub fn owner(&self) -> Option<&str> {
+        let before = &self.line[..self.at.start];
+        let field = before.strip_suffix('.');
+        let before = before.strip_suffix("::").or(field)?;
+        let owner = &before[before.trim_end_matches(in_word).len()..];
+        // What a variable is cannot be told from its name.
+        (!owner.is_empty() && (field.is_none() || owner == "self")).then_some(owner)
+    }
+
+    /// The number after a path, as in `src/a.rs:12`.
+    pub fn line_after(&self) -> Option<usize> {
+        let after = self.line[self.at.end..].strip_prefix(':')?;
+        let digits = after.find(|c: char| !c.is_ascii_digit());
+        after[..digits.unwrap_or(after.len())].parse().ok()
+    }
 }
 
 struct Row {
@@ -57,6 +129,8 @@ pub struct Text {
     cursor: usize,
     /// A line to go to once there are rows, and how many rows to leave above it.
     target: Option<(usize, Option<usize>)>,
+    /// The name the reader chose: its line, and where it is in what that says.
+    chosen: Option<(usize, Range<usize>)>,
 }
 
 impl Text {
@@ -73,6 +147,7 @@ impl Text {
             top: 0,
             cursor: 0,
             target: first.map(|line| (line, None)),
+            chosen: None,
         }
     }
 
@@ -151,10 +226,8 @@ impl Text {
                 fold: fold.is_some(),
             };
             let Some(Fold { first, last, .. }) = fold else {
-                for mut shown in wrap(&line.line, line.text, width) {
-                    pad_diff_lines(std::slice::from_mut(&mut shown), width);
-                    self.rows.push(row(shown));
-                }
+                self.rows
+                    .extend(line.rows(width, None).into_iter().map(row));
                 from += 1;
                 continue;
             };
@@ -216,6 +289,103 @@ impl Text {
         self.target = Some((line.unwrap_or(self.lines.len().saturating_sub(1)), above));
     }
 
+    /// The name the reader chose, if it is on the line the reader is at.
+    fn chosen(&self) -> Option<&Range<usize>> {
+        let (line, at) = self.chosen.as_ref()?;
+        (*line == self.at()).then_some(at)
+    }
+
+    pub fn picked(&self) -> Option<Picked> {
+        let at = self.chosen()?.clone();
+        let line = self.lines[self.at()].said().0;
+        Some(Picked { line, at })
+    }
+
+    /// Choose `name` where the reader is, if the line has it.
+    pub fn pick(&mut self, name: &str) {
+        let line = self.at();
+        let Some(shown) = self.lines.get(line).filter(|_| !name.is_empty()) else {
+            return;
+        };
+        let said = shown.said().0;
+        let mut found = words(&said, |_| false).into_iter();
+        let found = found.find(|at| said[at.clone()] == *name);
+        self.chosen = found.map(|at| (line, at));
+    }
+
+    /// Choose the next name that is `known`, or the one before, and go to its line.
+    pub fn next_name(
+        &mut self,
+        forward: bool,
+        is_path: impl Fn(&str) -> bool,
+        known: impl Fn(&str) -> bool,
+    ) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let at = self.at();
+        let chosen = self.chosen().map(|chosen| chosen.start);
+        let names = |line: usize| {
+            let said = self.lines[line].said().0;
+            let mut names = words(&said, &is_path);
+            names.retain(|at| known(&said[at.clone()]));
+            names
+        };
+        let is_hidden = |line: usize| {
+            let mut closed = self.folds.iter().filter(|fold| fold.closed);
+            closed.any(|fold| (fold.first..=fold.last).contains(&line))
+        };
+        let found = if forward {
+            (at..self.lines.len())
+                .filter(|line| !is_hidden(*line))
+                .find_map(|line| {
+                    let after = |name: &Range<usize>| {
+                        line > at || chosen.is_none_or(|chosen| name.start > chosen)
+                    };
+                    Some((line, names(line).into_iter().find(after)?))
+                })
+        } else {
+            (0..=at)
+                .rev()
+                .filter(|line| !is_hidden(*line))
+                .find_map(|line| {
+                    let before = |name: &Range<usize>| {
+                        line < at || chosen.is_some_and(|chosen| name.start < chosen)
+                    };
+                    Some((line, names(line).into_iter().rfind(before)?))
+                })
+        };
+        if let Some((line, name)) = found {
+            let (_, moves) = self.lines[line].said();
+            let to = self.lines[line].text + shown_at(&moves, name.start);
+            self.cursor = self.row(line);
+            let mut before = 0;
+            while let Some(row) = self.rows.get(self.cursor) {
+                before += self.said(row, self.cursor > self.row(line)).len();
+                let more = self.rows.get(self.cursor + 1);
+                if before > to || more.is_none_or(|row| row.from != line) {
+                    break;
+                }
+                self.cursor += 1;
+            }
+            self.chosen = Some((line, name));
+            self.step(0);
+        }
+    }
+
+    /// The cells left empty before each row of a line but its first.
+    fn indent(&self, line: usize) -> usize {
+        let most = usize::from(self.width).saturating_sub(3);
+        self.lines[line].text.min(most)
+    }
+
+    /// What a row has of its line, without what stands in for the rest of the row.
+    fn said(&self, row: &Row, later: bool) -> String {
+        let from = if later { self.indent(row.from) } else { 0 };
+        let shown = row.shown.to_string();
+        shown[from..].trim_end_matches(GAP).to_owned()
+    }
+
     /// Go to the next change, or the one before. Says whether there is one.
     pub fn change(&mut self, forward: bool) -> bool {
         let at = self.at();
@@ -245,9 +415,43 @@ impl Text {
         self.cursor.saturating_sub(self.top)
     }
 
-    /// Put the reader at a row of the pane.
-    pub fn point(&mut self, row: usize) {
+    /// Put the reader at a row of the pane, and choose the name in that cell. Says whether that was
+    /// chosen already.
+    pub fn point(&mut self, row: usize, column: usize, is_path: impl Fn(&str) -> bool) -> bool {
+        let old = self.picked().and(self.chosen.take());
         self.cursor = (self.top + row).min(self.rows.len().saturating_sub(1));
+        let Some(row) = self.rows.get(self.cursor).filter(|row| !row.fold) else {
+            return false;
+        };
+        let line = row.from;
+        let first = self.row(line);
+        let before = (first..self.cursor)
+            .map(|at| self.said(&self.rows[at], at > first).len())
+            .sum::<usize>();
+        let later = self.cursor > first;
+        let mut cells = 0;
+        let mut within = 0;
+        for part in row.shown.styled_graphemes(Style::default()) {
+            cells += usize::from(part.symbol.cell_width());
+            if cells > column {
+                break;
+            }
+            within += part.symbol.len();
+        }
+        let skipped = if later { self.indent(line) } else { 0 };
+        let shown = &self.lines[line];
+        let Some(at) = (before + within)
+            .checked_sub(skipped)
+            .and_then(|at| at.checked_sub(shown.text))
+        else {
+            return false;
+        };
+        let (said, moves) = shown.said();
+        let found = words(&said, is_path)
+            .into_iter()
+            .find(|name| (shown_at(&moves, name.start)..shown_at(&moves, name.end)).contains(&at));
+        self.chosen = found.map(|name| (line, name));
+        self.chosen.is_some() && self.chosen == old
     }
 
     /// The first row shown, how many can be, and how many there are, unless all of them are shown.
@@ -271,7 +475,20 @@ impl Text {
         let end = self.rows.len().min(self.top + self.height);
         self.cursor = self.cursor.clamp(self.top, end.max(self.top + 1) - 1);
         let rows = &self.rows[self.top..end];
-        let shown: Vec<Line> = rows.iter().map(|row| row.shown.clone()).collect();
+        let mut shown: Vec<Line> = rows.iter().map(|row| row.shown.clone()).collect();
+        if let Some(chosen) = self.chosen().filter(|_| reading) {
+            let line = &self.lines[self.at()];
+            let (_, moves) = line.said();
+            let place = |at| line.text + shown_at(&moves, at);
+            let chosen = place(chosen.start)..place(chosen.end);
+            let first = self.row(self.at());
+            for (at, row) in line.rows(area.width, Some(chosen)).into_iter().enumerate() {
+                let on_screen = (first + at).checked_sub(self.top);
+                if let Some(old) = on_screen.and_then(|at| shown.get_mut(at)) {
+                    *old = row;
+                }
+            }
+        }
         Paragraph::new(shown).render(area, buf);
         if !reading {
             return;
@@ -382,6 +599,83 @@ mod tests {
         text.go_to(5, None);
         draw_at(&mut text, 60, 9);
         assert_eq!((text.number(), text.hidden()), (Some(5), 0));
+    }
+
+    #[test]
+    fn a_name_is_the_one_under_the_mouse_on_any_row_of_its_line() {
+        let shown = crate::preview::visible("\tone(\u{200b}two_three, 行four, five)\n");
+        let shown = shown.trim_end_matches('\n').to_owned();
+        for width in 7..60 {
+            let mut text = Text::new(vec![Shown {
+                line: Line::from(format!(" 1  {shown}")),
+                text: 4,
+                number: Some(1),
+                changed: false,
+            }]);
+            let area = Rect::new(0, 0, width, 40);
+            let mut buf = Buffer::empty(area);
+            text.render(area, &mut buf, true);
+            // Every cell that has a letter of a name gives that name.
+            let mut found = Vec::new();
+            for (row, column) in (0..40).flat_map(|y| (0..width).map(move |x| (y, x))) {
+                let symbol = buf[(column, row)].symbol().to_owned();
+                if column < 4 || !["o", "w", "行", "u", "i"].contains(&&*symbol) {
+                    continue;
+                }
+                assert!(!text.point(row.into(), column.into(), |_| false));
+                let picked = text.picked().map(|picked| picked.name().to_owned());
+                found.push((symbol, picked.unwrap_or_default()));
+                assert!(text.point(row.into(), column.into(), |_| false));
+                text.chosen = None;
+            }
+            let found: Vec<(&str, &str)> = found.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+            let all = [
+                ("o", "one"),
+                ("w", "two_three"),
+                ("o", "two_three"),
+                ("行", "行four"),
+                ("o", "行four"),
+                ("u", "行four"),
+                ("i", "five"),
+            ];
+            assert_eq!(found, all, "{width}");
+        }
+    }
+
+    #[test]
+    fn names_are_chosen_one_after_another() {
+        let said = ["a b", "", "c", "d a"];
+        let lines = said.iter().enumerate().map(|(index, said)| Shown {
+            line: Line::from(*said),
+            text: 0,
+            number: Some(index + 1),
+            changed: false,
+        });
+        let mut text = Text::new(lines.collect());
+        draw_at(&mut text, 20, 9);
+        let mut step = |forward| {
+            text.next_name(forward, |_| false, |name| name != "c");
+            let picked = text.picked().unwrap();
+            format!("{}{}", picked.name(), text.number().unwrap())
+        };
+        assert_eq!([true; 5].map(&mut step), ["a1", "b1", "d4", "a4", "a4"]);
+        assert_eq!([false; 4].map(&mut step), ["d4", "b1", "a1", "a1"]);
+    }
+
+    #[test]
+    fn a_name_knows_what_it_belongs_to() {
+        let owner = |line: &str, name: &str| {
+            let at = line.rfind(name).unwrap();
+            let at = at..at + name.len();
+            let line = line.to_owned();
+            Picked { line, at }.owner().map(str::to_owned)
+        };
+        assert_eq!(owner("a(Kind::new())", "new").as_deref(), Some("Kind"));
+        assert_eq!(owner("self.new()", "new").as_deref(), Some("self"));
+        assert_eq!(owner("kind.new()", "new"), None);
+        assert_eq!(owner("new()", "new"), None);
+        let line = "see a.rs:12.".to_owned();
+        assert_eq!(Picked { line, at: 4..8 }.line_after(), Some(12));
     }
 
     #[test]

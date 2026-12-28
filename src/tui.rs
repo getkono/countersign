@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use karet_filetype::{IconStyle, chevron};
@@ -27,7 +28,10 @@ use crate::preview::{Preview, compared, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind};
 use crate::text::Text;
 
+mod names;
 mod outline;
+
+use names::{Left, Names, Pick};
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
 pub const GREEN: Color = Color::Rgb(166, 209, 137);
@@ -66,6 +70,10 @@ c C            next, previous change
 f              mark what changed, or do not
 z              fold function bodies, or open them
 enter          open the fold on this line
+tab shift-tab  choose the next, previous name
+enter          go to where that is defined
+ctrl-o         back to before the jump
+               (or backspace)
 o              the outline: choose, enter to go there
 ← h  esc       back to the files";
 
@@ -133,6 +141,8 @@ enum Mode {
     Help(u16),
     /// Why the selected file is waived, or its last audit withdrawn.
     Reason(Kind, String),
+    /// Places to go to.
+    Pick(Pick),
     Leave,
 }
 
@@ -155,6 +165,11 @@ pub struct App {
     uncommitted: BTreeSet<String>,
     report: Report,
     nodes: Vec<Node>,
+    /// The node of each file, by path.
+    files: Rc<BTreeMap<String, usize>>,
+    names: Names,
+    /// Where every jump was made, the last one last.
+    left: Vec<Left>,
     selected: usize,
     top: usize,
     marks: BTreeMap<usize, Mark>,
@@ -188,6 +203,10 @@ impl App {
         let commit = &report.commit[..report.commit.len().min(9)];
         let title = format!("{name}  {base} @ {commit}");
         let nodes = tree(&report.files);
+        let files = nodes.iter().enumerate();
+        let files = files.filter(|(_, node)| node.file.is_some());
+        let files = files.map(|(index, node)| (node.path.clone(), index));
+        let files = Rc::new(files.collect());
         let mut app = Self {
             repo,
             title,
@@ -195,6 +214,9 @@ impl App {
             uncommitted: BTreeSet::new(),
             report,
             nodes,
+            files,
+            names: Names::default(),
+            left: Vec::new(),
             selected: 0,
             top: 0,
             marks: BTreeMap::new(),
@@ -238,6 +260,8 @@ impl App {
     pub fn resume(&mut self, mut old: Self) -> usize {
         let marked = old.marked();
         self.folded = old.folded;
+        self.left = std::mem::take(&mut old.left);
+        self.keep_names(&mut old);
         let nodes = self.nodes.iter().enumerate();
         let known: BTreeMap<String, usize> = nodes.map(|(i, n)| (n.path.clone(), i)).collect();
         for (from, node) in old.nodes.iter().enumerate() {
@@ -357,12 +381,17 @@ impl App {
             }
             return;
         };
-        let mut parent = self.nodes[found].parent;
+        self.reveal(found);
+    }
+
+    /// Select a row, and open the folders above it.
+    fn reveal(&mut self, node: usize) {
+        let mut parent = self.nodes[node].parent;
         while let Some(index) = parent {
             self.nodes[index].open = true;
             parent = self.nodes[index].parent;
         }
-        self.select(found);
+        self.select(node);
     }
 
     fn current(&self) -> Option<(usize, &File)> {
@@ -443,6 +472,10 @@ impl App {
                 }
                 return Flow::Stay;
             }
+            Mode::Pick(pick) => {
+                self.pick_key(pick, key.code);
+                return Flow::Stay;
+            }
             Mode::Leave => {
                 return if key.code == KeyCode::Char('y') {
                     Flow::Quit
@@ -481,6 +514,8 @@ impl App {
         match key.code {
             KeyCode::Char('d') if ctrl => self.scroll(page / 2),
             KeyCode::Char('u') if ctrl => self.scroll(-page / 2),
+            KeyCode::Char('o') if ctrl => self.back(),
+            KeyCode::Backspace => self.back(),
             _ if ctrl => {}
             KeyCode::Char('q') if self.marked() == 0 => return Flow::Quit,
             KeyCode::Char('q') => self.mode = Mode::Leave,
@@ -585,6 +620,8 @@ impl App {
         match key {
             _ if ctrl => return false,
             KeyCode::Char('o') => self.open_outline(),
+            KeyCode::Tab => self.next_name(true),
+            KeyCode::BackTab => self.next_name(false),
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
             KeyCode::Char(' ') => self.scroll(page),
@@ -603,8 +640,8 @@ impl App {
             }
             KeyCode::Char('z') => self.toggle_folds(),
             KeyCode::Enter => {
-                if let Some(text) = self.text() {
-                    text.unfold();
+                if !self.text().is_some_and(|text| text.unfold()) {
+                    self.go_to_definition();
                 }
             }
             KeyCode::Char('l' | 'E') | KeyCode::Right => {}
@@ -705,8 +742,14 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => 0,
             _ => return Flow::Stay,
         };
+        if let Mode::Pick(_) = &self.mode {
+            if let Mode::Pick(pick) = std::mem::replace(&mut self.mode, Mode::Browse) {
+                self.pick_mouse(pick, at, by);
+            }
+            return Flow::Stay;
+        }
         match &mut self.mode {
-            Mode::Browse => {}
+            Mode::Browse | Mode::Pick(_) => {}
             Mode::Help(top) if by != 0 => {
                 *top = top.saturating_add_signed(by as i16);
                 return Flow::Stay;
@@ -744,11 +787,10 @@ impl App {
                 }
             }
         } else if self.preview_area.contains(at) && self.current().is_some() {
-            let row = at.y - self.preview_area.y;
-            if self.reading
-                && let Some(text) = self.text()
-            {
-                text.point(row.into());
+            let row = usize::from(at.y - self.preview_area.y);
+            let column = usize::from(at.x - self.preview_area.x);
+            if self.reading && self.point_at_name(row, column) {
+                self.go_to_definition();
             }
             self.reading = true;
         }
@@ -817,6 +859,7 @@ impl App {
         match &self.mode {
             Mode::Help(_) => self.draw_help(frame),
             Mode::Reason(kind, reason) => draw_reason(frame, *kind, reason),
+            Mode::Pick(_) => self.draw_pick(frame),
             Mode::Browse | Mode::Leave => {}
         }
     }
@@ -1127,11 +1170,17 @@ impl App {
                 frame.render_widget(" enter to confirm, esc to cancel".fg(MUTED), area);
                 return;
             }
+            Mode::Pick(_) => {
+                frame.render_widget(" enter to go there, esc to stay".fg(MUTED), area);
+                return;
+            }
             Mode::Leave => return,
             Mode::Browse | Mode::Help(_) => {}
         }
         let outline = self.previews.get(&self.selected);
         let outline = outline.is_some_and(|preview| !preview.outline.is_empty());
+        let chosen = self.text().is_some_and(|text| text.picked().is_some());
+        let jumped = !self.left.is_empty();
         let folds = self.text().is_some_and(|text| text.has_folds());
         let mark = self.current().and_then(|(index, _)| self.marks.get(&index));
         let mut spans = Vec::new();
@@ -1150,6 +1199,12 @@ impl App {
         let reviewed = file.is_some_and(|file| file.tier.reviewed());
         if self.reading {
             button(KeyCode::Esc, "esc", "files", MUTED);
+            if chosen {
+                button(KeyCode::Enter, "enter", "definition", MUTED);
+            }
+            if jumped {
+                button(KeyCode::Backspace, "ctrl-o", "back", MUTED);
+            }
         } else {
             button(KeyCode::Enter, "enter", "open", MUTED);
         }
@@ -1361,6 +1416,7 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
     };
     let root = repo.root.clone();
     let mut app = open(repo)?;
+    app.read_names();
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = execute!(std::io::stdout(), DisableMouseCapture);

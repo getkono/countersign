@@ -40,6 +40,7 @@ impl App {
     fn choose_outline(&mut self, index: usize) {
         self.outlining = false;
         if let Some(line) = self.outline().get(index).map(|name| name.line) {
+            self.remember();
             self.go_to(line, None);
         }
     }

@@ -2582,3 +2582,99 @@ fn the_outline_goes_to_what_is_chosen() {
     press(&mut app, "o");
     assert!(!screen_at(&mut app, 80).contains(" outline ─"));
 }
+
+/// Press a key that needs the names of the code, until they have been read.
+fn press_with_names(app: &mut App, code: KeyCode) -> String {
+    for _ in 0..600 {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        let said = screen(app);
+        if !said.contains("Still reading") {
+            return said;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the names are not read");
+}
+
+/// Code in several files that names what is in others.
+fn linked() -> Fixture {
+    let repo = Fixture::new("sha256");
+    repo.write(
+        "a/one.rs",
+        "/// Calls [`far`], see b/deep/far.rs:3.\nfn one() {\n    far();\n    Left::make();\n    make();\n}\n",
+    );
+    repo.write("b/deep/far.rs", "\n\npub fn far() {}\n");
+    repo.write(
+        "b/sides.rs",
+        "struct Left;\nimpl Left {\n    fn make() {}\n}\nimpl Right {\n    fn make() {}\n}\n",
+    );
+    repo.commit("linked");
+    repo
+}
+
+#[test]
+fn a_name_leads_to_its_definition_and_back() {
+    let repo = linked();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn\n");
+    screen(&mut app);
+    // In a comment.
+    click(&mut app, "far`]");
+    let said = press_with_names(&mut app, KeyCode::Enter);
+    assert!(
+        said.contains(" b/deep/far.rs ") && said.contains("ctrl-o goes back"),
+        "{said}"
+    );
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(screen(&mut app).contains(" a/one.rs "));
+
+    // A path. Two clicks do what a click and `enter` do.
+    click(&mut app, "deep/far.rs:3");
+    click(&mut app, "deep/far.rs:3");
+    assert!(screen(&mut app).contains(" b/deep/far.rs "));
+    press_with_names(&mut app, KeyCode::Backspace);
+
+    // What the code says a name belongs to decides between two.
+    click(&mut app, "make();");
+    let said = press_with_names(&mut app, KeyCode::Enter);
+    assert!(said.contains(" b/sides.rs "), "{said}");
+    press_with_names(&mut app, KeyCode::Backspace);
+    let row = find(&screen(&mut app), "    make();");
+    let at = (row.0, row.1 + 5);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), at);
+    let said = press_with_names(&mut app, KeyCode::Enter);
+    for part in [
+        "make: 2 definitions",
+        "b/sides.rs:3  fn in Left  fn make() {}",
+        "b/sides.rs:6  fn in Right  fn make() {}",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    press(&mut app, "j\n");
+    assert!(screen(&mut app).contains(" b/sides.rs "));
+
+    // Nothing is left of the way after going back all of it.
+    press_with_names(&mut app, KeyCode::Backspace);
+    let said = press_with_names(&mut app, KeyCode::Backspace);
+    assert!(
+        said.contains(" a/one.rs ") && said.contains("nowhere to go back"),
+        "{said}"
+    );
+}
+
+#[test]
+fn tab_chooses_the_names_that_are_defined() {
+    let repo = linked();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn\n");
+    screen(&mut app);
+    click(&mut app, "Calls");
+    let said = press_with_names(&mut app, KeyCode::Enter);
+    assert!(said.contains("No definition of Calls"), "{said}");
+    for _ in 0..3 {
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    }
+    // Past `far` and the path, to `one`.
+    let said = press_with_names(&mut app, KeyCode::Enter);
+    assert!(said.contains("This is where one is defined"), "{said}");
+}

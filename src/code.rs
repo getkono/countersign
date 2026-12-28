@@ -1,10 +1,13 @@
 //! What a grammar knows about a file: the names it defines, and where function bodies are.
 
+use std::ops::Range;
 use std::path::Path;
 
 use karet_core::{BytePos, LineCol, LineIndex, Symbol, SymbolKind};
 use karet_syntax::OutlineExtractor;
 use karet_treesitter::{ParserPool, SyntaxTree, WalkControl, language_id_from_path};
+
+use crate::preview::in_word;
 
 /// Nodes with a `body` that a reader of signatures can skip, in the grammars built in.
 const FUNCTIONS: [&str; 6] = [
@@ -15,6 +18,29 @@ const FUNCTIONS: [&str; 6] = [
     "method_definition",
     "method_declaration",
 ];
+
+/// The names in a line, by offset. A path that is one of the files is a single name.
+pub fn words(line: &str, is_path: impl Fn(&str) -> bool) -> Vec<Range<usize>> {
+    let in_path = |c| in_word(c) || matches!(c, '/' | '.' | '-');
+    let mut found = Vec::new();
+    for (start, run) in runs(line, in_path) {
+        let run = run.trim_end_matches('.');
+        if run.contains(['/', '.']) && is_path(run) {
+            found.push(start..start + run.len());
+            continue;
+        }
+        let words = runs(run, in_word).filter(|(_, word)| !word.starts_with(char::is_numeric));
+        found.extend(words.map(|(at, word)| start + at..start + at + word.len()));
+    }
+    found
+}
+
+/// Each longest part of `text` with only characters that are `inside`, and its offset.
+fn runs(text: &str, inside: impl Fn(char) -> bool) -> impl Iterator<Item = (usize, &str)> {
+    text.split(move |c| !inside(c))
+        .filter(|run| !run.is_empty())
+        .map(|run| (run.as_ptr() as usize - text.as_ptr() as usize, run))
+}
 
 /// A definition, or an `impl`, which defines nothing by itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +206,23 @@ fn flatten(symbols: Vec<Symbol>, found: &mut Vec<Found>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_has_names_and_paths() {
+        let is_path = |said: &str| said == "src/a-b.rs" || said == "c.md";
+        let found = |line: &str| -> Vec<String> {
+            let words = words(line, is_path).into_iter();
+            words.map(|at| line[at].to_owned()).collect()
+        };
+        assert_eq!(
+            found("// See src/a-b.rs:12, c.md. Not `d.rs`."),
+            ["See", "src/a-b.rs", "c.md", "Not", "d", "rs"]
+        );
+        assert_eq!(
+            found("let naïve = x1.read(0x10)/2;"),
+            ["let", "naïve", "x1", "read"]
+        );
+    }
 
     #[test]
     fn names_know_what_they_are_in() {

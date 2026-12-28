@@ -291,12 +291,12 @@ pub fn visible_path(path: &str) -> String {
 /// spelled out.
 const LOOKALIKES: &str = "АВЕЅІЈКМНОРСТУХѴҮӀԌԚԜаеорсухѕіјѵүһӏԁԛԝΑΒΕΖΗΙΚΜΝΟΡΤΥΧϹͿονϲϳ";
 
-fn in_word(c: char) -> bool {
+pub fn in_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
 /// What stands in a cell left empty at the end of a row, where its line goes on in the next.
-const GAP: char = '↴';
+pub const GAP: char = '↴';
 
 /// Whether the preview writes `c` for something else.
 fn is_stand_in(c: char) -> bool {
@@ -355,11 +355,7 @@ fn highlight(path: &str, shown: &str) -> Highlights {
     let Ok(tree) = LayeredParser::new().parse(language, &text) else {
         return Highlights::default();
     };
-    let place = |at: BytePos| {
-        let after = moves.partition_point(|(from, _)| *from <= at.0);
-        let (from, to) = after.checked_sub(1).map_or((0, 0), |last| moves[last]);
-        BytePos(to + at.0 - from)
-    };
+    let place = |at: BytePos| BytePos(shown_at(&moves, at.0));
     let spans = LayeredHighlighter::new().highlight(&tree, &text);
     let spans = spans.all().iter().map(|found| HighlightSpan {
         span: karet_core::Span::new(place(found.span.start), place(found.span.end)),
@@ -368,10 +364,17 @@ fn highlight(path: &str, shown: &str) -> Highlights {
     Highlights::from_sorted_spans(spans.collect())
 }
 
+/// Where the text that `original` made has `at`, in what it was made from.
+pub fn shown_at(moves: &[(usize, usize)], at: usize) -> usize {
+    let after = moves.partition_point(|(from, _)| *from <= at);
+    let (from, to) = after.checked_sub(1).map_or((0, 0), |last| moves[last]);
+    to + at - from
+}
+
 /// Undo `visible`, with U+FFFD for each byte that is not UTF-8.
 ///
 /// Beside the text is where it picks up again after each stand-in: its offset there, and in `shown`.
-fn original(shown: &str) -> (String, Vec<(usize, usize)>) {
+pub fn original(shown: &str) -> (String, Vec<(usize, usize)>) {
     let mut text = String::with_capacity(shown.len());
     let mut moves = Vec::new();
     let mut rest = shown;
