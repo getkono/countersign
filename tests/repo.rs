@@ -2068,16 +2068,22 @@ fn a_status_line_too_long_for_its_rows_says_that_it_is_cut() {
     let repo = Fixture::audited("sha256");
     repo.write("a/one.rs", "fn one() { fixed() }\n");
     repo.commit("fix");
-    // The rows between the preview and the keys, on a screen 110 columns wide.
-    let status = |reason: &str, height: u16| {
+    // Every row of a screen 110 columns wide.
+    let drawn = |reason: &str, height: u16| -> Vec<String> {
         let mut app = App::new(repo.repo(), repo.report(), "HEAD");
         press(&mut app, &format!("w{reason}\n"));
         let said = screen_of(&mut app, 110, height);
         let rows = said.lines().map(|row| row.trim_matches('"').trim_end());
-        let rows = rows.skip_while(|row| !row.starts_with(" marked as waived"));
-        let mut rows: Vec<_> = rows.map(str::to_owned).collect();
-        assert!(rows.pop().unwrap().contains("s sign 1 marked"), "{said}");
-        rows
+        rows.map(str::to_owned).collect()
+    };
+    // The rows between the preview and the keys.
+    let status = |reason: &str, height: u16| {
+        let mut rows = drawn(reason, height);
+        assert!(rows.pop().unwrap().contains("s sign 1 marked"), "{rows:?}");
+        let start = rows
+            .iter()
+            .position(|row| row.starts_with(" marked as waived"));
+        rows.split_off(start.unwrap())
     };
     let start = " marked as waived, not signed yet: ";
     let fits = 4 * 110 - 3 - start.len();
@@ -2099,6 +2105,18 @@ fn a_status_line_too_long_for_its_rows_says_that_it_is_cut() {
     // A screen too low for four rows cuts more, and still says so.
     assert_eq!(status(&long, 5), [&whole[0], "…", " D"]);
     assert_eq!(status(&long, 4), [&whole[0], "…"]);
+
+    // With one row for it, or none, the mark is all that is left. The rest of its row may hold what
+    // the list of files drew there.
+    for height in [3, 2] {
+        let rows = drawn(&long, height);
+        let [.., last, keys] = &rows[..] else {
+            panic!("{rows:?}")
+        };
+        assert!(last.starts_with('…'), "{rows:?}");
+        assert!(keys.contains("s sign 1 marked"), "{rows:?}");
+        assert!(!rows.concat().contains("xxx"), "{rows:?}");
+    }
 }
 
 #[test]
