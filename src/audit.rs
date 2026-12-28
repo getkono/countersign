@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{CONFIG, Config, SIGNERS, Signers, Tier, parse_signers};
 use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
-use crate::preview::visible_path;
+use crate::preview::{visible_line, visible_path};
 use crate::record::{self, Body, Kind, Pin, Record, Removal};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,7 +295,8 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
     }
     for scope in &config.scopes {
         if !paths.iter().any(|path| scope.contains(path)) {
-            problems.push(format!("scope `{}` matches no file", scope.name));
+            let name = visible_line(&scope.name);
+            problems.push(format!("scope `{name}` matches no file"));
         }
     }
 

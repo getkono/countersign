@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::RECORDS;
+use crate::config::{RECORDS, from_toml};
 use crate::git::{Entry, Repo, SUBMODULE};
 use crate::preview::visible_path;
 
@@ -161,11 +161,11 @@ fn parse(bytes: &[u8]) -> Result<Parsed> {
         version: u32,
     }
     let text = std::str::from_utf8(bytes)?;
-    let Format { version } = toml::from_str(text)?;
+    let Format { version } = from_toml(text)?;
     if version != VERSION {
         return Ok(Parsed::Newer(version));
     }
-    let body: Body = toml::from_str(text)?;
+    let body: Body = from_toml(text)?;
     if body.kind == Kind::Withdraw {
         let says_why = body
             .reason

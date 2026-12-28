@@ -2,9 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::preview::visible_line;
 
 pub const CONFIG: &str = ".countersign/config.toml";
 pub const SIGNERS: &str = ".countersign/signers";
@@ -83,7 +86,7 @@ impl Tier {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        let raw: Raw = toml::from_str(text).with_context(|| format!("invalid {CONFIG}"))?;
+        let raw: Raw = from_toml(text).with_context(|| format!("invalid {CONFIG}"))?;
         let scopes = raw
             .scope
             .into_iter()
@@ -124,17 +127,33 @@ impl Scope {
     }
 }
 
+/// Parse `text`. An error is one line, with what a terminal hides spelled out in what it quotes.
+pub fn from_toml<T: DeserializeOwned>(text: &str) -> Result<T> {
+    toml::from_str(text).map_err(|err| {
+        let said = visible_line(err.message());
+        // The parser's own report starts with the place, then shows the line as it is.
+        let report = err.to_string();
+        match (err.span(), report.lines().next()) {
+            (Some(_), Some(place)) => anyhow!("{place}: {said}"),
+            _ => anyhow!(said),
+        }
+    })
+}
+
 fn globs(patterns: &[String]) -> Result<GlobSet> {
+    let invalid = |err: globset::Error| {
+        anyhow!(visible_line(&err.to_string())).context(format!("invalid pattern in {CONFIG}"))
+    };
     let mut set = GlobSetBuilder::new();
     for pattern in patterns {
         set.add(
             GlobBuilder::new(pattern)
                 .literal_separator(true)
                 .build()
-                .with_context(|| format!("invalid pattern in {CONFIG}"))?,
+                .map_err(invalid)?,
         );
     }
-    Ok(set.build()?)
+    set.build().map_err(invalid)
 }
 
 /// Key fingerprint to the name beside it.
@@ -148,6 +167,7 @@ pub fn parse_signers(text: &str) -> Result<Signers> {
         }
         let (key, name) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         if !key.starts_with("SHA256:") {
+            let line = visible_line(line);
             bail!("{SIGNERS}: expected `SHA256:<fingerprint>  <name>`, found `{line}`");
         }
         signers.insert(key.to_owned(), name.trim().to_owned());

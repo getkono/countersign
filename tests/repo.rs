@@ -1301,6 +1301,128 @@ fn a_record_is_named_with_its_file_name_spelled_out() {
     });
 }
 
+/// What nobody should be able to send to a terminal, and how it is shown.
+const HIDDEN: &str = "x\r\n  ready\u{1b}[2K\u{202e}";
+const SHOWN: &str = "x␍⟨U+000A⟩  ready⟨U+001B⟩[2K⟨U+202E⟩";
+
+/// Run `check`, which must exit with `code` and print `text`, with nothing hidden.
+fn check_shows(repo: &Fixture, code: i32, text: &str) {
+    let (exit, said) = repo.cli(&["check"]);
+    assert_eq!(exit, code, "{said}");
+    assert!(said.lines().any(|line| line.contains(text)), "{said}");
+    assert!(!said.contains(['\r', '\u{1b}', '\u{202e}']), "{said}");
+    assert!(!said.contains("\n  ready"), "{said}");
+}
+
+#[test]
+fn a_reason_and_a_signer_are_spelled_out() {
+    // A signer's name is on one line, so it cannot have a line break.
+    let name = "ali\rce\u{1b}[2K\u{202e}";
+    let by = "ali⟨U+000D⟩ce⟨U+001B⟩[2K⟨U+202E⟩";
+    let repo = Fixture::new("sha256");
+    repo.write(SIGNERS, &repo.signer("alice").replace("alice", name));
+    repo.sign_all("alice");
+    let sign = |kind| {
+        let report = repo.report();
+        let is_ours = |path: &str| ["a/one.rs", "a/Cargo.toml"].contains(&path);
+        let files = report.files.iter();
+        let files: Vec<_> = files.filter(|file| is_ours(&file.entry.path)).collect();
+        let body = report.body(kind, Some(HIDDEN.to_owned()), &files);
+        record::sign(&repo.repo(), &repo.key("alice"), &body, |_| true).unwrap();
+    };
+    let shows = |code, before: &str| {
+        let (_, said) = repo.cli(&["check"]);
+        let row = said.lines().find(|line| line.starts_with(before));
+        let row = row.unwrap_or_else(|| panic!("{said}"));
+        assert!(row.contains(by), "{said}");
+        check_shows(&repo, code, &format!(": {SHOWN})"));
+    };
+
+    sign(Kind::Withdraw);
+    shows(1, "  withdrawn  a/one.rs  (ali");
+    shows(1, "  warning  a/Cargo.toml  (withdrawn; ali");
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    sign(Kind::Waive);
+    shows(0, "  waived   a/one.rs  (ali");
+    // What was signed is the text as it is.
+    let report = repo.report();
+    let mut files = report.files.iter();
+    let file = files.find(|file| file.entry.path == "a/one.rs").unwrap();
+    let State::Waived { by, reason, .. } = &file.state else {
+        panic!("{:?}", file.state);
+    };
+    assert_eq!((by.as_str(), reason.as_str()), (name, HIDDEN));
+
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    sign(Kind::Waive);
+    shows(0, "  waived   a/one.rs  (removed; ali");
+}
+
+#[test]
+fn a_scope_is_named_with_its_name_spelled_out() {
+    let repo = Fixture::new("sha256");
+    let name = r#""x\r\n  ready\u001b[2K\u202e""#;
+    repo.write(
+        CONFIG,
+        &format!("{SCOPE}[scope.{name}]\npaths = ['c/**']\n"),
+    );
+    let row = format!("  problem  scope `{SHOWN}` matches no file");
+    check_shows(&repo, 1, &row);
+}
+
+#[test]
+fn an_error_spells_out_what_it_quotes() {
+    let hidden = r#""x\r\n  ready\u001b[2K\u202e""#;
+    let repo = Fixture::audited("sha256");
+    let path = repo.root().join(RECORDS).join("odd.toml");
+    repo.write_record("alice", &path, &format!("version = 1\n{hidden} = 1\n"));
+    let place = "TOML parse error at line 2, column 1";
+    let row = format!("  problem  record odd: {place}: unknown field `{SHOWN}`");
+    check_shows(&repo, 1, &row);
+    // A comment may hold a character as it is, on the line the parser would show.
+    repo.write_record("alice", &path, "version = 'x' # \u{202e}\n");
+    check_shows(
+        &repo,
+        1,
+        "  problem  record odd: TOML parse error at line 1",
+    );
+
+    // As the first list of signers, whose content must be read.
+    let (sha256, created) = ("0".repeat(64), "2026-01-01T00:00:00Z");
+    let head = format!("version = 1\nkind = 'audit'\ncreated = '{created}'\n[[file]]\n");
+    let pin = format!("path = '{SIGNERS}'\nmode = '100644'\nsha256 = '{sha256}'\n");
+    repo.write_record("alice", &path, &format!("{head}{pin}blob = {hidden}\n"));
+    let error = format!("countersign: blob {SHOWN} is not in this clone");
+    check_shows(&repo, 2, &error);
+    fs::remove_file(&path).unwrap();
+
+    repo.write(CONFIG, &format!("{hidden} = 1\n"));
+    let error = format!("invalid {CONFIG}: TOML parse error at line 1, column 1: unknown field");
+    check_shows(&repo, 2, &format!("{error} `{SHOWN}`"));
+    let pattern = hidden.replace("ready", "ready[");
+    repo.write(CONFIG, &format!("warn = [{pattern}]\n"));
+    let shown = SHOWN.replace("ready", "ready[");
+    let error = format!("invalid pattern in {CONFIG}: error parsing glob '{shown}'");
+    check_shows(&repo, 2, &error);
+
+    let repo = Fixture::new("sha256");
+    repo.write(SIGNERS, "x\r  ready\u{1b}[2K\u{202e}\n");
+    let error = "found `x⟨U+000D⟩  ready⟨U+001B⟩[2K⟨U+202E⟩`";
+    check_shows(&repo, 2, error);
+}
+
+#[test]
+fn what_git_says_is_spelled_out_but_keeps_its_line_breaks() {
+    let repo = Fixture::new("sha256");
+    // Git repeats both characters in the name as they are.
+    let args = ["cat-file", "blob", "HEAD:x\u{202e}\ny"];
+    let said = repo.repo().run(&args).unwrap_err().to_string();
+    assert!(said.starts_with("git cat-file: "), "{said}");
+    assert!(said.contains("x⟨U+202E⟩\ny"), "{said}");
+}
+
 #[test]
 fn init_lists_the_key_and_keeps_an_existing_config() {
     let repo = Fixture::new("sha256");

@@ -295,16 +295,22 @@ pub fn visible(content: impl AsRef<[u8]>) -> String {
     out
 }
 
-/// Spell out what a terminal hides in a path, each name in it as `visible` does a line.
+/// Spell out what a terminal hides in `text`, as `visible` does, but on one line: a line break is
+/// spelled out too.
 ///
-/// A line break in a name is spelled out too. Only for the screen: what is signed has the path as it is.
+/// Only for the screen: what is signed and compared has the text as it is.
+pub fn visible_line(text: &str) -> String {
+    let mut shown = visible(format!("{text}\n"));
+    shown.pop();
+    shown.replace('\n', "⟨U+000A⟩")
+}
+
+/// Spell out what a terminal hides in a path, each name in it as `visible_line` does.
 pub fn visible_path(path: &str) -> String {
-    let name = |name: &str| {
-        let mut shown = visible(format!("{name}\n"));
-        shown.pop();
-        shown.replace('\n', "⟨U+000A⟩")
-    };
-    path.split('/').map(name).collect::<Vec<_>>().join("/")
+    path.split('/')
+        .map(visible_line)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Cyrillic and Greek letters drawn like an ASCII one. In a word that has ASCII letters too, they are
