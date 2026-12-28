@@ -23,6 +23,7 @@ use crate::config::{CONFIG, Config, SIGNERS, Tier};
 use crate::git::{Checkout, Repo};
 use crate::preview::{Preview, compared, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind};
+use crate::text::Text;
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
 pub const GREEN: Color = Color::Rgb(166, 209, 137);
@@ -30,7 +31,7 @@ pub const RED: Color = Color::Rgb(243, 139, 168);
 pub const MUTED: Color = Color::Rgb(127, 132, 156);
 const AMBER: Color = Color::Rgb(249, 226, 175);
 const PEACH: Color = Color::Rgb(250, 179, 135);
-const SELECTED: Color = Color::Rgb(49, 50, 68);
+pub const SELECTED: Color = Color::Rgb(49, 50, 68);
 
 /// Rows a turn of the wheel moves by.
 const WHEEL: isize = 3;
@@ -47,10 +48,12 @@ r              read the checkout again
 pgup pgdn      scroll the file beside the tree
 
 # In an open file
-↑ ↓  j k       scroll
+↑ ↓  j k       a line up, down
+J K            scroll
 pgup pgdn      a page, also with space
 g G            top, bottom
-f              the whole file, or what changed
+c C            next, previous change
+f              mark what changed, or do not
 ← h  esc       back to the files
 
 # Mouse
@@ -257,6 +260,13 @@ impl App {
             }
         }
         (self.top, self.follow) = (old.top, false);
+        // A file that changed is read again, from about where the reader was.
+        if !self.previews.contains_key(&self.selected)
+            && self.nodes[self.selected].path == old.nodes[old.selected].path
+            && let Some((number, above)) = old.place()
+        {
+            self.go_to(number, Some(above));
+        }
         marked.saturating_sub(self.marked())
     }
 
@@ -543,16 +553,23 @@ impl App {
         let page = self.page();
         match key {
             _ if ctrl => return false,
-            KeyCode::Char('j') | KeyCode::Down => self.scroll(1),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll(-1),
+            KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
             KeyCode::Char(' ') => self.scroll(page),
-            KeyCode::Char('g') | KeyCode::Home => self.scroll(isize::MIN),
-            KeyCode::Char('G') | KeyCode::End => self.scroll(isize::MAX),
+            KeyCode::Char('g') | KeyCode::Home => self.move_by(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End => self.move_by(isize::MAX),
+            KeyCode::Char('c' | 'C') => {
+                let forward = key == KeyCode::Char('c');
+                if !self.text().is_some_and(|text| text.change(forward)) {
+                    let which = if forward { "after" } else { "before" };
+                    self.message = Some((AMBER, format!("No change {which} this line.")));
+                }
+            }
             KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Left => {
                 self.reading = false;
                 self.follow = true;
             }
-            KeyCode::Enter | KeyCode::Char('l' | 'E' | 'C') | KeyCode::Right => {}
+            KeyCode::Enter | KeyCode::Char('l' | 'E') | KeyCode::Right => {}
             _ => return false,
         }
         true
@@ -586,7 +603,11 @@ impl App {
         if !self.whole.remove(&self.selected) {
             self.whole.insert(self.selected);
         }
+        let place = self.place();
         self.previews.remove(&self.selected);
+        if let Some((number, above)) = place {
+            self.go_to(number, Some(above));
+        }
     }
 
     fn page(&self) -> isize {
@@ -594,8 +615,33 @@ impl App {
     }
 
     fn scroll(&mut self, by: isize) {
-        if let Some(preview) = self.previews.get_mut(&self.selected) {
-            preview.scroll(by);
+        if let Some(text) = self.text() {
+            text.scroll(by);
+        }
+    }
+
+    fn move_by(&mut self, by: isize) {
+        if let Some(text) = self.text() {
+            text.step(by);
+        }
+    }
+
+    /// The lines of the selected file, once it has been drawn.
+    fn text(&mut self) -> Option<&mut Text> {
+        self.previews.get_mut(&self.selected)?.text()
+    }
+
+    /// The line the reader is at in the selected file, and how many rows are shown above it.
+    fn place(&mut self) -> Option<(usize, usize)> {
+        let text = self.text()?;
+        Some((text.number()?, text.above()))
+    }
+
+    /// Go to a line of the selected file, with `above` rows over it.
+    fn go_to(&mut self, number: usize, above: Option<usize>) {
+        self.load();
+        if let Some(text) = self.text() {
+            text.go_to(number, above);
         }
     }
 
@@ -643,6 +689,12 @@ impl App {
                 }
             }
         } else if self.preview_area.contains(at) && self.current().is_some() {
+            let row = at.y - self.preview_area.y;
+            if self.reading
+                && let Some(text) = self.text()
+            {
+                text.point(row.into());
+            }
             self.reading = true;
         }
         Flow::Stay
@@ -872,7 +924,8 @@ impl App {
         )
     }
 
-    fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
+    /// Read the selected file, unless it has been read.
+    fn load(&mut self) {
         if !self.previews.contains_key(&self.selected) {
             let preview = match self.current() {
                 Some((_, file)) if file.tier == Tier::Generated => {
@@ -894,6 +947,10 @@ impl App {
             };
             self.previews.insert(self.selected, preview);
         }
+    }
+
+    fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
+        self.load();
         let color = if self.reading { ACCENT } else { MUTED };
         let Some(preview) = self.previews.get_mut(&self.selected) else {
             return;
@@ -915,9 +972,9 @@ impl App {
         .areas(inner);
         frame.render_widget(Paragraph::new(rows), head);
         frame.render_widget("─".repeat(rule.width.into()).fg(MUTED), rule);
-        preview.render(body, frame.buffer_mut());
+        preview.render(body, frame.buffer_mut(), self.reading);
         self.preview_area = body;
-        if let Some((top, height, all)) = preview.position() {
+        if let Some((top, height, all)) = preview.text().and_then(|text| text.position()) {
             let last = all - height;
             let seen = format!(" {}% ", (top + height) * 100 / all);
             let end = Rect {
@@ -1047,8 +1104,11 @@ impl App {
         }
         if self.is_compared() {
             let whole = self.whole.contains(&self.selected);
-            let does = if whole { "changes" } else { "whole file" };
+            let does = if whole { "changes" } else { "plain" };
             button(KeyCode::Char('f'), "f", does, MUTED);
+            if self.reading && !whole {
+                button(KeyCode::Char('c'), "c", "next change", MUTED);
+            }
         }
         button(KeyCode::Char('n'), "n", "next", MUTED);
         button(KeyCode::Char('?'), "?", "help", MUTED);

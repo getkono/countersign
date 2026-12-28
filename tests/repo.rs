@@ -1825,7 +1825,7 @@ fn a_file_opens_and_scrolls_and_keeps_its_place() {
         said.contains("// line 1.") && said.contains("esc files"),
         "{said}"
     );
-    press(&mut app, " jj");
+    press(&mut app, " JJ");
     let read = screen(&mut app);
     assert!(
         read.contains("// line 21.") && !read.contains("// line 20."),
@@ -1875,7 +1875,9 @@ fn a_changed_file_can_be_read_whole() {
     press(&mut app, "f");
     let whole = screen(&mut app);
     assert!(
-        whole.contains(" 1  // same") && whole.contains("f changes"),
+        whole.contains(" 41  fn new() {}")
+            && whole.contains("f changes")
+            && !whole.contains("fn old()"),
         "{whole}"
     );
     press(&mut app, "f");
