@@ -2418,3 +2418,86 @@ fn a_control_file_that_differs_only_on_disk_shows_its_change() {
     let said = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
     assert!(said.contains("+[scope.a]␍"), "{said}");
 }
+
+/// The review of what is checked out, as `run` opens it.
+fn checkout(repo: &Fixture) -> App {
+    let checkout = repo.repo().checkout("HEAD").unwrap();
+    App::new(repo.repo(), repo.report(), "HEAD").on(checkout, "HEAD")
+}
+
+#[test]
+fn a_file_that_is_not_committed_is_shown_as_it_is_and_cannot_be_signed() {
+    both(|repo| {
+        repo.sign_all("alice");
+        repo.commit("audit");
+        assert!(repo.repo().checkout("HEAD").unwrap().uncommitted.is_empty());
+        repo.write("a/one.rs", "fn one() { fixed() }\n");
+        repo.write("a/new one.rs", "fn untracked() {}\n");
+        let mut app = checkout(repo);
+        let said = screen_at(&mut app, 140);
+        assert!(said.contains("✎ 2 not committed"), "{said}");
+        click(&mut app, "✓ one.rs");
+        let said = screen(&mut app);
+        for part in ["fixed()", "not committed  since last audit", "✎"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        press(&mut app, "a");
+        let said = screen(&mut app);
+        assert!(said.contains("there is nothing to sign"), "{said}");
+        assert_eq!(press(&mut app, "q"), Flow::Quit);
+
+        // Once it is committed it can be.
+        repo.commit("fix");
+        assert_eq!(press(&mut app, "r"), Flow::Reload);
+        let old = std::mem::replace(&mut app, checkout(repo));
+        assert_eq!(app.resume(old), 0);
+        press(&mut app, "a");
+        let said = screen(&mut app);
+        assert!(
+            said.contains("fixed()") && said.contains("sign 1 marked"),
+            "{said}"
+        );
+    });
+}
+
+#[test]
+fn a_file_deleted_in_the_checkout_says_so() {
+    let repo = Fixture::new("sha256");
+    fs::remove_file(repo.root().join("a/one.rs")).unwrap();
+    let mut app = checkout(&repo);
+    press(&mut app, "nnn");
+    let said = screen(&mut app);
+    assert!(said.contains("Deleted in the checkout"), "{said}");
+}
+
+#[test]
+fn a_checkout_behind_the_main_branch_says_so() {
+    let repo = Fixture::new("sha256");
+    repo.git(&["branch", "main"]);
+    repo.git(&["checkout", "-q", "main"]);
+    repo.commit("one more");
+    repo.git(&["checkout", "-q", "master"]);
+    for (base, says) in [
+        ("main", "1 behind main"),
+        ("gone", "cannot compare with gone"),
+    ] {
+        let found = repo.repo().checkout(base).unwrap();
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD").on(found, base);
+        let said = screen_at(&mut app, 140);
+        assert!(said.contains(says), "{said}");
+    }
+    let found = repo.repo().checkout("master").unwrap();
+    assert_eq!(found.behind, Some(0));
+}
+
+#[test]
+fn reading_again_keeps_the_marks_that_still_fit() {
+    let repo = Fixture::new("sha256");
+    let mut app = checkout(&repo);
+    press(&mut app, "ananana");
+    assert!(screen(&mut app).contains("sign 4 marked"));
+    repo.write("a/one.rs", "fn one() { changed() }\n");
+    let old = std::mem::replace(&mut app, checkout(&repo));
+    assert_eq!(app.resume(old), 1);
+    assert!(screen(&mut app).contains("sign 3 marked"));
+}

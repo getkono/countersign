@@ -20,8 +20,8 @@ use ratatui::widgets::{
 
 use crate::audit::{self, File, Report, State};
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
-use crate::git::Repo;
-use crate::preview::{Preview, visible_line, visible_path, wrap};
+use crate::git::{Checkout, Repo};
+use crate::preview::{Preview, compared, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind};
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
@@ -43,6 +43,7 @@ const KEYS: &str = "\
 n N            next, previous file to review
 g G            first, last
 E C            open, close all folders
+r              read the checkout again
 pgup pgdn      scroll the file beside the tree
 
 # In an open file
@@ -53,8 +54,7 @@ f              the whole file, or what changed
 ← h  esc       back to the files
 
 # Mouse
-Click a file, a folder or a key below. Click the
-text to open it. The wheel scrolls.
+Click a file, a folder, the text or a key below.
 Hold shift to select text.";
 
 const MEANINGS: &str = "\
@@ -129,11 +129,18 @@ pub enum Flow {
     Stay,
     Quit,
     Sign,
+    /// Read the repository again.
+    Reload,
 }
 
 pub struct App {
     repo: Repo,
     title: String,
+    /// What to say about the checkout beside the title.
+    behind: Option<String>,
+    /// Paths that the working tree has otherwise than the commit under review. They are shown as they
+    /// are there, and cannot be signed.
+    uncommitted: BTreeSet<String>,
     report: Report,
     nodes: Vec<Node>,
     selected: usize,
@@ -166,6 +173,8 @@ impl App {
         let mut app = Self {
             repo,
             title,
+            behind: None,
+            uncommitted: BTreeSet::new(),
             report,
             nodes,
             selected: 0,
@@ -186,8 +195,26 @@ impl App {
         app
     }
 
-    /// Take over what was open, selected and read in `old`, some of whose files are signed since.
-    pub fn resume(&mut self, mut old: Self) {
+    /// Review what is checked out, which audits are meant to land on `base` from.
+    pub fn on(mut self, checkout: Checkout, base: &str) -> Self {
+        let base = visible_line(base);
+        self.behind = match checkout.behind {
+            Some(0) => None,
+            Some(count) => Some(format!("{count} behind {base}")),
+            None => Some(format!("cannot compare with {base}")),
+        };
+        self.uncommitted = checkout.uncommitted;
+        self
+    }
+
+    fn is_uncommitted(&self, file: &File) -> bool {
+        self.uncommitted.contains(&file.entry.path)
+    }
+
+    /// Take over what was open, selected, read and marked in `old`, whose files may be signed or
+    /// changed since. Returns how many marks no longer fit.
+    pub fn resume(&mut self, mut old: Self) -> usize {
+        let marked = old.marked();
         let nodes = self.nodes.iter().enumerate();
         let known: BTreeMap<String, usize> = nodes.map(|(i, n)| (n.path.clone(), i)).collect();
         for (from, node) in old.nodes.iter().enumerate() {
@@ -200,14 +227,28 @@ impl App {
                 self.reading = old.reading;
             }
             // A file is shown as before only when it still is, and is compared with the same.
-            let (Some(was), Some(is)) = (node.file, self.nodes[to].file) else {
+            let (Some(from_file), Some(to_file)) = (node.file, self.nodes[to].file) else {
                 continue;
             };
-            let (was, is) = (&old.report.files[was], &self.report.files[is]);
+            let (was, is) = (&old.report.files[from_file], &self.report.files[to_file]);
             let same = was.entry.blob == is.entry.blob
                 && was.entry.mode == is.entry.mode
                 && was.gone == is.gone
-                && was.base() == is.base();
+                && was.base() == is.base()
+                && !old.is_uncommitted(was)
+                && !self.is_uncommitted(is);
+            // What is signed has another state now, and what it withdrew is no longer audited.
+            if same
+                && was.state == is.state
+                && let Some(mark) = old.marks.remove(&from_file)
+            {
+                self.marks.insert(to_file, mark);
+            }
+            if was.audited == is.audited
+                && let Some(reason) = old.withdrawals.remove(&from_file)
+            {
+                self.withdrawals.insert(to_file, reason);
+            }
             if let Some(preview) = old.previews.remove(&from).filter(|_| same) {
                 self.previews.insert(to, preview);
                 if old.whole.contains(&from) {
@@ -216,6 +257,7 @@ impl App {
             }
         }
         (self.top, self.follow) = (old.top, false);
+        marked.saturating_sub(self.marked())
     }
 
     fn rows(&self) -> Vec<usize> {
@@ -308,6 +350,9 @@ impl App {
             Some((_, file)) if file.tier == Tier::Outside => "This file is outside every scope.",
             Some((_, file)) if file.tier == Tier::Generated => {
                 "Generated files are not signed. Review the dependencies they pin instead."
+            }
+            Some((_, file)) if self.is_uncommitted(file) => {
+                "Not committed yet, so there is nothing to sign. Commit or undo it, then press r."
             }
             Some((_, file)) if matches!(file.state, State::Audited { .. }) => {
                 "This content is already audited."
@@ -478,6 +523,7 @@ impl App {
                 self.message = Some((AMBER, text));
             }
             KeyCode::Char('s') => return Flow::Sign,
+            KeyCode::Char('r') => return Flow::Reload,
             _ => {}
         }
         Flow::Stay
@@ -523,10 +569,16 @@ impl App {
         }
     }
 
+    /// Whether there is something to compare the selected file with.
+    fn is_compared(&self) -> bool {
+        self.current().is_some_and(|(_, file)| {
+            compared(file, self.is_uncommitted(file)).is_some() && !file.gone
+        })
+    }
+
     /// Change between the whole file and what changed in it.
     fn toggle_whole(&mut self) {
-        let changed = |(_, file): (usize, &File)| file.base().is_some() && !file.gone;
-        if !self.current().is_some_and(changed) {
+        if !self.is_compared() {
             let text = "There is no earlier audit to compare this with.".to_owned();
             self.message = Some((AMBER, text));
             return;
@@ -714,6 +766,13 @@ impl App {
             0 => "nothing to review".fg(GREEN),
             _ => format!("● {waiting} to review").fg(AMBER),
         });
+        if !self.uncommitted.is_empty() {
+            let count = self.uncommitted.len();
+            spans.push(format!("  ✎ {count} not committed").fg(AMBER));
+        }
+        if let Some(behind) = &self.behind {
+            spans.push(format!("  ↓ {behind}").fg(AMBER));
+        }
         frame.render_widget(Line::from(spans), area);
     }
 
@@ -802,9 +861,14 @@ impl App {
             (Some(_), mark) if mark.content.is_empty() => "withdraw",
             (Some(_), _) => "withdraw + ",
         };
+        let edited = if self.is_uncommitted(file_state) {
+            "✎ "
+        } else {
+            ""
+        };
         (
             Line::from(vec![indent, " ".into(), glyph.fg(color), name]),
-            Line::from(vec![withdraw.fg(RED), mark]),
+            Line::from(vec![edited.fg(AMBER), withdraw.fg(RED), mark]),
         )
     }
 
@@ -815,7 +879,8 @@ impl App {
                     Preview::note(visible_path(&file.entry.path), GENERATED)
                 }
                 Some((_, file)) => {
-                    Preview::load(&self.repo, file, self.whole.contains(&self.selected))
+                    let whole = self.whole.contains(&self.selected);
+                    Preview::load(&self.repo, file, whole, self.is_uncommitted(file))
                 }
                 None => {
                     let node = &self.nodes[self.selected];
@@ -889,6 +954,14 @@ impl App {
         }
         if let Some((color, message)) = &self.message {
             return format!(" {message}").fg(*color).into();
+        }
+        if self
+            .current()
+            .is_some_and(|(_, file)| self.is_uncommitted(file) && !file.gone)
+        {
+            return " shown as in the checkout, not committed yet"
+                .fg(AMBER)
+                .into();
         }
         match self.current().and_then(|(index, _)| self.marks.get(&index)) {
             Some(Mark::Audit) => return " marked as audited, not signed yet".fg(GREEN).into(),
@@ -972,7 +1045,7 @@ impl App {
         if reviewed && file.is_some_and(|file| file.audited.is_some()) {
             button(KeyCode::Char('x'), "x", "withdraw", MUTED);
         }
-        if file.is_some_and(|file| file.base().is_some() && !file.gone) {
+        if self.is_compared() {
             let whole = self.whole.contains(&self.selected);
             let does = if whole { "changes" } else { "whole file" };
             button(KeyCode::Char('f'), "f", does, MUTED);
@@ -1131,16 +1204,23 @@ fn tree(files: &[File]) -> Vec<Node> {
     nodes
 }
 
-/// Open the review of the branch the config names.
+/// Open the review of what is checked out, or of `rev`.
 pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
-    let open = |repo: Repo| -> Result<(App, String)> {
+    let open = |repo: Repo| -> Result<App> {
         let config = Config::parse(&audit::read(&repo, CONFIG)?)?;
-        let base = rev.unwrap_or(&config.base).to_owned();
-        let report = audit::report(&repo, &config, &base)?;
-        Ok((App::new(repo, report, &base), base))
+        let report = audit::report(&repo, &config, rev.unwrap_or("HEAD"))?;
+        let checkout = match rev {
+            Some(_) => None,
+            None => Some(repo.checkout(&config.base)?),
+        };
+        let app = App::new(repo, report, rev.unwrap_or("HEAD"));
+        Ok(match checkout {
+            Some(checkout) => app.on(checkout, &config.base),
+            None => app,
+        })
     };
     let root = repo.root.clone();
-    let (mut app, _) = open(repo)?;
+    let mut app = open(repo)?;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = execute!(std::io::stdout(), DisableMouseCapture);
@@ -1168,13 +1248,29 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
         match flow {
             Flow::Stay => {}
             Flow::Quit => break Ok(()),
+            Flow::Reload => {
+                app.message = Some(match open(Repo { root: root.clone() }) {
+                    Ok(fresh) => {
+                        let old = std::mem::replace(&mut app, fresh);
+                        match app.resume(old) {
+                            0 => (GREEN, "Read the checkout again.".to_owned()),
+                            lost => (
+                                AMBER,
+                                format!("Read the checkout again. {lost} marked changed since."),
+                            ),
+                        }
+                    }
+                    // Go on with what was read before, marks included.
+                    Err(err) => (RED, format!("{err:#}")),
+                });
+            }
             Flow::Sign => {
                 // ssh-keygen may need to ask for a passphrase or a touch.
                 stop();
                 let signed = sign(&app, key.as_deref());
                 let message = match signed {
                     Ok(count) => match open(Repo { root: root.clone() }) {
-                        Ok((fresh, _)) => {
+                        Ok(fresh) => {
                             let old = std::mem::replace(&mut app, fresh);
                             app.resume(old);
                             let files = if count == 1 { "file" } else { "files" };

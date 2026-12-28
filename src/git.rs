@@ -23,6 +23,15 @@ pub struct Entry {
     pub sha256: Option<String>,
 }
 
+/// How the working tree differs from `HEAD`.
+#[derive(Debug, Default)]
+pub struct Checkout {
+    /// Every path with changes that are not committed, untracked ones included.
+    pub uncommitted: BTreeSet<String>,
+    /// How many commits of the main branch `HEAD` lacks, or `None` when that is unknown.
+    pub behind: Option<usize>,
+}
+
 pub struct Repo {
     pub root: PathBuf,
 }
@@ -86,6 +95,52 @@ impl Repo {
             blob: self.line(&["hash-object", "--", path])?,
             sha256: Some(sha256(&bytes)),
         }))
+    }
+
+    /// What the working tree has at `path`, or `None` when no file is there.
+    pub fn on_disk(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        let file = self.root.join(path);
+        let read = match std::fs::symlink_metadata(&file) {
+            Ok(found) if found.is_symlink() => {
+                std::fs::read_link(&file).map(|to| to.into_os_string().into_encoded_bytes())
+            }
+            Ok(found) if found.is_file() => std::fs::read(&file),
+            Ok(_) => return Ok(None),
+            Err(err) => Err(err),
+        };
+        match read {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("could not read {}", visible_line(path))),
+        }
+    }
+
+    /// Compare the working tree with `HEAD`, and `HEAD` with `base`.
+    ///
+    /// The control files are left out: they are always read from the working tree.
+    pub fn checkout(&self, base: &str) -> Result<Checkout> {
+        let out = text(self.run(&[
+            // Refreshing the index would lock it, and an agent may be committing.
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=dirty",
+        ])?)?;
+        let uncommitted = out
+            .split_terminator('\0')
+            .filter_map(|line| line.get(3..))
+            .filter(|path| !path.starts_with(".countersign/"))
+            .map(str::to_owned)
+            .collect();
+        let missing = |base: String| self.line(&["rev-list", "--count", &format!("HEAD..{base}")]);
+        let behind = self.commit(base).and_then(missing).ok();
+        Ok(Checkout {
+            uncommitted,
+            behind: behind.and_then(|count| count.parse().ok()),
+        })
     }
 
     /// The SHA-256 of each blob's content, read in one process. Blobs this clone lacks are left out.

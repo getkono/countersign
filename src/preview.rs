@@ -15,7 +15,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Widget};
 
-use crate::audit::File;
+use crate::audit::{File, State};
 use crate::git::{Entry, Repo};
 
 static THEME: LazyLock<Theme> = LazyLock::new(Theme::dark);
@@ -86,7 +86,9 @@ impl Preview {
     }
 
     /// What changed in `file` since its last audit, or all of it when there was none or for `whole`.
-    pub fn load(repo: &Repo, file: &File, whole_file: bool) -> Self {
+    ///
+    /// With `uncommitted`, as the working tree has it.
+    pub fn load(repo: &Repo, file: &File, whole_file: bool, uncommitted: bool) -> Self {
         let path = &file.entry.path;
         if file.gone {
             return Self::removed(repo, file);
@@ -96,27 +98,37 @@ impl Preview {
             return Self::note(name, format!("Submodule at commit {}", file.entry.blob));
         }
         // The control files may not be committed yet, so they are read from disk.
-        let new = if path.starts_with(".countersign/") {
-            std::fs::read(repo.root.join(path)).map_err(Into::into)
+        let new = if uncommitted || path.starts_with(".countersign/") {
+            match repo.on_disk(path) {
+                Ok(None) => return Self::note(name, "Deleted in the checkout, and not committed."),
+                Ok(Some(new)) => Ok(new),
+                Err(err) => Err(err),
+            }
         } else {
             repo.blob(&file.entry.blob)
         };
-        let old = file.base().map(|base| repo.blob(base)).transpose();
+        let old = compared(file, uncommitted).map(|base| repo.blob(base));
+        let old = old.transpose();
         let (new, old) = match (new, old) {
             (Ok(new), Ok(old)) => (new, old),
             (Err(err), _) | (_, Err(err)) => return Self::note(name, format!("{err:#}")),
         };
-        let mode = if file.entry.mode == "100644" {
+        let mut mode = if file.entry.mode == "100644" {
             String::new()
         } else {
             format!("  mode {}", file.entry.mode)
         };
+        if uncommitted {
+            mode += "  not committed";
+        }
         // Compared as bytes: a control file on disk may differ from what git made its blob ID of.
         if old.as_ref() == Some(&new) {
-            return Self::note(
-                format!("{name}{mode}"),
-                "Same content as the last audit. Its mode changed, or it was removed and is back.",
-            );
+            let note = if uncommitted {
+                "The checkout has the content of the last audit. What is committed differs."
+            } else {
+                "Same content as the last audit. Its mode changed, or it was removed and is back."
+            };
+            return Self::note(format!("{name}{mode}"), note);
         }
         if new.contains(&0) || old.as_ref().is_some_and(|old| old.contains(&0)) {
             let note = format!("Binary file, {} bytes. Blob {}", new.len(), file.entry.blob);
@@ -208,6 +220,14 @@ impl Preview {
             }
         }
     }
+}
+
+/// The blob that `file` is shown against.
+///
+/// Changes that are not committed are shown against the audit even when what is committed has one.
+pub fn compared(file: &File, uncommitted: bool) -> Option<&str> {
+    let audited = uncommitted && matches!(file.state, State::Audited { .. });
+    file.base().or(audited.then_some(&file.entry.blob))
 }
 
 /// Break `line` into rows of at most `width` cells, keeping its colors.

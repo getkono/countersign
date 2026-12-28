@@ -15,7 +15,7 @@ use countersign::{record, tui};
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Review this revision instead of the config's `base`
+    /// Review this revision instead of the checkout
     #[arg(long)]
     rev: Option<String>,
     /// SSH key to sign with, instead of `git config countersign.key`

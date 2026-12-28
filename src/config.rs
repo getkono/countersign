@@ -15,7 +15,7 @@ pub const RECORDS: &str = ".countersign/records";
 
 pub const STARTER: &str = r#"# What a person must have read before a release. Changes here need a signature too.
 
-# The branch `countersign` opens for review.
+# The branch audits are meant to land on. The review warns when the checkout is behind it.
 base = "origin/master"
 
 # Reported when they change, but never block a release.
