@@ -1006,11 +1006,14 @@ fn draw_reason(frame: &mut Frame, kind: Kind, reason: &str) {
         Kind::Withdraw => (" Withdraw the last audit ", RED, WITHDRAWING),
         _ => (" Waive this version ", PEACH, WAIVING),
     };
+    // Spaces at the end are not signed, and there is one after every word while it is being typed.
+    let typed = reason.trim_end_matches(' ');
+    let shown = visible_line(typed) + &reason[typed.len()..];
     let mut text: Vec<Line> = about.lines().map(|line| line.fg(MUTED).into()).collect();
     text.push(Line::default());
     text.push(Line::from(vec![
         "Why? ".fg(color),
-        reason.into(),
+        shown.into(),
         "▏".fg(ACCENT),
     ]));
     let width = frame.area().width.min(74);
