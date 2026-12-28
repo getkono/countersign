@@ -726,18 +726,14 @@ impl App {
             .iter()
             .position(|row| *row == self.selected)
             .unwrap_or(0);
+        // Without a row to draw in, the list still scrolls as if it had one.
         let height = usize::from(inner.height).max(1);
         self.tree_area = inner;
         if self.follow {
             self.top = self.top.clamp((at + 1).saturating_sub(height), at);
         }
         self.top = self.top.min(rows.len().saturating_sub(height));
-        for (row, index) in rows.iter().skip(self.top).take(height).enumerate() {
-            let area = Rect {
-                y: inner.y + row as u16,
-                height: 1,
-                ..inner
-            };
+        for (area, index) in inner.rows().zip(rows.iter().skip(self.top)) {
             let (left, right) = self.row(*index);
             let right = right.right_aligned();
             let [name, count] = Layout::horizontal([
