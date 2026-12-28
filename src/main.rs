@@ -144,7 +144,7 @@ fn print(report: &Report) {
     let generated = count(Tier::Generated);
     if generated > 0 {
         println!(
-            "Not covered: {generated} generated. Review the dependencies they pin with other tools."
+            "Not covered: generated files ({generated}). Review the dependencies they pin with other tools."
         );
     }
 }

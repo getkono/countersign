@@ -1,16 +1,22 @@
 //! The tree on the left, what changed since the last audit on the right.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use karet_filetype::{IconStyle, chevron};
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
+use ratatui::widgets::{
+    Block, BorderType, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 
 use crate::audit::{self, File, Report, State};
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
@@ -26,26 +32,68 @@ const AMBER: Color = Color::Rgb(249, 226, 175);
 const PEACH: Color = Color::Rgb(250, 179, 135);
 const SELECTED: Color = Color::Rgb(49, 50, 68);
 
-const HELP: &str = "\
-j k  ↓ ↑        move
-h l  ← →        close, open
-g G             top, bottom
-space           open or close a folder
-E C             open all, close all
-n N             next, previous file to review
-J K             scroll the file
-ctrl-d ctrl-u   half a page of the file
+/// Rows a turn of the wheel moves by.
+const WHEEL: isize = 3;
 
-a               mark as audited, or unmark
-w               waive with a reason
-x               withdraw the last audit, with a reason
-s               sign everything marked
-q               quit
+const KEYS: &str = "\
+# Files
+↑ ↓  j k       choose, past what is not reviewed
+→ l  enter     open a file or a folder
+← h            close, or go to the folder above
+n N            next, previous file to review
+g G            first, last
+E C            open, close all folders
+pgup pgdn      scroll the file beside the tree
 
-✓ audited    ● changed    ◆ never audited
-~ waived     ! changed, never blocks
-✗ removed    ⊘ withdrawn
+# In an open file
+↑ ↓  j k       scroll
+pgup pgdn      a page, also with space
+g G            top, bottom
+f              the whole file, or what changed
+← h  esc       back to the files
+
+# Mouse
+Click a file, a folder or a key below. Click the
+text to open it. The wheel scrolls.
+Hold shift to select text.";
+
+const MEANINGS: &str = "\
+# What you can say about a file
+a  Audited: you read this version and vouch for
+   it. Any later change needs review again.
+w  Waived: this version may ship although nobody
+   audited it. You sign why. The next review
+   still starts from the last audit.
+x  Withdrawn: the last audit was wrong. That
+   version blocks until it is audited again.
+s  Sign what you marked. Until then nothing
+   counts. Then commit .countersign/.
+
+# Marks in the tree
+✓ audited        ● changed since
+~ waived         ◆ never audited
+⊘ withdrawn      ✗ removed
+! needs review, but never blocks a release
+≡ generated, for other tools to review
 · outside every scope";
+
+const WAIVING: &str = "\
+Lets this exact version ship although nobody audited it. Your reason
+is signed and kept with the records.
+
+The file still counts as unread: its next review starts from the last
+audit, not from here, and any later change needs review again.";
+
+const WITHDRAWING: &str = "\
+Takes back the last audit of this file, because it should not have
+passed. That version blocks a release until somebody audits it again.
+A waiver cannot bring it back.";
+
+const GENERATED: &str = "\
+A tool writes this file, so nobody signs it here.
+
+A change in it can still change what you ship. Review the dependencies it pins instead, with a tool \
+made for that, before you release.";
 
 struct Node {
     name: String,
@@ -57,6 +105,8 @@ struct Node {
     open: bool,
     locked: usize,
     waiting: usize,
+    /// Whether anything here is for a person to review.
+    reviewed: bool,
 }
 
 #[derive(Clone)]
@@ -67,7 +117,8 @@ enum Mark {
 
 enum Mode {
     Browse,
-    Help,
+    /// The rows of the help scrolled past.
+    Help(u16),
     /// Why the selected file is waived, or its last audit withdrawn.
     Reason(Kind, String),
     Leave,
@@ -90,9 +141,20 @@ pub struct App {
     marks: BTreeMap<usize, Mark>,
     /// Reasons to withdraw the last audited version. That version may not be the one a mark is for.
     withdrawals: BTreeMap<usize, String>,
-    preview: Option<Preview>,
+    /// By node. They are kept, so going back to a file finds it as it was left.
+    previews: BTreeMap<usize, Preview>,
+    /// Files shown whole although they were audited before.
+    whole: BTreeSet<usize>,
+    /// Whether the selected file is open, with the keys for it and the screen to itself.
+    reading: bool,
+    /// Whether the tree has to show the selected row. The wheel may leave it behind.
+    follow: bool,
     mode: Mode,
     message: Option<(Color, String)>,
+    /// Where things were drawn last, for the mouse.
+    tree_area: Rect,
+    preview_area: Rect,
+    buttons: Vec<(Rect, KeyCode)>,
 }
 
 impl App {
@@ -110,12 +172,50 @@ impl App {
             top: 0,
             marks: BTreeMap::new(),
             withdrawals: BTreeMap::new(),
-            preview: None,
+            previews: BTreeMap::new(),
+            whole: BTreeSet::new(),
+            reading: false,
+            follow: true,
             mode: Mode::Browse,
             message: None,
+            tree_area: Rect::default(),
+            preview_area: Rect::default(),
+            buttons: Vec::new(),
         };
         app.seek(true, true);
         app
+    }
+
+    /// Take over what was open, selected and read in `old`, some of whose files are signed since.
+    pub fn resume(&mut self, mut old: Self) {
+        let nodes = self.nodes.iter().enumerate();
+        let known: BTreeMap<String, usize> = nodes.map(|(i, n)| (n.path.clone(), i)).collect();
+        for (from, node) in old.nodes.iter().enumerate() {
+            let Some(&to) = known.get(&node.path) else {
+                continue;
+            };
+            self.nodes[to].open = node.open;
+            if from == old.selected {
+                self.selected = to;
+                self.reading = old.reading;
+            }
+            // A file is shown as before only when it still is, and is compared with the same.
+            let (Some(was), Some(is)) = (node.file, self.nodes[to].file) else {
+                continue;
+            };
+            let (was, is) = (&old.report.files[was], &self.report.files[is]);
+            let same = was.entry.blob == is.entry.blob
+                && was.entry.mode == is.entry.mode
+                && was.gone == is.gone
+                && was.base() == is.base();
+            if let Some(preview) = old.previews.remove(&from).filter(|_| same) {
+                self.previews.insert(to, preview);
+                if old.whole.contains(&from) {
+                    self.whole.insert(to);
+                }
+            }
+        }
+        (self.top, self.follow) = (old.top, false);
     }
 
     fn rows(&self) -> Vec<usize> {
@@ -136,14 +236,14 @@ impl App {
     }
 
     fn select(&mut self, index: usize) {
-        if index != self.selected {
-            self.selected = index;
-            self.preview = None;
-        }
+        self.selected = index;
+        self.follow = true;
     }
 
+    /// Move past the rows nobody has to review.
     fn step(&mut self, by: isize) {
-        let rows = self.rows();
+        let mut rows = self.rows();
+        rows.retain(|row| self.nodes[*row].reviewed || *row == self.selected);
         let at = rows
             .iter()
             .position(|row| *row == self.selected)
@@ -176,7 +276,11 @@ impl App {
             .find(waiting);
         let Some(found) = found else {
             if !include_current {
-                self.message = Some((GREEN, "Nothing left to review.".to_owned()));
+                let text = match self.marked() {
+                    0 => "Nothing left to review.",
+                    _ => "Nothing left to review. Press s to sign what you marked.",
+                };
+                self.message = Some((GREEN, text.to_owned()));
             }
             return;
         };
@@ -193,11 +297,18 @@ impl App {
         Some((file, &self.report.files[file]))
     }
 
+    fn current_tier(&self) -> Option<Tier> {
+        self.current().map(|(_, file)| file.tier)
+    }
+
     /// The file a mark would apply to, or a message saying why there is none.
     fn markable(&mut self, kind: Kind) -> Option<usize> {
         let problem = match self.current() {
             None => "Select a file. Folders cannot be marked, because their files would go unread.",
             Some((_, file)) if file.tier == Tier::Outside => "This file is outside every scope.",
+            Some((_, file)) if file.tier == Tier::Generated => {
+                "Generated files are not signed. Review the dependencies they pin instead."
+            }
             Some((_, file)) if matches!(file.state, State::Audited { .. }) => {
                 "This content is already audited."
             }
@@ -220,6 +331,9 @@ impl App {
         let problem = match self.current() {
             None => "Select a file to withdraw its last audit.",
             Some((_, file)) if file.tier == Tier::Outside => "This file is outside every scope.",
+            Some((_, file)) if file.tier == Tier::Generated => {
+                "Generated files are not signed. Review the dependencies they pin instead."
+            }
             Some((index, file)) if file.audited.is_some() => return Some(index),
             Some(_) => "There is no audit to withdraw here.",
         };
@@ -241,7 +355,18 @@ impl App {
         }
         match std::mem::replace(&mut self.mode, Mode::Browse) {
             Mode::Browse => {}
-            Mode::Help => return Flow::Stay,
+            Mode::Help(top) => {
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down | KeyCode::PageDown => {
+                        self.mode = Mode::Help(top.saturating_add(1));
+                    }
+                    KeyCode::Char('k') | KeyCode::Up | KeyCode::PageUp => {
+                        self.mode = Mode::Help(top.saturating_sub(1));
+                    }
+                    _ => {}
+                }
+                return Flow::Stay;
+            }
             Mode::Leave => {
                 return if key.code == KeyCode::Char('y') {
                     Flow::Quit
@@ -256,11 +381,9 @@ impl App {
                         if let Some((index, _)) = self.current() {
                             let reason = reason.trim().to_owned();
                             if kind == Kind::Withdraw {
-                                // Stay here: what replaced that version may still need review.
                                 self.withdrawals.insert(index, reason);
                             } else {
                                 self.marks.insert(index, Mark::Waive(reason));
-                                self.seek(true, true);
                             }
                         }
                         return Flow::Stay;
@@ -275,21 +398,26 @@ impl App {
                 return Flow::Stay;
             }
         }
-        let page = self.preview.as_ref().map_or(1, Preview::page);
+        if self.reading && self.read(key.code, ctrl) {
+            return Flow::Stay;
+        }
+        let page = self.page();
         match key.code {
-            KeyCode::Char('d') if ctrl => self.scroll(page),
-            KeyCode::Char('u') if ctrl => self.scroll(-page),
+            KeyCode::Char('d') if ctrl => self.scroll(page / 2),
+            KeyCode::Char('u') if ctrl => self.scroll(-page / 2),
+            _ if ctrl => {}
             KeyCode::Char('q') if self.marked() == 0 => return Flow::Quit,
             KeyCode::Char('q') => self.mode = Mode::Leave,
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => self.mode = Mode::Help(0),
             KeyCode::Char('j') | KeyCode::Down => self.step(1),
             KeyCode::Char('k') | KeyCode::Up => self.step(-1),
-            KeyCode::PageDown => self.step(20),
-            KeyCode::PageUp => self.step(-20),
+            KeyCode::PageDown => self.scroll(page),
+            KeyCode::PageUp => self.scroll(-page),
             KeyCode::Char('g') | KeyCode::Home => self.step(isize::MIN),
             KeyCode::Char('G') | KeyCode::End => self.step(isize::MAX),
             KeyCode::Char('J') => self.scroll(1),
             KeyCode::Char('K') => self.scroll(-1),
+            KeyCode::Char('f') => self.toggle_whole(),
             KeyCode::Char('n') => self.seek(true, false),
             KeyCode::Char('N') => self.seek(false, false),
             KeyCode::Char('E') => self.nodes.iter_mut().for_each(|node| node.open = true),
@@ -299,16 +427,13 @@ impl App {
                     self.select(parent);
                 }
             }
-            KeyCode::Char(' ') | KeyCode::Enter => {
-                let node = &mut self.nodes[self.selected];
-                node.open = !node.open;
-            }
+            KeyCode::Char(' ') | KeyCode::Enter => self.activate(),
             KeyCode::Char('l') | KeyCode::Right => {
-                let node = &mut self.nodes[self.selected];
+                let node = &self.nodes[self.selected];
                 if node.file.is_none() && node.open {
                     self.step(1);
                 } else {
-                    node.open = true;
+                    self.activate();
                 }
             }
             KeyCode::Char('h') | KeyCode::Left => {
@@ -324,16 +449,18 @@ impl App {
                     if matches!(self.marks.get(&index), Some(Mark::Audit)) {
                         self.marks.remove(&index);
                     } else {
+                        // Stay here, so nobody loses their place or signs a file they have not seen.
                         self.marks.insert(index, Mark::Audit);
-                        self.seek(true, true);
                     }
                 }
             }
             KeyCode::Char('w') => {
-                if let Some(index) = self.markable(Kind::Waive)
-                    && self.marks.remove(&index).is_none()
-                {
-                    self.mode = Mode::Reason(Kind::Waive, String::new());
+                if let Some(index) = self.markable(Kind::Waive) {
+                    if matches!(self.marks.get(&index), Some(Mark::Waive(_))) {
+                        self.marks.remove(&index);
+                    } else {
+                        self.mode = Mode::Reason(Kind::Waive, String::new());
+                    }
                 }
             }
             KeyCode::Char('x') => {
@@ -365,10 +492,108 @@ impl App {
                 .any(|index| self.report.files[*index].entry.path == SIGNERS)
     }
 
+    /// The keys that mean something else in an open file. Says whether `key` was one.
+    fn read(&mut self, key: KeyCode, ctrl: bool) -> bool {
+        let page = self.page();
+        match key {
+            _ if ctrl => return false,
+            KeyCode::Char('j') | KeyCode::Down => self.scroll(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll(-1),
+            KeyCode::Char(' ') => self.scroll(page),
+            KeyCode::Char('g') | KeyCode::Home => self.scroll(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End => self.scroll(isize::MAX),
+            KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Left => {
+                self.reading = false;
+                self.follow = true;
+            }
+            KeyCode::Enter | KeyCode::Char('l' | 'E' | 'C') | KeyCode::Right => {}
+            _ => return false,
+        }
+        true
+    }
+
+    /// Open a file, or open or close a folder.
+    fn activate(&mut self) {
+        let node = &mut self.nodes[self.selected];
+        if node.file.is_some() {
+            self.reading = true;
+        } else {
+            node.open = !node.open;
+            self.follow = true;
+        }
+    }
+
+    /// Change between the whole file and what changed in it.
+    fn toggle_whole(&mut self) {
+        let changed = |(_, file): (usize, &File)| file.base().is_some() && !file.gone;
+        if !self.current().is_some_and(changed) {
+            let text = "There is no earlier audit to compare this with.".to_owned();
+            self.message = Some((AMBER, text));
+            return;
+        }
+        if !self.whole.remove(&self.selected) {
+            self.whole.insert(self.selected);
+        }
+        self.previews.remove(&self.selected);
+    }
+
+    fn page(&self) -> isize {
+        self.previews.get(&self.selected).map_or(1, Preview::page)
+    }
+
     fn scroll(&mut self, by: isize) {
-        if let Some(preview) = &mut self.preview {
+        if let Some(preview) = self.previews.get_mut(&self.selected) {
             preview.scroll(by);
         }
+    }
+
+    pub fn mouse(&mut self, mouse: MouseEvent) -> Flow {
+        let at = Position::new(mouse.column, mouse.row);
+        let by = match mouse.kind {
+            MouseEventKind::ScrollUp => -WHEEL,
+            MouseEventKind::ScrollDown => WHEEL,
+            MouseEventKind::Down(MouseButton::Left) => 0,
+            _ => return Flow::Stay,
+        };
+        match &mut self.mode {
+            Mode::Browse => {}
+            Mode::Help(top) if by != 0 => {
+                *top = top.saturating_add_signed(by as i16);
+                return Flow::Stay;
+            }
+            Mode::Help(_) => {
+                self.mode = Mode::Browse;
+                return Flow::Stay;
+            }
+            // Only the keyboard answers these, so a stray click cannot lose what was typed or marked.
+            Mode::Reason(..) | Mode::Leave => return Flow::Stay,
+        }
+        if by != 0 {
+            if self.tree_area.contains(at) {
+                self.top = self.top.saturating_add_signed(by);
+                self.follow = false;
+            } else if self.preview_area.contains(at) {
+                self.scroll(by);
+            }
+            return Flow::Stay;
+        }
+        if let Some((_, key)) = self.buttons.iter().find(|(area, _)| area.contains(at)) {
+            return self.key(KeyEvent::new(*key, KeyModifiers::NONE));
+        }
+        self.message = None;
+        if self.tree_area.contains(at) {
+            let row = self.top + usize::from(at.y - self.tree_area.y);
+            if let Some(index) = self.rows().get(row).copied() {
+                let again = index == self.selected;
+                self.select(index);
+                if again || self.nodes[index].file.is_none() {
+                    self.activate();
+                }
+            }
+        } else if self.preview_area.contains(at) && self.current().is_some() {
+            self.reading = true;
+        }
+        Flow::Stay
     }
 
     /// One audit, plus one waiver and one withdrawal for each distinct reason.
@@ -404,25 +629,63 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
-        let [header, body, footer] = Layout::vertical([
+        let mut status = wrap(&self.status(), 1, frame.area().width);
+        status.truncate(4);
+        let [header, body, about, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
+            Constraint::Length(status.len() as u16),
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        let [left, right] =
-            Layout::horizontal([Constraint::Percentage(38), Constraint::Fill(1)]).areas(body);
+        self.buttons.clear();
         self.draw_header(frame, header);
-        self.draw_tree(frame, left);
-        self.draw_preview(frame, right);
-        self.draw_footer(frame, footer);
-        if matches!(self.mode, Mode::Help) {
-            let area = frame
-                .area()
-                .centered(Constraint::Length(58), Constraint::Length(23));
-            frame.render_widget(Clear, area);
-            let block = pane(" keys ".to_owned(), ACCENT).padding(Padding::uniform(1));
-            frame.render_widget(Paragraph::new(HELP).block(block), area);
+        if self.reading {
+            self.tree_area = Rect::default();
+            self.draw_preview(frame, body);
+        } else {
+            let [left, right] =
+                Layout::horizontal([Constraint::Percentage(38), Constraint::Fill(1)]).areas(body);
+            self.draw_tree(frame, left);
+            self.draw_preview(frame, right);
+        }
+        frame.render_widget(Paragraph::new(status), about);
+        self.draw_keys(frame, keys);
+        match &self.mode {
+            Mode::Help(_) => self.draw_help(frame),
+            Mode::Reason(kind, reason) => draw_reason(frame, *kind, reason),
+            Mode::Browse | Mode::Leave => {}
+        }
+    }
+
+    fn draw_help(&mut self, frame: &mut Frame) {
+        let Mode::Help(top) = &mut self.mode else {
+            return;
+        };
+        let wide = frame.area().width >= 104;
+        let columns = if wide {
+            vec![help(KEYS), help(MEANINGS)]
+        } else {
+            vec![[help(KEYS), vec![Line::default()], help(MEANINGS)].concat()]
+        };
+        let rows = columns.iter().map(Vec::len).max().unwrap_or(0) as u16;
+        let area = frame.area().centered(
+            Constraint::Length(if wide { 104 } else { 54 }),
+            Constraint::Length(rows + 2),
+        );
+        *top = (*top).min(rows.saturating_sub(area.height.saturating_sub(2)));
+        let title = if rows + 2 > area.height {
+            " help, ↑ ↓ for more "
+        } else {
+            " help "
+        };
+        frame.render_widget(Clear, area);
+        let block = pane(title.to_owned(), ACCENT);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let areas = Layout::horizontal(columns.iter().map(|_| Constraint::Fill(1)));
+        for (column, area) in columns.into_iter().zip(areas.split(inner).iter()) {
+            frame.render_widget(Paragraph::new(column).scroll((*top, 0)), *area);
         }
     }
 
@@ -462,7 +725,11 @@ impl App {
             .position(|row| *row == self.selected)
             .unwrap_or(0);
         let height = usize::from(inner.height).max(1);
-        self.top = self.top.clamp((at + 1).saturating_sub(height), at);
+        self.tree_area = inner;
+        if self.follow {
+            self.top = self.top.clamp((at + 1).saturating_sub(height), at);
+        }
+        self.top = self.top.min(rows.len().saturating_sub(height));
         for (row, index) in rows.iter().skip(self.top).take(height).enumerate() {
             let area = Rect {
                 y: inner.y + row as u16,
@@ -509,6 +776,7 @@ impl App {
         };
         let file_state = &self.report.files[file];
         let (glyph, color) = match (&file_state.state, file_state.tier) {
+            (_, Tier::Generated) => ("≡", MUTED),
             (State::Outside, _) => ("·", MUTED),
             (State::Audited { .. }, _) => ("✓", GREEN),
             (State::Waived { .. }, _) => ("~", PEACH),
@@ -519,7 +787,7 @@ impl App {
             (State::New, _) => ("◆", ACCENT),
         };
         let name = Span::raw(format!(" {}", visible_path(&node.name)));
-        let name = if file_state.tier == Tier::Outside {
+        let name = if !file_state.tier.reviewed() {
             name.fg(MUTED)
         } else if file_state.gone {
             name.crossed_out()
@@ -543,9 +811,14 @@ impl App {
     }
 
     fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
-        if self.preview.is_none() {
+        if !self.previews.contains_key(&self.selected) {
             let preview = match self.current() {
-                Some((_, file)) => Preview::load(&self.repo, file),
+                Some((_, file)) if file.tier == Tier::Generated => {
+                    Preview::note(visible_path(&file.entry.path), GENERATED)
+                }
+                Some((_, file)) => {
+                    Preview::load(&self.repo, file, self.whole.contains(&self.selected))
+                }
                 None => {
                     let node = &self.nodes[self.selected];
                     let note = match (node.locked, node.waiting) {
@@ -556,9 +829,10 @@ impl App {
                     Preview::note(visible_path(&node.path), note)
                 }
             };
-            self.preview = Some(preview);
+            self.previews.insert(self.selected, preview);
         }
-        let Some(preview) = &mut self.preview else {
+        let color = if self.reading { ACCENT } else { MUTED };
+        let Some(preview) = self.previews.get_mut(&self.selected) else {
             return;
         };
         let rows = title_rows(&preview.title, area);
@@ -567,7 +841,7 @@ impl App {
         } else {
             String::new()
         };
-        let block = pane(title, MUTED);
+        let block = pane(title, color);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let [head, rule, body] = Layout::vertical([
@@ -579,76 +853,174 @@ impl App {
         frame.render_widget(Paragraph::new(rows), head);
         frame.render_widget("─".repeat(rule.width.into()).fg(MUTED), rule);
         preview.render(body, frame.buffer_mut());
+        self.preview_area = body;
+        if let Some((top, height, all)) = preview.position() {
+            let last = all - height;
+            let seen = format!(" {}% ", (top + height) * 100 / all);
+            let end = Rect {
+                x: area.right().saturating_sub(seen.len() as u16 + 2),
+                y: area.bottom().saturating_sub(1),
+                width: seen.len() as u16,
+                height: 1,
+            };
+            frame.render_widget(seen.fg(color), end.intersection(area));
+            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .track_style(Style::new().fg(color))
+                .thumb_symbol("┃")
+                .thumb_style(Style::new().fg(ACCENT));
+            let edge = Rect {
+                width: body.width + 1,
+                ..body
+            };
+            let mut state = ScrollbarState::new(last + 1)
+                .position(top)
+                .viewport_content_length(height);
+            frame.render_stateful_widget(bar, edge, &mut state);
+        }
     }
 
-    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        let line = match (&self.mode, &self.message) {
-            (Mode::Reason(kind, reason), _) => Line::from(vec![
-                match kind {
-                    Kind::Withdraw => " Reason for withdrawing the last audit: ".fg(RED),
-                    _ => " Reason for waiving: ".fg(PEACH),
-                },
-                reason.as_str().into(),
-                "▏".fg(ACCENT),
-                "  enter to confirm, esc to cancel".fg(MUTED),
-            ]),
-            (Mode::Leave, _) => {
-                Line::from(" Quit without signing what you marked? y to quit".fg(AMBER))
+    /// What there is to say about the selected file, or about the last key.
+    fn status(&self) -> Line<'static> {
+        if matches!(self.mode, Mode::Leave) {
+            return " Quit without signing what you marked? y to quit"
+                .fg(AMBER)
+                .into();
+        }
+        if let Some((color, message)) = &self.message {
+            return format!(" {message}").fg(*color).into();
+        }
+        match self.current().and_then(|(index, _)| self.marks.get(&index)) {
+            Some(Mark::Audit) => return " marked as audited, not signed yet".fg(GREEN).into(),
+            Some(Mark::Waive(reason)) => {
+                let text = format!(" marked as waived, not signed yet: {reason}");
+                return text.fg(PEACH).into();
             }
-            (_, Some((color, message))) => Line::from(format!(" {message}").fg(*color)),
-            _ => {
-                let about = match self.current().map(|(_, file)| (&file.state, file.gone)) {
-                    Some((State::Changed { on, .. }, true)) => {
-                        format!("removed since the audit of {on}")
-                    }
-                    Some((State::New, true)) => "removed, no audit of it counts".to_owned(),
-                    Some((State::Waived { by, on, reason }, true)) => {
-                        format!("removal waived by {by} on {on}: {reason}")
-                    }
-                    Some((State::Audited { by, on }, _)) => format!("audited by {by} on {on}"),
-                    Some((State::Waived { by, on, reason }, false)) => {
-                        format!("waived by {by} on {on}: {reason}")
-                    }
-                    Some((State::Changed { on, .. }, false)) => {
-                        format!("changed since the audit of {on}")
-                    }
-                    Some((State::Withdrawn { by, on, reason, .. }, _)) => {
-                        format!("withdrawn by {by} on {on}: {reason}")
-                    }
-                    Some((State::New, false)) => "never audited".to_owned(),
-                    Some((State::Outside, _)) => "outside every scope".to_owned(),
-                    None => String::new(),
-                };
-                let mut spans = Vec::new();
-                let current = self.current().map(|(_, file)| file);
-                let withdrawable = current
-                    .is_some_and(|file| file.tier != Tier::Outside && file.audited.is_some());
-                for (key, does) in [
-                    ("a", "audited"),
-                    ("w", "waive"),
-                    ("x", "withdraw"),
-                    ("n", "next"),
-                    ("?", "help"),
-                ] {
-                    if key == "x" && !withdrawable {
-                        continue;
-                    }
-                    spans.push(format!(" {key} ").fg(ACCENT));
-                    spans.push(format!("{does} ").fg(MUTED));
-                }
-                if self.marked() > 0 {
-                    spans.push(
-                        format!(" s sign {} marked ", self.marked())
-                            .fg(GREEN)
-                            .bold(),
-                    );
-                }
-                spans.push(format!("  {about}").fg(MUTED));
-                Line::from(spans)
+            None => {}
+        }
+        let about = match self.current().map(|(_, file)| (&file.state, file.gone)) {
+            Some((State::Changed { on, .. }, true)) => {
+                format!("removed since the audit of {on}")
             }
+            Some((State::New, true)) => "removed, no audit of it counts".to_owned(),
+            Some((State::Waived { by, on, reason }, true)) => {
+                format!("removal waived by {by} on {on}: {reason}")
+            }
+            Some((State::Audited { by, on }, _)) => format!("audited by {by} on {on}"),
+            Some((State::Waived { by, on, reason }, false)) => {
+                format!("waived by {by} on {on}: {reason}")
+            }
+            Some((State::Changed { on, .. }, false)) => {
+                format!("changed since the audit of {on}")
+            }
+            Some((State::Withdrawn { by, on, reason, .. }, _)) => {
+                format!("withdrawn by {by} on {on}: {reason}")
+            }
+            Some((State::New, false)) => "never audited".to_owned(),
+            Some((State::Outside, _)) if self.current_tier() == Some(Tier::Generated) => {
+                "generated, not signed here".to_owned()
+            }
+            Some((State::Outside, _)) => "outside every scope".to_owned(),
+            None => String::new(),
         };
-        frame.render_widget(line, area);
+        format!(" {about}").fg(MUTED).into()
     }
+
+    /// The keys that do something now. They can be clicked too.
+    fn draw_keys(&mut self, frame: &mut Frame, area: Rect) {
+        match self.mode {
+            Mode::Reason(..) => {
+                frame.render_widget(" enter to confirm, esc to cancel".fg(MUTED), area);
+                return;
+            }
+            Mode::Leave => return,
+            Mode::Browse | Mode::Help(_) => {}
+        }
+        let mark = self.current().and_then(|(index, _)| self.marks.get(&index));
+        let mut spans = Vec::new();
+        let mut buttons = Vec::new();
+        let mut x = area.x;
+        let mut button = |code: KeyCode, key: &str, does: &str, color: Color| {
+            let (key, does) = (format!(" {key} "), format!("{does} "));
+            let width = (key.chars().count() + does.chars().count()) as u16;
+            let place = Rect::new(x, area.y, width, 1).intersection(area);
+            buttons.push((place, code));
+            x = x.saturating_add(width);
+            spans.push(key.fg(ACCENT));
+            spans.push(does.fg(color));
+        };
+        let file = self.current().map(|(_, file)| file);
+        let reviewed = file.is_some_and(|file| file.tier.reviewed());
+        if self.reading {
+            button(KeyCode::Esc, "esc", "files", MUTED);
+        } else {
+            button(KeyCode::Enter, "enter", "open", MUTED);
+        }
+        if file.is_some_and(File::needs_review) {
+            let (audit, waive) = match mark {
+                Some(Mark::Audit) => ("unmark", "waive"),
+                Some(Mark::Waive(_)) => ("audited", "unmark"),
+                None => ("audited", "waive"),
+            };
+            button(KeyCode::Char('a'), "a", audit, MUTED);
+            button(KeyCode::Char('w'), "w", waive, MUTED);
+        }
+        if reviewed && file.is_some_and(|file| file.audited.is_some()) {
+            button(KeyCode::Char('x'), "x", "withdraw", MUTED);
+        }
+        if file.is_some_and(|file| file.base().is_some() && !file.gone) {
+            let whole = self.whole.contains(&self.selected);
+            let does = if whole { "changes" } else { "whole file" };
+            button(KeyCode::Char('f'), "f", does, MUTED);
+        }
+        button(KeyCode::Char('n'), "n", "next", MUTED);
+        button(KeyCode::Char('?'), "?", "help", MUTED);
+        if self.marked() > 0 {
+            let does = format!("sign {} marked", self.marked());
+            button(KeyCode::Char('s'), "s", &does, GREEN);
+        }
+        self.buttons = buttons;
+        frame.render_widget(Line::from(spans), area);
+    }
+}
+
+/// What the marked words of a help text look like: `# ` starts a heading.
+fn help(text: &'static str) -> Vec<Line<'static>> {
+    text.lines()
+        .map(|line| match line.strip_prefix("# ") {
+            Some(heading) => Line::from(format!(" {heading}").bold().fg(ACCENT)),
+            None => Line::from(format!(" {line}")),
+        })
+        .collect()
+}
+
+/// Ask why, and say what the answer will do.
+fn draw_reason(frame: &mut Frame, kind: Kind, reason: &str) {
+    let (title, color, about) = match kind {
+        Kind::Withdraw => (" Withdraw the last audit ", RED, WITHDRAWING),
+        _ => (" Waive this version ", PEACH, WAIVING),
+    };
+    let mut text: Vec<Line> = about.lines().map(|line| line.fg(MUTED).into()).collect();
+    text.push(Line::default());
+    text.push(Line::from(vec![
+        "Why? ".fg(color),
+        reason.into(),
+        "▏".fg(ACCENT),
+    ]));
+    let width = frame.area().width.min(74);
+    let inner = width.saturating_sub(4);
+    let text: Vec<Line> = text.iter().flat_map(|line| wrap(line, 0, inner)).collect();
+    let rows = text.len() as u16;
+    let area = frame
+        .area()
+        .centered(Constraint::Length(width), Constraint::Length(rows + 2));
+    frame.render_widget(Clear, area);
+    let block = pane(title.to_owned(), color).padding(Padding::horizontal(1));
+    // A long reason keeps its end in view, where it is being typed.
+    let over = rows.saturating_sub(area.height.saturating_sub(2));
+    frame.render_widget(Paragraph::new(text).scroll((over, 0)).block(block), area);
 }
 
 /// The title of the preview in rows of its own, or none when the border of `area` has room for it.
@@ -701,16 +1073,18 @@ fn tree(files: &[File]) -> Vec<Node> {
                 open: false,
                 locked: 0,
                 waiting: 0,
+                reviewed: false,
             });
             walk(inner, &path, Some(index), files, nodes);
             let (mut locked, mut waiting, mut open) = (0, 0, false);
             for file in nodes[index..].iter().filter_map(|node| node.file) {
-                open |= files[file].tier != Tier::Outside;
+                open |= files[file].tier.reviewed();
                 locked += usize::from(files[file].tier == Tier::Locked);
                 waiting += usize::from(files[file].blocks());
             }
             let node = &mut nodes[index];
-            (node.locked, node.waiting, node.open) = (locked, waiting, open);
+            (node.locked, node.waiting) = (locked, waiting);
+            (node.open, node.reviewed) = (open, open);
         }
         for (name, file) in folder.files {
             nodes.push(Node {
@@ -722,6 +1096,7 @@ fn tree(files: &[File]) -> Vec<Node> {
                 open: false,
                 locked: 0,
                 waiting: 0,
+                reviewed: files[file].tier.reviewed(),
             });
         }
     }
@@ -752,27 +1127,42 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
     };
     let root = repo.root.clone();
     let (mut app, _) = open(repo)?;
-    let mut terminal = ratatui::init();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        hook(info);
+    }));
+    let mut terminal = start();
     let result = loop {
         if let Err(err) = terminal.draw(|frame| app.draw(frame)) {
             break Err(err.into());
         }
-        let key_event = match event::read() {
-            Ok(Event::Key(event)) if event.kind == KeyEventKind::Press => event,
-            Ok(_) => continue,
+        let flow = loop {
+            match event::read() {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => break Ok(app.key(key)),
+                // Every move of the mouse is an event too, and none of them changes the screen.
+                Ok(Event::Mouse(mouse)) if !is_move(mouse.kind) => break Ok(app.mouse(mouse)),
+                Ok(Event::Resize(..)) => break Ok(Flow::Stay),
+                Ok(_) => {}
+                Err(err) => break Err(err),
+            }
+        };
+        let flow = match flow {
+            Ok(flow) => flow,
             Err(err) => break Err(err.into()),
         };
-        match app.key(key_event) {
+        match flow {
             Flow::Stay => {}
             Flow::Quit => break Ok(()),
             Flow::Sign => {
                 // ssh-keygen may need to ask for a passphrase or a touch.
-                ratatui::restore();
+                stop();
                 let signed = sign(&app, key.as_deref());
                 let message = match signed {
                     Ok(count) => match open(Repo { root: root.clone() }) {
                         Ok((fresh, _)) => {
-                            app = fresh;
+                            let old = std::mem::replace(&mut app, fresh);
+                            app.resume(old);
                             let files = if count == 1 { "file" } else { "files" };
                             let text = format!(
                                 "Signed {count} {files}. Commit .countersign/ to share it."
@@ -784,12 +1174,31 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                     Err(err) => (RED, format!("{err:#}")),
                 };
                 app.message = Some(message);
-                terminal = ratatui::init();
+                terminal = start();
             }
         }
     };
-    ratatui::restore();
+    stop();
     result
+}
+
+fn is_move(kind: MouseEventKind) -> bool {
+    matches!(
+        kind,
+        MouseEventKind::Moved | MouseEventKind::Drag(_) | MouseEventKind::Up(_)
+    )
+}
+
+fn start() -> ratatui::DefaultTerminal {
+    let terminal = ratatui::init();
+    // Everything works from the keyboard as well, so a terminal without a mouse is no error.
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    terminal
+}
+
+fn stop() {
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
 }
 
 fn sign(app: &App, key: Option<&Path>) -> Result<usize> {

@@ -85,7 +85,8 @@ impl Preview {
         }
     }
 
-    pub fn load(repo: &Repo, file: &File) -> Self {
+    /// What changed in `file` since its last audit, or all of it when there was none or for `whole`.
+    pub fn load(repo: &Repo, file: &File, whole_file: bool) -> Self {
         let path = &file.entry.path;
         if file.gone {
             return Self::removed(repo, file);
@@ -123,17 +124,17 @@ impl Preview {
         }
         let new = visible(&new);
         let (title, lines) = match old {
-            Some(old) => {
+            Some(old) if !whole_file => {
                 let old = visible(&old);
                 (
                     format!("{name}{mode}  since last audit"),
                     diff(path, &old, &new),
                 )
             }
-            None if new.is_empty() => {
+            _ if new.is_empty() => {
                 return Self::note(format!("{name}{mode}"), "This file is empty.");
             }
-            None => (format!("{name}{mode}"), whole(path, &new)),
+            _ => (format!("{name}{mode}"), whole(path, &new)),
         };
         Self {
             title,

@@ -35,8 +35,11 @@ countersign check                                          # the release gate
 ```
 
 `countersign` opens the files of `origin/master` in a tree, with the diff since your last audit beside
-it. Fetch first. Press `n` for the next file waiting, `a` once you have read it, `s` to sign everything
-you marked, and `?` for the rest. Then commit `.countersign/`.
+it. Fetch first. Press `n` for the next file waiting, `enter` to open it, `a` once you have read it, `s` to
+sign everything you marked, and `?` for the rest. The mouse works too. Then commit `.countersign/`.
+
+No time to audit something that must ship? Press `w` to **waive** it: you sign that this exact version may
+go out unread, and why. It still counts as unread, so its next review starts from your last audit.
 
 Found a flaw in something you audited? Press `x` on the file to withdraw its last audit and say why.
 Do it before you sign the fix, or together with it: `x` always means the last audited version.
