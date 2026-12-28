@@ -1454,7 +1454,11 @@ fn screen(app: &mut App) -> String {
 }
 
 fn screen_at(app: &mut App, width: u16) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+    screen_of(app, width, 24)
+}
+
+fn screen_of(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();
     terminal.backend().to_string()
 }
@@ -2057,6 +2061,62 @@ fn the_status_line_spells_out_a_reason_and_a_signer() {
     repo.commit("delete");
     sign(Kind::Waive);
     shows(&[" removal waived by ", by, &format!(": {SHOWN}")]);
+}
+
+#[test]
+fn a_status_line_too_long_for_its_rows_says_that_it_is_cut() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { fixed() }\n");
+    repo.commit("fix");
+    // Every row of a screen 110 columns wide.
+    let drawn = |reason: &str, height: u16| -> Vec<String> {
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        press(&mut app, &format!("w{reason}\n"));
+        let said = screen_of(&mut app, 110, height);
+        let rows = said.lines().map(|row| row.trim_matches('"').trim_end());
+        rows.map(str::to_owned).collect()
+    };
+    // The rows between the preview and the keys.
+    let status = |reason: &str, height: u16| {
+        let mut rows = drawn(reason, height);
+        assert!(rows.pop().unwrap().contains("s sign 1 marked"), "{rows:?}");
+        let start = rows
+            .iter()
+            .position(|row| row.starts_with(" marked as waived"));
+        rows.split_off(start.unwrap())
+    };
+    let start = " marked as waived, not signed yet: ";
+    let fits = 4 * 110 - 3 - start.len();
+
+    let whole = status(&format!("{}END", "x".repeat(fits - 3)), 24);
+    assert_eq!(whole.len(), 4);
+    assert!(whole[3].ends_with("xEND"), "{whole:?}");
+    assert!(!whole.concat().contains('…'), "{whole:?}");
+
+    let long = format!("{}END", "x".repeat(fits - 2));
+    let cut = status(&long, 24);
+    assert_eq!(cut[..2], whole[..2]);
+    assert_eq!(cut[2..], ["…", " D"]);
+
+    // A `…` of the reason's own, alone in its row, does not look like the mark.
+    let own = status(&format!("{}…", "x".repeat(fits - 109)), 24);
+    assert_eq!(own[3], " …");
+
+    // A screen too low for four rows cuts more, and still says so.
+    assert_eq!(status(&long, 5), [&whole[0], "…", " D"]);
+    assert_eq!(status(&long, 4), [&whole[0], "…"]);
+
+    // With one row for it, or none, the mark is all that is left. The rest of its row may hold what
+    // the list of files drew there.
+    for height in [3, 2] {
+        let rows = drawn(&long, height);
+        let [.., last, keys] = &rows[..] else {
+            panic!("{rows:?}")
+        };
+        assert!(last.starts_with('…'), "{rows:?}");
+        assert!(keys.contains("s sign 1 marked"), "{rows:?}");
+        assert!(!rows.concat().contains("xxx"), "{rows:?}");
+    }
 }
 
 #[test]

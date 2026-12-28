@@ -630,7 +630,9 @@ impl App {
 
     pub fn draw(&mut self, frame: &mut Frame) {
         let mut status = wrap(&self.status(), 1, frame.area().width);
-        status.truncate(4);
+        // The header and the keys take a row each. Rows of text start with a space, so none of them
+        // can pass for the `…`.
+        cut(&mut status, frame.area().height.saturating_sub(2).min(4));
         let [header, body, about, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
@@ -1039,11 +1041,20 @@ fn title_rows(title: &str, area: Rect) -> Vec<Line<'static>> {
         return Vec::new();
     }
     let mut rows = wrap(&Line::from(title), 0, width);
-    let most = usize::from(area.height.saturating_sub(2) / 2).max(3);
-    if rows.len() > most {
-        rows.splice(most - 2..rows.len() - 1, [Line::from("…".fg(MUTED))]);
-    }
+    cut(&mut rows, (area.height.saturating_sub(2) / 2).max(3));
     rows
+}
+
+/// Leave at most `most` rows, and one at least. A row of `…` stands for the ones taken out.
+///
+/// The last row stays where there is room for one on each side of the `…`.
+fn cut(rows: &mut Vec<Line<'_>>, most: u16) {
+    let most = usize::from(most).max(1);
+    if rows.len() > most {
+        let after = usize::from(most > 2);
+        let taken = most - 1 - after..rows.len() - after;
+        rows.splice(taken, [Line::from("…".fg(MUTED))]);
+    }
 }
 
 fn pane(title: String, color: Color) -> Block<'static> {
