@@ -30,6 +30,8 @@ pub(super) struct Pick {
     places: Vec<Place>,
     /// The name they are about, to be marked in the place that is chosen.
     name: String,
+    /// The notes they are, when they are notes.
+    pub(super) notes: Vec<Note>,
     list: List,
     area: Rect,
 }
@@ -212,11 +214,12 @@ impl App {
         around.find_map(|name| name.within.clone())
     }
 
-    fn pick(&mut self, title: String, name: String, places: Vec<Place>, at: usize) {
+    pub(super) fn pick(&mut self, title: String, name: String, places: Vec<Place>, at: usize) {
         self.mode = Mode::Pick(Pick {
             title,
             places,
             name,
+            notes: Vec::new(),
             list: List::at(at),
             area: Rect::default(),
         });
@@ -231,6 +234,16 @@ impl App {
                 }
             }
             KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Left => {}
+            KeyCode::Char('d') if pick.list.at < pick.notes.len() => {
+                let gone = pick.notes.swap_remove(pick.list.at);
+                self.change_notes(|notes| notes.retain(|note| *note != gone));
+                if self.message.is_none() && !self.notes.is_empty() {
+                    self.list_notes();
+                    if let Mode::Pick(now) = &mut self.mode {
+                        now.list.at = pick.list.at;
+                    }
+                }
+            }
             _ => {
                 pick.list.key(key, pick.places.len());
                 self.mode = Mode::Pick(pick);
@@ -255,6 +268,9 @@ impl App {
     fn jump_to(&mut self, place: &Place, name: &str) {
         if let Some(node) = self.files.get(&place.path).copied() {
             self.jump(node, place.line, name);
+        } else {
+            let text = format!("{} is not in this commit.", visible_path(&place.path));
+            self.message = Some((AMBER, text));
         }
     }
 

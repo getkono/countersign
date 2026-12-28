@@ -24,21 +24,24 @@ use crate::code::Name;
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
 use crate::git::{Checkout, Repo};
 use crate::list::List;
+use crate::notes::{self, Note};
 use crate::preview::{Preview, compared, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind};
 use crate::text::Text;
 
 mod names;
+mod note;
 mod outline;
 
 use names::{Left, Names, Pick};
+use note::Draft;
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
 pub const GREEN: Color = Color::Rgb(166, 209, 137);
 pub const RED: Color = Color::Rgb(243, 139, 168);
 pub const MUTED: Color = Color::Rgb(127, 132, 156);
 pub const AMBER: Color = Color::Rgb(249, 226, 175);
-const PEACH: Color = Color::Rgb(250, 179, 135);
+pub const PEACH: Color = Color::Rgb(250, 179, 135);
 pub const SELECTED: Color = Color::Rgb(49, 50, 68);
 
 /// Rows a turn of the wheel moves by.
@@ -54,6 +57,7 @@ n N            next, previous file to review
 g G            first, last
 E C            open, close all folders
 r              read the checkout again
+M              all notes
 pgup pgdn      scroll the file beside the tree
 
 # Mouse
@@ -76,6 +80,7 @@ u              list where it is used
 ctrl-o         back to before the jump
                (or backspace)
 o              the outline: choose, enter to go there
+m              write a note on this line
 ← h  esc       back to the files";
 
 const MEANINGS: &str = "\
@@ -144,6 +149,7 @@ enum Mode {
     Reason(Kind, String),
     /// Places to go to.
     Pick(Pick),
+    Note(Draft),
     Leave,
 }
 
@@ -171,6 +177,7 @@ pub struct App {
     names: Names,
     /// Where every jump was made, the last one last.
     left: Vec<Left>,
+    notes: Vec<Note>,
     selected: usize,
     top: usize,
     marks: BTreeMap<usize, Mark>,
@@ -218,6 +225,7 @@ impl App {
             files,
             names: Names::default(),
             left: Vec::new(),
+            notes: Vec::new(),
             selected: 0,
             top: 0,
             marks: BTreeMap::new(),
@@ -236,6 +244,10 @@ impl App {
             outline_area: Rect::default(),
             buttons: Vec::new(),
         };
+        match notes::load(&app.repo) {
+            Ok(notes) => app.notes = notes,
+            Err(err) => app.message = Some((RED, format!("{err:#}"))),
+        }
         app.seek(true, true);
         app
     }
@@ -477,6 +489,10 @@ impl App {
                 self.pick_key(pick, key.code);
                 return Flow::Stay;
             }
+            Mode::Note(draft) => {
+                self.note_key(draft, key.code, ctrl);
+                return Flow::Stay;
+            }
             Mode::Leave => {
                 return if key.code == KeyCode::Char('y') {
                     Flow::Quit
@@ -531,6 +547,7 @@ impl App {
             KeyCode::Char('K') => self.scroll(-1),
             KeyCode::Char('f') => self.toggle_whole(),
             KeyCode::Char('n') => self.seek(true, false),
+            KeyCode::Char('M') => self.list_notes(),
             KeyCode::Char('N') => self.seek(false, false),
             KeyCode::Char('E') => self.nodes.iter_mut().for_each(|node| node.open = true),
             KeyCode::Char('C') => {
@@ -621,6 +638,7 @@ impl App {
         match key {
             _ if ctrl => return false,
             KeyCode::Char('o') => self.open_outline(),
+            KeyCode::Char('m') => self.write_note(),
             KeyCode::Char('u') => self.list_uses(),
             KeyCode::Tab => self.next_name(true),
             KeyCode::BackTab => self.next_name(false),
@@ -761,7 +779,7 @@ impl App {
                 return Flow::Stay;
             }
             // Only the keyboard answers these, so a stray click cannot lose what was typed or marked.
-            Mode::Reason(..) | Mode::Leave => return Flow::Stay,
+            Mode::Reason(..) | Mode::Note(_) | Mode::Leave => return Flow::Stay,
         }
         if self.outline_mouse(at, by) {
             return Flow::Stay;
@@ -862,6 +880,7 @@ impl App {
             Mode::Help(_) => self.draw_help(frame),
             Mode::Reason(kind, reason) => draw_reason(frame, *kind, reason),
             Mode::Pick(_) => self.draw_pick(frame),
+            Mode::Note(draft) => Self::draw_note(frame, draft),
             Mode::Browse | Mode::Leave => {}
         }
     }
@@ -1047,6 +1066,7 @@ impl App {
                 text.fold(true);
             }
             self.previews.insert(self.selected, preview);
+            self.show_notes(self.selected);
         }
     }
 
@@ -1168,7 +1188,7 @@ impl App {
     /// The keys that do something now. They can be clicked too.
     fn draw_keys(&mut self, frame: &mut Frame, area: Rect) {
         match self.mode {
-            Mode::Reason(..) => {
+            Mode::Reason(..) | Mode::Note(_) => {
                 frame.render_widget(" enter to confirm, esc to cancel".fg(MUTED), area);
                 return;
             }
@@ -1235,6 +1255,9 @@ impl App {
             let does = if self.folded { "unfold" } else { "fold" };
             button(KeyCode::Char('z'), "z", does, MUTED);
         }
+        if self.reading {
+            button(KeyCode::Char('m'), "m", "note", MUTED);
+        }
         if self.reading && outline {
             button(KeyCode::Char('o'), "o", "outline", MUTED);
         }
@@ -1265,13 +1288,25 @@ fn draw_reason(frame: &mut Frame, kind: Kind, reason: &str) {
         Kind::Withdraw => (" Withdraw the last audit ", RED, WITHDRAWING),
         _ => (" Waive this version ", PEACH, WAIVING),
     };
-    // Spaces at the end are not signed, and there is one after every word while it is being typed.
-    let typed = reason.trim_end_matches(' ');
-    let shown = visible_line(typed) + &reason[typed.len()..];
+    draw_question(frame, title.to_owned(), color, about, "Why? ", reason);
+}
+
+/// A box with a text about a question, and the answer typed so far.
+fn draw_question(
+    frame: &mut Frame,
+    title: String,
+    color: Color,
+    about: &str,
+    ask: &'static str,
+    answer: &str,
+) {
+    // Spaces at the end are not kept, and there is one after every word while it is being typed.
+    let typed = answer.trim_end_matches(' ');
+    let shown = visible_line(typed) + &answer[typed.len()..];
     let mut text: Vec<Line> = about.lines().map(|line| line.fg(MUTED).into()).collect();
     text.push(Line::default());
     text.push(Line::from(vec![
-        "Why? ".fg(color),
+        ask.fg(color),
         shown.into(),
         "▏".fg(ACCENT),
     ]));
@@ -1283,8 +1318,8 @@ fn draw_reason(frame: &mut Frame, kind: Kind, reason: &str) {
         .area()
         .centered(Constraint::Length(width), Constraint::Length(rows + 2));
     frame.render_widget(Clear, area);
-    let block = pane(title.to_owned(), color).padding(Padding::horizontal(1));
-    // A long reason keeps its end in view, where it is being typed.
+    let block = pane(title, color).padding(Padding::horizontal(1));
+    // A long answer keeps its end in view, where it is being typed.
     let over = rows.saturating_sub(area.height.saturating_sub(2));
     frame.render_widget(Paragraph::new(text).scroll((over, 0)).block(block), area);
 }

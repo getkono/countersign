@@ -7,7 +7,7 @@ use countersign::audit::{self, Report, State, read};
 use countersign::config::{CONFIG, Config, SIGNERS, STARTER, Tier};
 use countersign::git::Repo;
 use countersign::preview::{visible_line, visible_path};
-use countersign::{record, tui};
+use countersign::{notes, record, tui};
 
 /// Signed human audits of source files. With no command, opens the review.
 #[derive(Parser)]
@@ -35,6 +35,8 @@ enum Command {
     },
     /// Say which audited files the last commit changed. For a post-commit hook; never fails
     Notice,
+    /// Print the notes written on lines in the review, each with its place, for an agent to work through
+    Notes,
     /// Write a starter config and list your key as a signer
     Init {
         /// The key you will sign with, public or private half
@@ -76,6 +78,7 @@ fn run(cli: Cli) -> Result<bool> {
             Ok(report || !found.blocked())
         }
         Some(Command::Notice) => notice(&repo).map(|()| true),
+        Some(Command::Notes) => notes::print(&repo).map(|()| true),
         Some(Command::Init { key, user }) => init(&repo, &key, &user).map(|()| true),
     }
 }

@@ -2710,3 +2710,79 @@ fn a_name_lists_where_it_is_used() {
         "{said}"
     );
 }
+
+#[test]
+fn a_note_stays_with_its_line_until_it_is_deleted() {
+    both(|repo| {
+        repo.write("a/one.rs", "fn one() {\n    slow();\n}\n");
+        repo.commit("slow");
+        assert_eq!(repo.cli(&["notes"]), (0, "No notes.\n".to_owned()));
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        press(&mut app, "nnn\n");
+        screen(&mut app);
+        press(&mut app, "jmqui\u{200b}cker?\n");
+        let said = screen(&mut app);
+        assert!(said.contains("✎ qui⟨U+200B⟩cker?"), "{said}");
+        let printed = "a/one.rs:2\n  code: slow();\n  note: qui⟨U+200B⟩cker?\n\n";
+        assert_eq!(repo.cli(&["notes"]), (0, printed.to_owned()));
+        // It is nothing to commit.
+        assert!(repo.repo().checkout("HEAD").unwrap().uncommitted.is_empty());
+
+        // It moves with its line, and says so when that is gone.
+        repo.write("a/one.rs", "// New.\nfn one() {\n    slow();\n}\n");
+        assert!(repo.cli(&["notes"]).1.starts_with("a/one.rs:3\n"));
+        repo.write("a/one.rs", "// New.\nfn one() {\n    fast();\n}\n");
+        let said = repo.cli(&["notes"]).1;
+        assert!(said.starts_with("a/one.rs:2  (this line has changed since)\n"));
+        repo.commit("fast");
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        press(&mut app, "g");
+        press(&mut app, "M");
+        let said = screen(&mut app);
+        assert!(
+            said.contains("1 notes") && said.contains("a/one.rs:2"),
+            "{said}"
+        );
+        press(&mut app, "\n");
+        let said = screen(&mut app);
+        assert!(said.contains("(the line has changed since)"), "{said}");
+
+        press(&mut app, "Md");
+        let said = screen(&mut app);
+        assert!(!said.contains('✎') && said.contains("fast()"), "{said}");
+        assert_eq!(repo.cli(&["notes"]), (0, "No notes.\n".to_owned()));
+    });
+}
+
+#[test]
+fn notes_that_cannot_be_read_are_not_overwritten() {
+    let repo = Fixture::new("sha256");
+    let file = repo.root().join(".git/countersign/notes.toml");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "note = 1\n").unwrap();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn\n");
+    screen(&mut app);
+    press(&mut app, "mlost?\n");
+    let said = screen(&mut app);
+    assert!(said.contains("invalid notes in"), "{said}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "note = 1\n");
+    assert_eq!(repo.cli(&["notes"]).0, 2);
+}
+
+#[test]
+fn a_note_is_changed_or_emptied_where_it_is() {
+    let repo = Fixture::new("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn\n");
+    screen(&mut app);
+    press(&mut app, "mab\n");
+    press(&mut app, "mc\n");
+    assert!(repo.cli(&["notes"]).1.contains("note: abc\n"));
+    press(&mut app, "m");
+    for _ in 0..3 {
+        app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    press(&mut app, "\n");
+    assert_eq!(repo.cli(&["notes"]).1, "No notes.\n");
+}

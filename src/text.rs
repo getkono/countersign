@@ -10,8 +10,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
 use crate::code::words;
-use crate::preview::{GAP, in_word, original, shown_at, wrap};
-use crate::tui::{ACCENT, AMBER, SELECTED};
+use crate::notes::Note;
+use crate::preview::{GAP, in_word, original, shown_at, visible_line, wrap};
+use crate::tui::{ACCENT, AMBER, PEACH, SELECTED};
 
 /// One line of a file or a diff, as the screen has it.
 pub struct Shown {
@@ -97,8 +98,17 @@ struct Row {
     shown: Line<'static>,
     /// The line it is from, or the first one it stands for.
     from: usize,
-    /// Whether it stands for lines that are folded away.
-    fold: bool,
+    kind: RowKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    /// Part of the line itself.
+    Line,
+    /// Stands for lines that are folded away.
+    Fold,
+    /// A note on the line.
+    Note,
 }
 
 /// Lines that can be hidden together, by index.
@@ -118,6 +128,8 @@ fn aside(mark: char, text: String, column: usize, color: Color) -> Line<'static>
 pub struct Text {
     lines: Vec<Shown>,
     folds: Vec<Fold>,
+    /// Each with its line, and whether that says what it did when the note was made.
+    notes: Vec<(usize, bool, Note)>,
     rows: Vec<Row>,
     /// Whether the rows have to be made again although the width is the same.
     stale: bool,
@@ -140,6 +152,7 @@ impl Text {
         Self {
             lines,
             folds: Vec::new(),
+            notes: Vec::new(),
             rows: Vec::new(),
             stale: false,
             width: 0,
@@ -179,7 +192,10 @@ impl Text {
 
     /// Open the fold the reader is at. Says whether there is one.
     pub fn unfold(&mut self) -> bool {
-        let folded = self.rows.get(self.cursor).is_some_and(|row| row.fold);
+        let folded = self
+            .rows
+            .get(self.cursor)
+            .is_some_and(|row| row.kind == RowKind::Fold);
         folded && self.open(self.at())
     }
 
@@ -190,6 +206,42 @@ impl Text {
         let found = fold.map(|fold| fold.closed = false).is_some();
         self.stale |= found;
         found
+    }
+
+    /// Show `notes`, all of this file, on their lines.
+    pub fn set_notes(&mut self, notes: Vec<Note>) {
+        self.stale |= !(notes.is_empty() && self.notes.is_empty());
+        if notes.is_empty() || self.lines.is_empty() {
+            self.notes.clear();
+            return;
+        }
+        // Lines that were taken out have no number, so the others are in order.
+        let there = self.lines.iter().enumerate();
+        let there = there.filter(|(_, line)| line.number.is_some());
+        let (at, said): (Vec<usize>, Vec<String>) =
+            there.map(|(index, line)| (index, line.said().0)).unzip();
+        let last = self.lines.len() - 1;
+        let place = |note: Note| {
+            let now = note.find(&said);
+            let line = at.get(now.unwrap_or(note.line) - 1).copied();
+            (line.unwrap_or(last), now.is_some(), note)
+        };
+        self.notes = notes.into_iter().map(place).collect();
+        self.notes.sort_by_key(|(line, ..)| *line);
+    }
+
+    /// The first note on the line the reader is at.
+    pub fn note_here(&self) -> Option<&Note> {
+        let at = self.at();
+        let mut notes = self.notes.iter();
+        notes.find(|(line, ..)| *line == at).map(|(.., note)| note)
+    }
+
+    /// The number of the line the reader is at, and what it says, unless it is folded or taken out.
+    pub fn here(&self) -> Option<(usize, String)> {
+        let folded = self.rows.get(self.cursor)?.kind == RowKind::Fold;
+        let line = self.lines.get(self.at()).filter(|_| !folded)?;
+        Some((line.number?, line.said().0))
     }
 
     pub fn has_folds(&self) -> bool {
@@ -220,21 +272,33 @@ impl Text {
         while let Some(line) = self.lines.get(from) {
             let mut closed = self.folds.iter().filter(|fold| fold.closed);
             let fold = closed.find(|fold| fold.first == from);
-            let row = |shown| Row {
-                shown,
-                from,
-                fold: fold.is_some(),
-            };
+            let row = |kind| move |shown| Row { shown, from, kind };
             let Some(Fold { first, last, .. }) = fold else {
-                self.rows
-                    .extend(line.rows(width, None).into_iter().map(row));
+                let rows = line.rows(width, None).into_iter();
+                self.rows.extend(rows.map(row(RowKind::Line)));
+                for (_, same, note) in self.notes.iter().filter(|(line, ..)| *line == from) {
+                    let mut text = visible_line(&note.text);
+                    if !same {
+                        text = format!("(the line has changed since) {text}");
+                    }
+                    let note = aside('✎', text, line.text, PEACH);
+                    let rows = wrap(&note, line.text, width).into_iter();
+                    self.rows.extend(rows.map(row(RowKind::Note)));
+                }
                 from += 1;
                 continue;
             };
-            let text = format!("{} lines folded, enter opens them", last - first + 1);
+            let mut text = format!("{} lines folded, enter opens them", last - first + 1);
+            let notes = self.notes.iter();
+            let notes = notes.filter(|(line, ..)| (*first..=*last).contains(line));
+            match notes.count() {
+                0 => {}
+                1 => text += ", with 1 note",
+                count => text += &format!(", with {count} notes"),
+            }
             let line = aside('⋯', text, line.text, AMBER);
             let rows = wrap(&line, self.lines[from].text, width);
-            self.rows.extend(rows.into_iter().map(row));
+            self.rows.extend(rows.into_iter().map(row(RowKind::Fold)));
             from = last + 1;
         }
         self.top = self.row(top);
@@ -363,7 +427,9 @@ impl Text {
             while let Some(row) = self.rows.get(self.cursor) {
                 before += self.said(row, self.cursor > self.row(line)).len();
                 let more = self.rows.get(self.cursor + 1);
-                if before > to || more.is_none_or(|row| row.from != line) {
+                if before > to
+                    || more.is_none_or(|row| row.from != line || row.kind != RowKind::Line)
+                {
                     break;
                 }
                 self.cursor += 1;
@@ -420,7 +486,11 @@ impl Text {
     pub fn point(&mut self, row: usize, column: usize, is_path: impl Fn(&str) -> bool) -> bool {
         let old = self.picked().and(self.chosen.take());
         self.cursor = (self.top + row).min(self.rows.len().saturating_sub(1));
-        let Some(row) = self.rows.get(self.cursor).filter(|row| !row.fold) else {
+        let Some(row) = self
+            .rows
+            .get(self.cursor)
+            .filter(|row| row.kind == RowKind::Line)
+        else {
             return false;
         };
         let line = row.from;
