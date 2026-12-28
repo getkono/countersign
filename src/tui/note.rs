@@ -101,7 +101,10 @@ impl App {
             self.message = Some((MUTED, text.to_owned()));
             return;
         }
-        let title = format!(" {} notes: enter to go there, d to delete ", placed.len());
+        let title = format!(
+            " {}: enter to go there, d to delete ",
+            count(placed.len(), "note")
+        );
         let places = placed.iter().map(|(note, now)| Place {
             path: note.path.clone(),
             line: now.unwrap_or(note.line),

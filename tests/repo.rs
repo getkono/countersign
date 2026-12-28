@@ -2740,7 +2740,7 @@ fn a_note_stays_with_its_line_until_it_is_deleted() {
         press(&mut app, "M");
         let said = screen(&mut app);
         assert!(
-            said.contains("1 notes") && said.contains("a/one.rs:2"),
+            said.contains("1 note:") && said.contains("a/one.rs:2"),
             "{said}"
         );
         press(&mut app, "\n");
@@ -2785,4 +2785,52 @@ fn a_note_is_changed_or_emptied_where_it_is() {
     }
     press(&mut app, "\n");
     assert_eq!(repo.cli(&["notes"]).1, "No notes.\n");
+}
+
+#[test]
+fn the_editor_opens_what_is_checked_out() {
+    let repo = Fixture::new("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn");
+    assert_eq!(press(&mut app, "e"), Flow::Stay);
+    assert!(screen(&mut app).contains("the review of another revision"));
+    let mut app = checkout(&repo);
+    press(&mut app, "g");
+    assert_eq!(press(&mut app, "e"), Flow::Stay);
+    press(&mut app, "nnnn");
+    assert_eq!(press(&mut app, "e"), Flow::Edit);
+    press(&mut app, "\n");
+    assert_eq!(press(&mut app, "e"), Flow::Edit);
+    fs::remove_file(repo.root().join("a/one.rs")).unwrap();
+    assert_eq!(press(&mut app, "e"), Flow::Stay);
+    assert!(screen(&mut app).contains("not in the checkout"));
+}
+
+#[test]
+fn a_file_edited_in_the_review_is_read_again_at_the_same_line() {
+    let repo = long();
+    let mut app = checkout(&repo);
+    press(&mut app, "\n");
+    screen(&mut app);
+    for _ in 0..90 {
+        press(&mut app, "j");
+    }
+    let before = find(&screen(&mut app), "// line 91.");
+    let text = fs::read_to_string(repo.root().join("a/f40.rs")).unwrap();
+    repo.write("a/f40.rs", &text.replace("line 91.", "line 91, fixed."));
+    let old = std::mem::replace(&mut app, checkout(&repo));
+    app.resume(old);
+    let said = screen(&mut app);
+    assert!(said.contains(" a/f40.rs  not committed"), "{said}");
+    assert_eq!(find(&said, "// line 91, fixed.").0, before.0, "{said}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stray_path_that_is_not_utf8_does_not_stop_the_review() {
+    use std::os::unix::ffi::OsStrExt;
+    let repo = Fixture::new("sha256");
+    let name = std::ffi::OsStr::from_bytes(b"a/\xff.rs");
+    fs::write(repo.root().join(name), "").unwrap();
+    assert_eq!(repo.repo().checkout("HEAD").unwrap().uncommitted.len(), 1);
 }

@@ -173,7 +173,7 @@ impl App {
                     self.jump_to(&place, &name);
                 }
             }
-            count => self.pick(format!(" {shown}: {count} definitions "), name, places, 0),
+            many => self.pick(format!(" {shown}: {many} definitions "), name, places, 0),
         }
     }
 
@@ -189,13 +189,16 @@ impl App {
         let places = index.used(&name);
         let files: BTreeSet<&str> = places.iter().map(|place| &place.path[..]).collect();
         let mut title = format!(
-            " {}: on {} lines of {} files ",
+            " {}: on {} of {} ",
             visible_line(&name),
-            places.len(),
-            files.len()
+            count(places.len(), "line"),
+            count(files.len(), "file")
         );
         if index.skipped > 0 {
-            title += &format!("({} files over 1 MiB not searched) ", index.skipped);
+            title += &format!(
+                "({} over 1 MiB not searched) ",
+                count(index.skipped, "file")
+            );
         }
         let here = &self.nodes[self.selected].path;
         let line = self.previews.get(&self.selected);

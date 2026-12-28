@@ -119,7 +119,7 @@ impl Repo {
     ///
     /// The control files are left out: they are always read from the working tree.
     pub fn checkout(&self, base: &str) -> Result<Checkout> {
-        let out = text(self.run(&[
+        let out = self.run(&[
             // Refreshing the index would lock it, and an agent may be committing.
             "--no-optional-locks",
             "status",
@@ -128,7 +128,9 @@ impl Repo {
             "--no-renames",
             "--untracked-files=all",
             "--ignore-submodules=dirty",
-        ])?)?;
+        ])?;
+        // A path that is not UTF-8 cannot be one of the reviewed files. It still counts.
+        let out = String::from_utf8_lossy(&out);
         let uncommitted = out
             .split_terminator('\0')
             .filter_map(|line| line.get(3..))

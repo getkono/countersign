@@ -22,13 +22,14 @@ use ratatui::widgets::{
 use crate::audit::{self, File, Report, State};
 use crate::code::Name;
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
-use crate::git::{Checkout, Repo};
+use crate::git::{Checkout, Repo, SUBMODULE};
 use crate::list::List;
 use crate::notes::{self, Note};
 use crate::preview::{Preview, compared, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind};
 use crate::text::Text;
 
+mod editor;
 mod names;
 mod note;
 mod outline;
@@ -57,6 +58,7 @@ n N            next, previous file to review
 g G            first, last
 E C            open, close all folders
 r              read the checkout again
+e              edit the file, then read it again
 M              all notes
 pgup pgdn      scroll the file beside the tree
 
@@ -81,6 +83,7 @@ ctrl-o         back to before the jump
                (or backspace)
 o              the outline: choose, enter to go there
 m              write a note on this line
+e              open your editor at this line
 ← h  esc       back to the files";
 
 const MEANINGS: &str = "\
@@ -160,6 +163,8 @@ pub enum Flow {
     Sign,
     /// Read the repository again.
     Reload,
+    /// Open the selected file in an editor, then read the repository again.
+    Edit,
 }
 
 pub struct App {
@@ -167,6 +172,8 @@ pub struct App {
     title: String,
     /// What to say about the checkout beside the title.
     behind: Option<String>,
+    /// Whether this is the review of what is checked out.
+    is_checkout: bool,
     /// Paths that the working tree has otherwise than the commit under review. They are shown as they
     /// are there, and cannot be signed.
     uncommitted: BTreeSet<String>,
@@ -219,6 +226,7 @@ impl App {
             repo,
             title,
             behind: None,
+            is_checkout: false,
             uncommitted: BTreeSet::new(),
             report,
             nodes,
@@ -261,6 +269,7 @@ impl App {
             None => Some(format!("cannot compare with {base}")),
         };
         self.uncommitted = checkout.uncommitted;
+        self.is_checkout = true;
         self
     }
 
@@ -272,6 +281,7 @@ impl App {
     /// changed since. Returns how many marks no longer fit.
     pub fn resume(&mut self, mut old: Self) -> usize {
         let marked = old.marked();
+        let place = old.place();
         self.folded = old.folded;
         self.left = std::mem::take(&mut old.left);
         self.keep_names(&mut old);
@@ -311,16 +321,17 @@ impl App {
             }
             if let Some(preview) = old.previews.remove(&from).filter(|_| same) {
                 self.previews.insert(to, preview);
-                if old.whole.contains(&from) {
-                    self.whole.insert(to);
-                }
+                self.show_notes(to);
+            }
+            if old.whole.contains(&from) {
+                self.whole.insert(to);
             }
         }
         (self.top, self.follow) = (old.top, false);
         // A file that changed is read again, from about where the reader was.
         if !self.previews.contains_key(&self.selected)
             && self.nodes[self.selected].path == old.nodes[old.selected].path
-            && let Some((number, above)) = old.place()
+            && let Some((number, above)) = place
         {
             self.go_to(number, Some(above));
         }
@@ -615,6 +626,7 @@ impl App {
             }
             KeyCode::Char('s') => return Flow::Sign,
             KeyCode::Char('r') => return Flow::Reload,
+            KeyCode::Char('e') if self.editing().is_some() => return Flow::Edit,
             _ => {}
         }
         Flow::Stay
@@ -1359,6 +1371,12 @@ fn cut_to(line: Line<'_>, width: u16) -> Line<'_> {
     cut
 }
 
+/// How many of `what` there are, in words.
+fn count(number: usize, what: &str) -> String {
+    let plural = if number == 1 { "" } else { "s" };
+    format!("{number} {what}{plural}")
+}
+
 fn pane(title: String, color: Color) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
@@ -1453,6 +1471,22 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
         })
     };
     let root = repo.root.clone();
+    let reload = |app: &mut App| match open(Repo { root: root.clone() }) {
+        Ok(fresh) => {
+            let old = std::mem::replace(app, fresh);
+            match app.resume(old) {
+                0 => (GREEN, "Read the checkout again.".to_owned()),
+                lost => {
+                    let lost = count(lost, "file");
+                    let text =
+                        format!("Read the checkout again. {lost} changed and lost the mark.");
+                    (AMBER, text)
+                }
+            }
+        }
+        // Go on with what was read before, marks included.
+        Err(err) => (RED, format!("{err:#}")),
+    };
     let mut app = open(repo)?;
     app.read_names();
     let hook = std::panic::take_hook();
@@ -1482,19 +1516,20 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
         match flow {
             Flow::Stay => {}
             Flow::Quit => break Ok(()),
-            Flow::Reload => {
-                app.message = Some(match open(Repo { root: root.clone() }) {
-                    Ok(fresh) => {
-                        let old = std::mem::replace(&mut app, fresh);
-                        match app.resume(old) {
-                            0 => (GREEN, "Read the checkout again.".to_owned()),
-                            lost => (
-                                AMBER,
-                                format!("Read the checkout again. {lost} marked changed since."),
-                            ),
-                        }
-                    }
-                    // Go on with what was read before, marks included.
+            Flow::Reload => app.message = Some(reload(&mut app)),
+            Flow::Edit => {
+                let Some((file, line)) = app.editing() else {
+                    continue;
+                };
+                let done = editor::editor().and_then(|editor| {
+                    stop();
+                    let done = editor::edit(&editor, &file, line);
+                    terminal = start();
+                    done
+                });
+                let read = reload(&mut app);
+                app.message = Some(match done {
+                    Ok(()) => read,
                     Err(err) => (RED, format!("{err:#}")),
                 });
             }
@@ -1534,7 +1569,9 @@ fn is_move(kind: MouseEventKind) -> bool {
 }
 
 fn start() -> ratatui::DefaultTerminal {
-    let terminal = ratatui::init();
+    let mut terminal = ratatui::init();
+    // Not every terminal hands over an empty screen after another program used it.
+    let _ = terminal.clear();
     // Everything works from the keyboard as well, so a terminal without a mouse is no error.
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
     terminal
