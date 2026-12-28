@@ -36,6 +36,7 @@ pub enum State {
         base: Option<String>,
     },
     New,
+    /// Not for a person to review here.
     Outside,
 }
 
@@ -322,7 +323,7 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
                 }
             });
             let state = match entry.path.as_str() {
-                _ if tier == Tier::Outside => State::Outside,
+                _ if !tier.reviewed() => State::Outside,
                 SIGNERS => match &trust.approved {
                     Some(ok) if ok.pin.holds(&entry) => State::Audited {
                         by: ok.by.clone(),
@@ -357,7 +358,7 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
                 _ => state(Some(&entry), standing, all, &trust, &digests),
             };
             let state = match withdrawn {
-                Some(withdrawn) if tier != Tier::Outside => withdrawn,
+                Some(withdrawn) if tier.reviewed() => withdrawn,
                 _ => state,
             };
             File {
@@ -397,7 +398,7 @@ fn read_contents(
     let mut wanted = BTreeSet::new();
     let mut unread = Vec::new();
     for entry in entries {
-        if config.tier(&entry.path) == Tier::Outside {
+        if !config.tier(&entry.path).reviewed() {
             continue;
         }
         let known = history.get(entry.path.as_str());
@@ -530,7 +531,7 @@ fn gone(known: &Known, tier: Tier, trust: &Trust) -> Option<File> {
     let all = &known.said[..];
     let pin = last_there(all)?;
     let state = state(None, standing(all, true), all, trust, &Digests::new());
-    if tier == Tier::Outside || matches!(state, State::Audited { .. }) {
+    if !tier.reviewed() || matches!(state, State::Audited { .. }) {
         return None;
     }
     Some(File {

@@ -12,7 +12,9 @@ use countersign::tui::{App, Flow};
 use jiff::{SignedDuration, Timestamp};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use tempfile::TempDir;
 
 const SCOPE: &str = "base = 'HEAD'\nwarn = ['a/Cargo.toml']\n[scope.a]\npaths = ['a/**']\n";
@@ -909,6 +911,29 @@ fn outside_and_warn_files_never_block() {
 }
 
 #[test]
+fn generated_files_are_left_to_other_tools() {
+    let config = SCOPE.replacen("warn", "generated = ['a/Cargo.lock']\nwarn", 1);
+    let repo = Fixture::new("sha256");
+    repo.write(".countersign/config.toml", &config);
+    repo.write("a/Cargo.lock", "pinned\n");
+    repo.commit("lock");
+    repo.sign_all("alice");
+    assert!(!repo.report().blocked());
+    repo.write("a/Cargo.lock", "swapped\n");
+    repo.commit("update");
+    let report = repo.report();
+    assert!(!report.blocked());
+    let lock = report
+        .files
+        .iter()
+        .find(|file| file.entry.path == "a/Cargo.lock");
+    assert!(!lock.unwrap().needs_review());
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("Not covered: generated files (1)."), "{said}");
+}
+
+#[test]
 fn squashing_the_audited_commit_away_changes_nothing() {
     let repo = Fixture::new("sha256");
     repo.git(&["checkout", "-q", "-b", "lane"]);
@@ -1328,6 +1353,13 @@ fn the_tui_walks_the_waiting_files_and_shows_their_diff() {
 
     assert_eq!(press(&mut app, "s"), Flow::Stay);
     press(&mut app, "a");
+    // Marking stays on the file. Only `n` moves on.
+    let marked = screen(&mut app);
+    assert!(
+        marked.contains("marked as audited, not signed yet") && marked.contains("changed()"),
+        "{marked}"
+    );
+    press(&mut app, "n");
     let second = screen(&mut app);
     assert!(
         second.contains("marked") && second.contains("also()"),
@@ -1432,7 +1464,7 @@ fn the_tui_withdraws_the_last_audit_along_with_signing_the_fix() {
     press(&mut app, "xleaks");
     let said = screen(&mut app);
     assert!(
-        said.contains("Reason for withdrawing the last audit: leaks"),
+        said.contains("Withdraw the last audit") && said.contains("Why? leaks"),
         "{said}"
     );
     press(&mut app, "\n");
@@ -1537,12 +1569,23 @@ fn the_help_fits() {
     press(&mut app, "?");
     let said = screen(&mut app);
     for part in [
-        "withdraw the last audit",
+        "x  Withdrawn: the last audit was wrong.",
+        "w  Waived: this version may ship although nobody",
         "⊘ withdrawn",
         "outside every scope",
+        "Hold shift to select text.",
     ] {
         assert!(said.contains(part), "{part}: {said}");
     }
+    // On a small screen the rest of it is further down.
+    assert!(!screen_at(&mut app, 80).contains("outside every scope"));
+    for _ in 0..60 {
+        press(&mut app, "j");
+    }
+    let said = screen_at(&mut app, 80);
+    assert!(said.contains("outside every scope"), "{said}");
+    press(&mut app, "?");
+    assert!(!screen(&mut app).contains(" help ─"));
 }
 
 #[test]
@@ -1575,7 +1618,7 @@ fn the_first_signature_must_cover_the_signers() {
     assert_eq!(press(&mut app, "as"), Flow::Stay);
     let said = screen(&mut app);
     assert!(said.contains("no signature counts"), "{said}");
-    assert_eq!(press(&mut app, "as"), Flow::Sign);
+    assert_eq!(press(&mut app, "nas"), Flow::Sign);
 }
 
 #[test]
@@ -1596,6 +1639,259 @@ fn nothing_hides_past_the_edge_of_the_pane() {
     assert!(
         whole.contains("a/three.rs") && whole.contains("evil()"),
         "{whole}"
+    );
+}
+
+/// The row and column where `text` is on the screen.
+fn find(said: &str, text: &str) -> (u16, u16) {
+    let found = said.lines().enumerate().find_map(|(row, line)| {
+        let line = line.trim_matches('"');
+        let at = line.find(text)?;
+        Some((row as u16, line[..at].chars().count() as u16))
+    });
+    found.unwrap_or_else(|| panic!("no {text}: {said}"))
+}
+
+fn mouse(app: &mut App, kind: MouseEventKind, (row, column): (u16, u16)) -> Flow {
+    app.mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn click(app: &mut App, text: &str) -> Flow {
+    let at = find(&screen(app), text);
+    mouse(app, MouseEventKind::Down(MouseButton::Left), at)
+}
+
+/// A waiting file of 200 numbered lines among 60 that are audited, and one after them all.
+fn long() -> Fixture {
+    let repo = Fixture::new("sha256");
+    for index in 0..60 {
+        repo.write(&format!("a/f{index:02}.rs"), "fn f() {}\n");
+    }
+    repo.commit("many");
+    repo.sign_all("alice");
+    let lines: String = (1..=200).map(|line| format!("// line {line}.\n")).collect();
+    repo.write("a/f40.rs", &lines);
+    repo.write("a/z.rs", &lines);
+    repo.commit("edit");
+    repo
+}
+
+#[test]
+fn a_file_opens_and_scrolls_and_keeps_its_place() {
+    let repo = long();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "n");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("a/z.rs") && said.contains(" files "),
+        "{said}"
+    );
+
+    press(&mut app, "\n");
+    let said = screen(&mut app);
+    assert!(!said.contains(" files ─"), "{said}");
+    assert!(
+        said.contains("// line 1.") && said.contains("esc files"),
+        "{said}"
+    );
+    press(&mut app, " jj");
+    let read = screen(&mut app);
+    assert!(
+        read.contains("// line 21.") && !read.contains("// line 20."),
+        "{read}"
+    );
+    assert!(read.contains("% ─"), "{read}");
+
+    // Marking, and going to another file and back, moves nothing.
+    press(&mut app, "a");
+    let marked = screen(&mut app);
+    assert!(
+        marked.contains("// line 21.") && !marked.contains("// line 20."),
+        "{marked}"
+    );
+    press(&mut app, "n");
+    let other = screen(&mut app);
+    assert!(
+        other.contains("a/f40.rs") && !other.contains(" files ─"),
+        "{other}"
+    );
+    press(&mut app, "hG");
+    let back = screen(&mut app);
+    assert!(
+        back.contains("// line 21.") && !back.contains("// line 20."),
+        "{back}"
+    );
+
+    press(&mut app, "\nG");
+    let end = screen(&mut app);
+    assert!(
+        end.contains("// line 200.") && end.contains(" 100% "),
+        "{end}"
+    );
+}
+
+#[test]
+fn a_changed_file_can_be_read_whole() {
+    let repo = Fixture::new("sha256");
+    let lines = |last: &str| "// same\n".repeat(40) + last;
+    repo.write("a/one.rs", &lines("fn old() {}\n"));
+    repo.commit("long");
+    repo.sign_all("alice");
+    repo.write("a/one.rs", &lines("fn new() {}\n"));
+    repo.commit("edit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    assert!(screen(&mut app).contains("fn old()"));
+    press(&mut app, "f");
+    let whole = screen(&mut app);
+    assert!(
+        whole.contains(" 1  // same") && whole.contains("f changes"),
+        "{whole}"
+    );
+    press(&mut app, "f");
+    assert!(screen(&mut app).contains("fn old()"));
+}
+
+#[test]
+fn the_arrows_pass_over_what_nobody_reviews() {
+    let repo = Fixture::new("sha256");
+    let config = SCOPE.replacen("warn", "generated = ['a/lock']\nwarn", 1);
+    repo.write(CONFIG, &config);
+    repo.write("a/lock", "pinned\n");
+    repo.write("a/zz.rs", "fn zz() {}\n");
+    repo.write("c.txt", "outside\n");
+    repo.commit("more");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "g");
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        let said = screen(&mut app);
+        let title = said.lines().nth(1).unwrap().split("╮╭ ").nth(1).unwrap();
+        seen.push(title.split(' ').next().unwrap().to_owned());
+        press(&mut app, "j");
+    }
+    seen.dedup();
+    let control = [".countersign/", CONFIG, SIGNERS];
+    let scope = ["a/", "a/Cargo.toml", "a/one.rs", "a/two.rs", "a/zz.rs"];
+    assert_eq!(seen, [&control[..], &scope[..]].concat());
+
+    // The mouse still gets to the others, and they say why they are not reviewed.
+    click(&mut app, "≡ lock");
+    let said = screen(&mut app);
+    assert!(said.contains("dependencies it pins instead"), "{said}");
+    assert_eq!(press(&mut app, "a"), Flow::Stay);
+    assert!(screen(&mut app).contains("Generated files are not signed."));
+    click(&mut app, "· c.txt");
+    press(&mut app, "k");
+    let said = screen(&mut app);
+    assert!(said.contains("╮╭ a/zz.rs"), "{said}");
+}
+
+#[test]
+fn the_mouse_chooses_opens_scrolls_and_presses_keys() {
+    let repo = long();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let said = screen(&mut app);
+    let row = find(&said, "● f40.rs");
+
+    // The wheel moves what is under it, and the tree stays there through a mark.
+    mouse(&mut app, MouseEventKind::ScrollDown, (10, 60));
+    assert!(!screen(&mut app).contains("+// line 1."));
+    mouse(&mut app, MouseEventKind::ScrollDown, row);
+    let moved = find(&screen(&mut app), "● f40.rs");
+    assert_eq!(moved.0, row.0 - 3);
+    press(&mut app, "a");
+    assert_eq!(find(&screen(&mut app), "● f40.rs"), moved);
+
+    click(&mut app, "✓ f38.rs");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("a/f38.rs") && said.contains(" files ─"),
+        "{said}"
+    );
+    click(&mut app, "✓ f38.rs");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("fn f() {}") && !said.contains(" files ─"),
+        "{said}"
+    );
+    click(&mut app, "esc files");
+    assert!(screen(&mut app).contains(" files ─"));
+    click(&mut app, "fn f() {}");
+    assert!(!screen(&mut app).contains(" files ─"));
+    press(&mut app, "h");
+
+    click(&mut app, "n next");
+    assert!(screen(&mut app).contains("a/z.rs"));
+    press(&mut app, "g");
+    click(&mut app, "▼ .countersign");
+    assert!(screen(&mut app).contains("▶ .countersign"));
+    assert_eq!(click(&mut app, "s sign 1 marked"), Flow::Sign);
+}
+
+#[test]
+fn signing_keeps_the_place_in_the_tree() {
+    let repo = long();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "a");
+    for body in app.bodies() {
+        record::sign(&repo.repo(), &repo.key("alice"), &body, |_| true).unwrap();
+    }
+    // The other waiting file is open, some way down.
+    press(&mut app, "n");
+    screen(&mut app);
+    press(&mut app, "\n    ");
+    let read = screen(&mut app);
+    let mut fresh = App::new(repo.repo(), repo.report(), "HEAD");
+    fresh.resume(app);
+    let said = screen(&mut fresh);
+    let body = |said: &str| {
+        said.lines()
+            .skip(1)
+            .take(20)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        read.contains("a/z.rs") && !read.contains("// line 1."),
+        "{read}"
+    );
+    assert_eq!(body(&said), body(&read));
+
+    press(&mut fresh, "h");
+    press(&mut fresh, &"k".repeat(22));
+    let said = screen(&mut fresh);
+    assert!(
+        said.contains("✓ f40.rs") && said.contains("audited by alice"),
+        "{said}"
+    );
+}
+
+#[test]
+fn waiving_says_what_it_means_before_it_asks_why() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { fixed() }\n");
+    repo.commit("fix");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    // It asks even when the file is marked as audited, and that mark stays until there is an answer.
+    press(&mut app, "aw");
+    let said = screen(&mut app);
+    assert!(said.contains("ship although nobody audited it"), "{said}");
+    // A click must not lose what is typed.
+    press(&mut app, "urgent");
+    click(&mut app, "Waive this version");
+    let long = "because ".repeat(40);
+    press(&mut app, &long);
+    assert!(screen(&mut app).contains("▏"));
+    press(&mut app, "\n");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("not signed yet: urgentbecause") && said.contains("s sign 1 marked"),
+        "{said}"
     );
 }
 
@@ -1805,10 +2101,10 @@ fn a_path_longer_than_the_preview_leaves_room_for_the_file() {
     let said = screen_at(&mut app, 80);
     let rows = preview_rows(&said);
     assert!(rows[0].starts_with("a/⟨U+200B⟩"), "{said}");
-    assert_eq!(rows[8], "…", "{said}");
-    assert!(rows[9].ends_with("mode 100755"), "{said}");
-    assert!(rows[10].starts_with('─'), "{said}");
-    assert!(rows[11].contains("fn one() {}"), "{said}");
+    assert_eq!(rows[7], "…", "{said}");
+    assert!(rows[8].ends_with("mode 100755"), "{said}");
+    assert!(rows[9].starts_with('─'), "{said}");
+    assert!(rows[10].contains("fn one() {}"), "{said}");
 }
 
 #[test]
