@@ -954,6 +954,78 @@ fn squashing_the_audited_commit_away_changes_nothing() {
     assert_eq!(repo.waiting(), [""; 0]);
 }
 
+/// `a/one.rs` with 40 lines, of which each branch changed one and signed the result: `x` the first
+/// line, and `y`, which is checked out, the last.
+fn audited_on_two_branches(format: &str) -> Fixture {
+    let repo = Fixture::new(format);
+    repo.write("a/one.rs", &forty_lines("// 1", "// 40"));
+    repo.commit("long");
+    repo.sign_all("alice");
+    repo.commit("audit");
+    for (branch, first, last) in [("x", "// x", "// 40"), ("y", "// 1", "// y")] {
+        repo.git(&["checkout", "-q", "-b", branch, "master"]);
+        repo.write("a/one.rs", &forty_lines(first, last));
+        repo.commit("edit");
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+        repo.sign_all("alice");
+        repo.commit("audit");
+        assert_eq!(repo.cli(&["check"]).0, 0);
+    }
+    repo
+}
+
+fn forty_lines(first: &str, last: &str) -> String {
+    format!("{first}\n{}{last}\n", "// same\n".repeat(38))
+}
+
+/// Merge `x` as `how` says, with `a/one.rs` as `kept` has it, or else as Git combines the two.
+fn merge_x(repo: &Fixture, how: &str, kept: Option<&str>) {
+    // This fails on a conflict.
+    repo.git(&["merge", "-q", how, "x"]);
+    if let Some(branch) = kept {
+        repo.git(&["checkout", "-q", branch, "--", "a/one.rs"]);
+    }
+    repo.commit("merge");
+    let parents = run(&repo.root(), "git", &["log", "-1", "--format=%P"]).stdout;
+    let parents = String::from_utf8(parents).unwrap();
+    let expected = if how == "--squash" { 1 } else { 2 };
+    assert_eq!(parents.split_whitespace().count(), expected);
+}
+
+#[test]
+fn a_merge_that_combines_two_audited_versions_needs_a_new_audit() {
+    for format in ["sha1", "sha256"] {
+        for how in ["--no-commit", "--squash"] {
+            let repo = audited_on_two_branches(format);
+            merge_x(&repo, how, None);
+            let merged = fs::read_to_string(repo.root().join("a/one.rs")).unwrap();
+            assert_eq!(merged, forty_lines("// x", "// y"));
+
+            let (code, said) = repo.cli(&["check"]);
+            assert_eq!(code, 1, "{how}: {said}");
+            assert!(said.contains("changed  a/one.rs"), "{how}: {said}");
+            assert_eq!(repo.waiting(), ["a/one.rs"]);
+            repo.sign_all("alice");
+            assert_eq!(repo.cli(&["check"]).0, 0);
+        }
+    }
+}
+
+#[test]
+fn a_merge_that_leaves_what_one_side_signed_needs_nothing() {
+    for format in ["sha1", "sha256"] {
+        for how in ["--no-commit", "--squash"] {
+            for kept in ["x", "y"] {
+                let repo = audited_on_two_branches(format);
+                merge_x(&repo, how, Some(kept));
+                let (code, said) = repo.cli(&["check"]);
+                assert_eq!(code, 0, "{how}, {kept}: {said}");
+                assert_eq!(repo.waiting(), [""; 0]);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_waiver_covers_one_version_and_is_never_the_baseline() {
     let repo = Fixture::audited("sha256");
