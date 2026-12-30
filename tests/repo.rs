@@ -178,9 +178,15 @@ impl Fixture {
     }
 
     fn cli(&self, args: &[&str]) -> (i32, String) {
+        self.cli_with(&std::env::var("PATH").unwrap(), args)
+    }
+
+    /// The same, finding other programs in `path`.
+    fn cli_with(&self, path: &str, args: &[&str]) -> (i32, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
             .current_dir(self.root())
             .args(args)
+            .env("PATH", path)
             .output()
             .unwrap();
         let text = [out.stdout, out.stderr].concat();
@@ -989,6 +995,73 @@ fn a_tampered_record_does_not_count() {
     let report = repo.report();
     assert!(report.blocked());
     assert!(report.problems[0].contains("invalid signature"));
+}
+
+#[test]
+fn records_that_do_not_count_are_listed_in_the_order_of_their_folder() {
+    let repo = Fixture::audited("sha256");
+    let is_toml = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "toml");
+    let signed = repo.records().into_iter().find(is_toml).unwrap();
+    let text = fs::read_to_string(&signed).unwrap();
+    for number in 0..24 {
+        let path = signed.with_file_name(format!("{number}.toml"));
+        fs::write(&path, format!("{text}# {number}\n")).unwrap();
+        // Without a signature there is nothing to run, so these are done sooner.
+        if number % 2 == 0 {
+            fs::copy(
+                signed.with_extension("toml.sig"),
+                path.with_extension("toml.sig"),
+            )
+            .unwrap();
+        }
+    }
+    let listed = repo.records().into_iter();
+    let expected: Vec<String> = listed
+        .filter(|path| is_toml(path) && *path != signed)
+        .map(|path| {
+            let id = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            format!("record {id}: missing or invalid signature")
+        })
+        .collect();
+    assert_eq!(expected.len(), 24);
+    assert_eq!(repo.report().problems, expected);
+    assert_eq!(repo.cli(&["check"]).0, 1);
+}
+
+/// A folder with a script for each program, to use as the whole `PATH`.
+#[cfg(unix)]
+fn programs(repo: &Fixture, name: &str, scripts: &[(&str, String)]) -> String {
+    let dir = repo.dir.path().join(name);
+    fs::create_dir(&dir).unwrap();
+    for (program, script) in scripts {
+        fs::write(repo.key("script"), format!("#!/bin/sh\n{script}\n")).unwrap();
+        // Written by another process, because a file still open for writing, which a test that starts
+        // a program just then can cause, does not run.
+        let to = dir.join(program);
+        let args = ["-m", "755", "script", to.to_str().unwrap()];
+        run(repo.dir.path(), "install", &args);
+    }
+    dir.to_str().unwrap().to_owned()
+}
+
+/// A line of a script that runs the real `program`.
+#[cfg(unix)]
+fn real(program: &str) -> String {
+    let path = std::env::var("PATH").unwrap();
+    format!("PATH='{path}' exec {program} \"$@\"")
+}
+
+#[cfg(unix)]
+#[test]
+fn without_ssh_keygen_nothing_is_known() {
+    let repo = Fixture::audited("sha256");
+    let path = programs(&repo, "lacking", &[("git", real("git"))]);
+    let (code, said) = repo.cli_with(&path, &["check"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("could not run ssh-keygen"), "{said}");
+    let (code, said) = repo.cli_with(&path, &["notice"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("could not run ssh-keygen"), "{said}");
 }
 
 #[test]
