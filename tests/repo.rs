@@ -1053,6 +1053,32 @@ fn real(program: &str) -> String {
 
 #[cfg(unix)]
 #[test]
+fn each_record_is_verified_once() {
+    let repo = Fixture::audited("sha256");
+    for _ in 0..5 {
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    }
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    let log = repo.dir.path().join("log");
+    let keygen = format!("echo run >> '{}'\n{}", log.display(), real("ssh-keygen"));
+    let path = programs(
+        &repo,
+        "counted",
+        &[("git", real("git")), ("ssh-keygen", keygen)],
+    );
+    for (command, code) in [("notice", 0), ("check", 1)] {
+        fs::write(&log, "").unwrap();
+        let (exit, said) = repo.cli_with(&path, &[command]);
+        assert_eq!(exit, code, "{said}");
+        assert!(said.contains("a/one.rs"), "{said}");
+        let runs = fs::read_to_string(&log).unwrap().lines().count();
+        assert_eq!(runs, 6, "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn without_ssh_keygen_nothing_is_known() {
     let repo = Fixture::audited("sha256");
     let path = programs(&repo, "lacking", &[("git", real("git"))]);

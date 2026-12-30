@@ -226,22 +226,37 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
 ///
 /// `.countersign/` itself is read from the working tree, so records count as soon as they are signed.
 pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
+    let revision = revision(repo, rev)?;
+    judge(repo, config, revision, &record::load(repo)?)
+}
+
+/// The commit that `rev` names and every file to judge in it, by path.
+fn revision(repo: &Repo, rev: &str) -> Result<(String, Vec<Entry>)> {
     let commit = repo.commit(rev)?;
     let mut entries = repo.entries(&commit)?;
     entries.retain(|entry| !entry.path.starts_with(".countersign/"));
     let signers_entry = repo.worktree_entry(SIGNERS)?;
     entries.extend(repo.worktree_entry(CONFIG)?);
-    entries.extend(signers_entry.clone());
+    entries.extend(signers_entry);
     entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((commit, entries))
+}
 
-    let (records, broken) = record::load(repo)?;
-    let trust = trust(repo, &records, signers_entry.as_ref())?;
+/// The state of every file in a revision, by what `record::load` found.
+fn judge(
+    repo: &Repo,
+    config: &Config,
+    (commit, mut entries): (String, Vec<Entry>),
+    (records, broken): &(Vec<Record>, Vec<String>),
+) -> Result<Report> {
+    let signers_entry = entries.iter().find(|entry| entry.path == SIGNERS).cloned();
+    let trust = trust(repo, records, signers_entry.as_ref())?;
     let mut refused = Vec::new();
 
     // Dropping a key ends what it approved, not the fact that a file was there, or gone, when it
     // signed. So every record stays in the history, and only some of them can approve.
     let mut history: BTreeMap<&str, Known> = BTreeMap::new();
-    for record in &records {
+    for record in records {
         let counts = trust.approved.is_some() && trust.signers.contains_key(&record.key);
         let partial = record.body.files.iter().filter(|pin| !pin.is_whole());
         let partial = match record.body.kind {
@@ -289,7 +304,7 @@ pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
         .collect();
 
     // What a broken record names cannot be believed, so a removed file may be hidden in it.
-    let mut problems = broken;
+    let mut problems = broken.clone();
     if signers_entry.is_none() {
         problems.push(format!("{SIGNERS} is missing; run `countersign init`"));
     }
@@ -591,13 +606,15 @@ pub fn touched(repo: &Repo, config: &Config) -> Result<Vec<String>> {
     let Ok(parent) = repo.commit("HEAD^") else {
         return Ok(Vec::new());
     };
-    let before: BTreeMap<String, bool> = report(repo, config, &parent)?
+    let parent = revision(repo, &parent)?;
+    let loaded = record::load(repo)?;
+    let before: BTreeMap<String, bool> = judge(repo, config, parent, &loaded)?
         .files
         .into_iter()
         .filter(|file| file.tier == Tier::Locked)
         .map(|file| (file.entry.path.clone(), !file.needs_review()))
         .collect();
-    let after = report(repo, config, "HEAD")?;
+    let after = judge(repo, config, revision(repo, "HEAD")?, &loaded)?;
     let started = |path: &str| {
         config.scopes.iter().any(|scope| {
             scope.contains(path) && before.iter().any(|(path, ok)| *ok && scope.contains(path))
