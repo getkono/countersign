@@ -7,11 +7,11 @@ use countersign::audit::{self, Report, State, read};
 use countersign::config::{CONFIG, Config, SIGNERS, STARTER, Tier};
 use countersign::git::Repo;
 use countersign::preview::{visible_line, visible_path};
-use countersign::{notes, record, tui};
+use countersign::{notes, record, tui, version};
 
 /// Signed human audits of source files. With no command, opens the review.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = version::DETAILS.as_str())]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

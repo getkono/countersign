@@ -12,3 +12,4 @@ pub mod preview;
 pub mod record;
 pub mod text;
 pub mod tui;
+pub mod version;

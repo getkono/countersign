@@ -1895,6 +1895,46 @@ fn the_help_fits() {
     }
 }
 
+/// The commit this was built from, or `unknown` where these sources are not a repository of their own.
+fn built_from() -> String {
+    let out = Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--show-prefix", "HEAD"])
+        .output();
+    let said = out.map(|out| String::from_utf8(out.stdout).unwrap());
+    let said = said.unwrap_or_default();
+    // The empty first line says that this is the top folder.
+    said.strip_prefix('\n').unwrap_or("unknown").trim().into()
+}
+
+#[test]
+fn the_version_says_what_it_was_built_from() {
+    let run = |flag| {
+        let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
+            .current_dir(std::env::temp_dir())
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let said = run("-V");
+    assert_eq!(said, run("--version"));
+    let lines: Vec<&str> = said.lines().collect();
+    let [version, commit, profile, rustc, built] = lines[..] else {
+        panic!("{said}");
+    };
+    let expected = concat!("countersign ", env!("CARGO_PKG_VERSION"));
+    assert_eq!(version, expected);
+    let expected = format!("commit:  {}", built_from());
+    assert!(commit.starts_with(&expected), "{said}");
+    assert!(["profile: debug", "profile: release"].contains(&profile));
+    assert!(rustc.starts_with("rustc:   rustc 1."), "{said}");
+    let built = built.strip_prefix("built:   ").unwrap();
+    assert!(built.ends_with('Z'), "{said}");
+    assert!(built.parse::<Timestamp>().unwrap() <= Timestamp::now());
+}
+
 #[test]
 fn the_tui_does_not_mark_folders() {
     let repo = Fixture::new("sha256");
