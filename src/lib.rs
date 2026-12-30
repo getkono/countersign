@@ -7,6 +7,7 @@ pub mod git;
 pub mod index;
 pub mod list;
 pub mod notes;
+pub mod parallel;
 pub mod preview;
 pub mod record;
 pub mod text;

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{RECORDS, from_toml};
 use crate::git::{Entry, Repo, SUBMODULE};
+use crate::parallel;
 use crate::preview::visible_path;
 
 /// Keeps a signature made for anything else from counting here.
@@ -116,28 +117,18 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
     if !dir.is_dir() {
         return Ok((records, broken));
     }
+    let mut paths = Vec::new();
     for file in fs::read_dir(&dir)? {
         let path = file?.path();
-        if path.extension().is_none_or(|ext| ext != "toml") {
-            continue;
+        if path.extension().is_some_and(|ext| ext == "toml") {
+            paths.push(path);
         }
-        let id = path.file_stem().unwrap_or_default().to_string_lossy();
-        let shown = visible_path(&id);
-        let bytes = fs::read(&path)?;
-        let Some(key) = verify(&bytes, &path.with_extension("toml.sig"))? else {
-            broken.push(format!("record {shown}: missing or invalid signature"));
-            continue;
-        };
-        match parse(&bytes) {
-            Ok(Parsed::Body(body)) => records.push(Record {
-                id: id.into_owned(),
-                key,
-                body,
-            }),
-            Ok(Parsed::Newer(version)) => {
-                bail!("record {shown} is format {version}; this countersign is too old to read it")
-            }
-            Err(err) => broken.push(format!("record {shown}: {err}")),
+    }
+    // Checking a signature runs a program, which is nearly all of the time this takes.
+    for read in parallel::map(&paths, || (), |(), path| read(path))? {
+        match read {
+            Ok(record) => records.push(record),
+            Err(why) => broken.push(why),
         }
     }
     // At the same instant a withdrawal is last, so that a tie blocks.
@@ -146,6 +137,27 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
         (record.body.created, withdraws, record.id.clone())
     });
     Ok((records, broken))
+}
+
+/// The record at `path`, or a line that says why it cannot be read or believed.
+fn read(path: &Path) -> Result<std::result::Result<Record, String>> {
+    let id = path.file_stem().unwrap_or_default().to_string_lossy();
+    let shown = visible_path(&id);
+    let bytes = fs::read(path)?;
+    let Some(key) = verify(&bytes, &path.with_extension("toml.sig"))? else {
+        return Ok(Err(format!("record {shown}: missing or invalid signature")));
+    };
+    match parse(&bytes) {
+        Ok(Parsed::Body(body)) => Ok(Ok(Record {
+            id: id.into_owned(),
+            key,
+            body,
+        })),
+        Ok(Parsed::Newer(version)) => {
+            bail!("record {shown} is format {version}; this countersign is too old to read it")
+        }
+        Err(err) => Ok(Err(format!("record {shown}: {err}"))),
+    }
 }
 
 enum Parsed {
