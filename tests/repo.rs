@@ -1895,6 +1895,95 @@ fn the_help_fits() {
     }
 }
 
+/// The commit this was built from, or `unknown` where these sources are not a repository of their own.
+fn built_from() -> String {
+    let out = Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--show-prefix", "HEAD"])
+        .output();
+    let said = out.map(|out| String::from_utf8(out.stdout).unwrap());
+    let said = said.unwrap_or_default();
+    // The empty first line says that this is the top folder.
+    said.strip_prefix('\n').unwrap_or("unknown").trim().into()
+}
+
+/// Whether anything the binary is made of differs from the commit.
+fn sources_are_modified() -> bool {
+    let out = Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--no-optional-locks", "status", "--porcelain", "--"])
+        .args(["build.rs", "Cargo.toml", "Cargo.lock", "src"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    !out.stdout.is_empty()
+}
+
+#[test]
+fn the_version_says_what_it_was_built_from() {
+    let run = |flag| {
+        let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
+            .current_dir(std::env::temp_dir())
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let said = run("-V");
+    assert_eq!(said, run("--version"));
+    let lines: Vec<&str> = said.lines().collect();
+    let [version, commit, profile, rustc, built] = lines[..] else {
+        panic!("{said}");
+    };
+    let expected = concat!("countersign ", env!("CARGO_PKG_VERSION"));
+    assert_eq!(version, expected);
+    let from = built_from();
+    assert!(commit.starts_with(&format!("commit:  {from}")), "{said}");
+    let modified = from != "unknown" && sources_are_modified();
+    let says_modified = commit.ends_with(", with uncommitted changes");
+    assert_eq!(says_modified, modified, "{said}");
+    assert!(["profile: debug", "profile: release"].contains(&profile));
+    assert!(rustc.starts_with("rustc:   rustc 1."), "{said}");
+    let built = built.strip_prefix("built:   ").unwrap();
+    assert!(built.ends_with('Z'), "{said}");
+    assert!(built.parse::<Timestamp>().unwrap() <= Timestamp::now());
+}
+
+#[test]
+fn the_tui_shows_the_details_of_the_version() {
+    let repo = Fixture::new("sha256");
+    let version = repo.cli(&["--version"]).1;
+    let version = version.strip_prefix("countersign ").unwrap();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "V");
+    let said = screen_at(&mut app, 160);
+    for line in version.lines() {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    // On a small screen a long line goes on below, and nothing of it is lost.
+    let said = screen_at(&mut app, 40);
+    let rows = said
+        .lines()
+        .skip_while(|row| !row.contains("╭ countersign"));
+    let rows = rows.filter_map(|row| row.split('│').nth(1));
+    let shown: String = rows.flat_map(str::split_whitespace).collect();
+    let all: String = version.split_whitespace().collect();
+    assert!(shown.starts_with(&all), "{all}: {said}");
+    press(&mut app, "q");
+    assert!(!screen(&mut app).contains("profile:"));
+    // It opens from a file too, and a click closes it.
+    press(&mut app, "n\nV");
+    assert!(screen(&mut app).contains("profile:"));
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!screen(&mut app).contains("profile:"));
+}
+
 #[test]
 fn the_tui_does_not_mark_folders() {
     let repo = Fixture::new("sha256");
