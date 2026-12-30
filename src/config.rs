@@ -1,6 +1,6 @@
 //! `.countersign/config.toml` and `.countersign/signers`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -13,21 +13,103 @@ pub const CONFIG: &str = ".countersign/config.toml";
 pub const SIGNERS: &str = ".countersign/signers";
 pub const RECORDS: &str = ".countersign/records";
 
-pub const STARTER: &str = r#"# What a person must have read before a release. Changes here need a signature too.
+/// Names of files in which people declare dependencies. A build script or a name with other common
+/// uses is left out: what is not listed here stays locked inside a scope.
+const MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "Chart.yaml",
+    "Gemfile",
+    "MODULE.bazel",
+    "Package.swift",
+    "Pipfile",
+    "Podfile",
+    "build.zig.zon",
+    "composer.json",
+    "deno.json",
+    "deno.jsonc",
+    "go.mod",
+    "go.work",
+    "mix.exs",
+    "package.json",
+    "pnpm-workspace.yaml",
+    "pom.xml",
+    "pubspec.yaml",
+    "pyproject.toml",
+    "requirements.txt",
+    "stack.yaml",
+    "vcpkg.json",
+];
+
+/// Names of lock files, which a tool writes. A name with other common uses is left out here too.
+const LOCK_FILES: &[&str] = &[
+    ".terraform.lock.hcl",
+    "Cargo.lock",
+    "Chart.lock",
+    "Gemfile.lock",
+    "MODULE.bazel.lock",
+    "Package.resolved",
+    "Pipfile.lock",
+    "Podfile.lock",
+    "bun.lock",
+    "bun.lockb",
+    "composer.lock",
+    "conan.lock",
+    "deno.lock",
+    "flake.lock",
+    "go.sum",
+    "go.work.sum",
+    "gradle.lockfile",
+    "mix.lock",
+    "npm-shrinkwrap.json",
+    "package-lock.json",
+    "packages.lock.json",
+    "pdm.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "pubspec.lock",
+    "pylock.toml",
+    "stack.yaml.lock",
+    "uv.lock",
+    "yarn.lock",
+];
+
+/// The config `init` writes, with the manifests and lock files found among `paths` filled in.
+pub fn starter(paths: &[String]) -> String {
+    let present: BTreeSet<&str> = paths
+        .iter()
+        .filter_map(|path| path.rsplit('/').next())
+        .collect();
+    let list = |names: &[&str]| -> String {
+        let found: String = names
+            .iter()
+            .filter(|name| present.contains(*name))
+            .map(|name| format!("    \"**/{name}\",\n"))
+            .collect();
+        if found.is_empty() {
+            "[]".to_owned()
+        } else {
+            format!("[\n{found}]")
+        }
+    };
+    let (warn, generated) = (list(MANIFESTS), list(LOCK_FILES));
+    format!(
+        r#"# What a person must have read before a release. Changes here need a signature too.
 
 # The branch audits are meant to land on. The review warns when the checkout is behind it.
 base = "origin/master"
 
-# Reported when they change, but never block a release.
-warn = []
+# Reported when they change, but never block a release, even inside a scope.
+warn = {warn}
 
 # Files a tool writes, like lock files. Nobody signs them: review the dependencies they pin instead.
-generated = []
+generated = {generated}
 
 # [scope.core]
 # paths = ["crates/core/**"]
 # ignore = ["**/CHANGELOG.md"]
-"#;
+"#
+    )
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,8 +278,37 @@ mod tests {
 
     #[test]
     fn starter_parses_and_typos_do_not() {
-        assert!(Config::parse(STARTER).is_ok());
+        assert!(Config::parse(&starter(&[])).is_ok());
         assert!(Config::parse("[scope.a]\npath = ['a/**']").is_err());
+    }
+
+    #[test]
+    fn starter_lists_only_what_is_present() {
+        let none = starter(&["src/lib.rs".to_owned(), "notCargo.lock".to_owned()]);
+        assert!(none.contains("\nwarn = []\n") && none.contains("\ngenerated = []\n"));
+
+        let paths = ["go.mod", "go.sum", "web/package.json", "web/pnpm-lock.yaml"];
+        let text = starter(&paths.map(str::to_owned));
+        assert!(!text.contains("Cargo"), "{text}");
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.tier("go.mod"), Tier::Warn);
+        assert_eq!(config.tier("go.sum"), Tier::Generated);
+        assert_eq!(config.tier("web/package.json"), Tier::Warn);
+        assert_eq!(config.tier("other/pnpm-lock.yaml"), Tier::Generated);
+        assert_eq!(config.tier("web/index.js"), Tier::Outside);
+    }
+
+    #[test]
+    fn every_known_name_gets_its_tier() {
+        let names = [MANIFESTS, LOCK_FILES].concat();
+        let paths: Vec<String> = names.iter().map(|name| format!("a/{name}")).collect();
+        let config = Config::parse(&starter(&paths)).unwrap();
+        for name in MANIFESTS {
+            assert_eq!(config.tier(name), Tier::Warn, "{name}");
+        }
+        for name in LOCK_FILES {
+            assert_eq!(config.tier(name), Tier::Generated, "{name}");
+        }
     }
 
     #[test]
