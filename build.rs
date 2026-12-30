@@ -16,7 +16,12 @@ fn main() {
     let profile = env::var("PROFILE").expect("cargo sets PROFILE");
     let built = SystemTime::now().duration_since(UNIX_EPOCH);
     let built = built.expect("the clock is past 1970").as_secs();
-    let (commit, modified) = commit().unwrap_or_default();
+    let (commit, modified) = commit().unwrap_or_else(|| {
+        // `cargo package` leaves this result where the next build of the repository finds it. A file
+        // that never exists makes cargo look again.
+        println!("cargo::rerun-if-changed=no-commit-found");
+        Default::default()
+    });
     println!("cargo::rustc-env=COUNTERSIGN_COMMIT={commit}");
     println!("cargo::rustc-env=COUNTERSIGN_MODIFIED={modified}");
     println!("cargo::rustc-env=COUNTERSIGN_PROFILE={profile}");
