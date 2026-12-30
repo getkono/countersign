@@ -107,6 +107,8 @@ conflict.
 
 - A file passes when a signed record covers its current path, mode and content. Commits are not
   consulted, so squashing and rebasing change nothing.
+- A merge that combines two audited versions of a file needs a new audit, even without a conflict: nobody
+  signed the result. A merge that leaves exactly what one side signed does not.
 - A record names content by its Git blob ID and by its SHA-256, and both must match. Most repositories
   use SHA-1 for blob IDs, and two files can be made to share one. A signature
   therefore rests on the SSH key and on SHA-256, in every repository, and not on SHA-1.
