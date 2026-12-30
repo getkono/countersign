@@ -1907,6 +1907,18 @@ fn built_from() -> String {
     said.strip_prefix('\n').unwrap_or("unknown").trim().into()
 }
 
+/// Whether anything the binary is made of differs from the commit.
+fn sources_are_modified() -> bool {
+    let out = Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--no-optional-locks", "status", "--porcelain", "--"])
+        .args(["build.rs", "Cargo.toml", "Cargo.lock", "src"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    !out.stdout.is_empty()
+}
+
 #[test]
 fn the_version_says_what_it_was_built_from() {
     let run = |flag| {
@@ -1926,8 +1938,11 @@ fn the_version_says_what_it_was_built_from() {
     };
     let expected = concat!("countersign ", env!("CARGO_PKG_VERSION"));
     assert_eq!(version, expected);
-    let expected = format!("commit:  {}", built_from());
-    assert!(commit.starts_with(&expected), "{said}");
+    let from = built_from();
+    assert!(commit.starts_with(&format!("commit:  {from}")), "{said}");
+    let modified = from != "unknown" && sources_are_modified();
+    let says_modified = commit.ends_with(", with uncommitted changes");
+    assert_eq!(says_modified, modified, "{said}");
     assert!(["profile: debug", "profile: release"].contains(&profile));
     assert!(rustc.starts_with("rustc:   rustc 1."), "{said}");
     let built = built.strip_prefix("built:   ").unwrap();
