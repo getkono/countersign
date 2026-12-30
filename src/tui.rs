@@ -28,6 +28,7 @@ use crate::notes::{self, Note};
 use crate::preview::{Preview, compared, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind};
 use crate::text::Text;
+use crate::version;
 
 mod editor;
 mod names;
@@ -60,6 +61,7 @@ E C            open, close all folders
 r              read the checkout again
 e              edit the file, then read it again
 M              all notes
+V              the version, and how it was built
 pgup pgdn      scroll the file beside the tree
 
 # Mouse
@@ -84,6 +86,7 @@ ctrl-o         back to before the jump
 o              the outline: choose, enter to go there
 m              write a note on this line
 e              open your editor at this line
+V              the version, and how it was built
 ← h  esc       back to the files";
 
 const MEANINGS: &str = "\
@@ -148,6 +151,7 @@ enum Mode {
     Browse,
     /// The rows of the help scrolled past.
     Help(u16),
+    Version,
     /// Why the selected file is waived, or its last audit withdrawn.
     Reason(Kind, String),
     /// Places to go to.
@@ -496,6 +500,7 @@ impl App {
                 }
                 return Flow::Stay;
             }
+            Mode::Version => return Flow::Stay,
             Mode::Pick(pick) => {
                 self.pick_key(pick, key.code);
                 return Flow::Stay;
@@ -548,6 +553,7 @@ impl App {
             KeyCode::Char('q') if self.marked() == 0 => return Flow::Quit,
             KeyCode::Char('q') => self.mode = Mode::Leave,
             KeyCode::Char('?') => self.mode = Mode::Help(0),
+            KeyCode::Char('V') => self.mode = Mode::Version,
             KeyCode::Char('j') | KeyCode::Down => self.step(1),
             KeyCode::Char('k') | KeyCode::Up => self.step(-1),
             KeyCode::PageDown => self.scroll(page),
@@ -786,7 +792,7 @@ impl App {
                 *top = top.saturating_add_signed(by as i16);
                 return Flow::Stay;
             }
-            Mode::Help(_) => {
+            Mode::Help(_) | Mode::Version => {
                 self.mode = Mode::Browse;
                 return Flow::Stay;
             }
@@ -890,6 +896,7 @@ impl App {
         self.draw_keys(frame, keys);
         match &self.mode {
             Mode::Help(_) => self.draw_help(frame),
+            Mode::Version => draw_version(frame),
             Mode::Reason(kind, reason) => draw_reason(frame, *kind, reason),
             Mode::Pick(_) => self.draw_pick(frame),
             Mode::Note(draft) => Self::draw_note(frame, draft),
@@ -1209,7 +1216,7 @@ impl App {
                 return;
             }
             Mode::Leave => return,
-            Mode::Browse | Mode::Help(_) => {}
+            Mode::Browse | Mode::Help(_) | Mode::Version => {}
         }
         let outline = self.previews.get(&self.selected);
         let outline = outline.is_some_and(|preview| !preview.outline.is_empty());
@@ -1292,6 +1299,24 @@ fn help(text: &'static str) -> Vec<Line<'static>> {
             None => Line::from(format!(" {line}")),
         })
         .collect()
+}
+
+/// The same details as `--version`, in a box as wide as they need.
+fn draw_version(frame: &mut Frame) {
+    let lines: Vec<Line> = version::DETAILS.lines().map(Line::from).collect();
+    let longest = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = frame.area().width.min(longest + 4);
+    // What follows on another row starts below the values.
+    let rows = lines.iter().enumerate().flat_map(|(at, line)| {
+        let values = if at == 0 { 0 } else { "commit:  ".len() };
+        wrap(line, values, width.saturating_sub(4))
+    });
+    let rows: Vec<Line> = rows.collect();
+    let height = Constraint::Length(rows.len() as u16 + 2);
+    let area = frame.area().centered(Constraint::Length(width), height);
+    let block = pane(" countersign ".to_owned(), ACCENT).padding(Padding::horizontal(1));
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(rows).block(block), area);
 }
 
 /// Ask why, and say what the answer will do.

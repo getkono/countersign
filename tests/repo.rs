@@ -1936,6 +1936,40 @@ fn the_version_says_what_it_was_built_from() {
 }
 
 #[test]
+fn the_tui_shows_the_details_of_the_version() {
+    let repo = Fixture::new("sha256");
+    let version = repo.cli(&["--version"]).1;
+    let version = version.strip_prefix("countersign ").unwrap();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "V");
+    let said = screen_at(&mut app, 160);
+    for line in version.lines() {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    // On a small screen a long line goes on below, and nothing of it is lost.
+    let said = screen_at(&mut app, 40);
+    let rows = said
+        .lines()
+        .skip_while(|row| !row.contains("╭ countersign"));
+    let rows = rows.filter_map(|row| row.split('│').nth(1));
+    let shown: String = rows.flat_map(str::split_whitespace).collect();
+    let all: String = version.split_whitespace().collect();
+    assert!(shown.starts_with(&all), "{all}: {said}");
+    press(&mut app, "q");
+    assert!(!screen(&mut app).contains("profile:"));
+    // It opens from a file too, and a click closes it.
+    press(&mut app, "n\nV");
+    assert!(screen(&mut app).contains("profile:"));
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!screen(&mut app).contains("profile:"));
+}
+
+#[test]
 fn the_tui_does_not_mark_folders() {
     let repo = Fixture::new("sha256");
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
