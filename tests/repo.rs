@@ -1,8 +1,9 @@
 //! Real repositories, real `git`, real `ssh-keygen`.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use countersign::audit::{self, Report, State};
 use countersign::config::{CONFIG, Config, RECORDS, SIGNERS};
@@ -3125,4 +3126,202 @@ fn a_stray_path_that_is_not_utf8_does_not_stop_the_review() {
     let name = std::ffi::OsStr::from_bytes(b"a/\xff.rs");
     fs::write(repo.root().join(name), "").unwrap();
     assert_eq!(repo.repo().checkout("HEAD").unwrap().uncommitted.len(), 1);
+}
+
+/// Run `countersign tier` in a folder of the repository, with an answer to its question.
+fn tier(repo: &Fixture, folder: &str, args: &[&str], answer: &str) -> (i32, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_countersign"))
+        .current_dir(repo.root().join(folder))
+        .arg("tier")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It may end without a question, and then nobody reads this.
+    let _ = child.stdin.take().unwrap().write_all(answer.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    (out.status.code().unwrap(), String::from_utf8(text).unwrap())
+}
+
+fn config_of(repo: &Fixture) -> String {
+    fs::read_to_string(repo.root().join(CONFIG)).unwrap()
+}
+
+#[test]
+fn a_tier_is_changed_from_the_command_line_and_needs_a_signature() {
+    let repo = Fixture::audited("sha256");
+    // Without a yes nothing is written, but the edit and what comes of it are shown.
+    for answer in ["", "\n", "n\n"] {
+        let (code, said) = tier(&repo, ".", &["b", "locked"], answer);
+        assert_eq!(code, 1, "{said}");
+        for part in [
+            "+[scope.b]",
+            "+paths = [\"b/**\"]",
+            "  b/other.rs  outside -> locked",
+            "Nothing was written.",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert_eq!(config_of(&repo), SCOPE);
+    }
+    let (code, said) = tier(&repo, ".", &["b", "locked"], "y\n");
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(
+        config_of(&repo),
+        format!("{SCOPE}\n[scope.b]\npaths = [\"b/**\"]\n")
+    );
+    assert_eq!(repo.waiting(), [CONFIG, "b/other.rs"]);
+
+    // The path is relative to where it is typed.
+    let (code, said) = tier(&repo, "a", &["../b/other.rs", "warn", "--yes"], "");
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(repo.waiting(), [CONFIG]);
+    let written = config_of(&repo);
+    let (code, said) = tier(&repo, "b", &["other.rs", "warn"], "");
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("b/other.rs is warn already."), "{said}");
+    assert_eq!(config_of(&repo), written);
+}
+
+#[test]
+fn a_tier_that_cannot_be_set_exits_2_and_writes_nothing() {
+    let repo = Fixture::new("sha256");
+    let config = SCOPE.replace("a/Cargo.toml", "**/Cargo.toml");
+    repo.write(CONFIG, &config);
+    for (args, why) in [
+        (["a/Cargo.toml", "locked"], "`**/Cargo.toml` under `warn`"),
+        ([CONFIG, "warn"], "always locked"),
+        (["nowhere", "warn"], "no file or folder `nowhere`"),
+        (["../elsewhere", "warn"], "outside this repository"),
+        ([".", "warn"], "whole repository"),
+        (["a", "outside"], "scope `a` would match no file"),
+    ] {
+        let (code, said) = tier(&repo, ".", &[args[0], args[1], "--yes"], "");
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(why), "{why}: {said}");
+        assert_eq!(config_of(&repo), config);
+    }
+}
+
+#[test]
+fn taking_a_removed_file_out_of_its_tier_says_so() {
+    let repo = Fixture::audited("sha256");
+    fs::remove_file(repo.root().join("a/one.rs")).unwrap();
+    repo.commit("remove");
+    let (_, said) = tier(&repo, ".", &["a/one.rs", "generated"], "n\n");
+    assert!(said.contains("  a/one.rs  locked -> generated"), "{said}");
+}
+
+/// The review again after the config was written, as `run` does it.
+fn configured(repo: &Fixture, app: App) -> App {
+    let mut fresh = App::new(repo.repo(), repo.report(), "HEAD");
+    fresh.resume(app);
+    fresh
+}
+
+#[test]
+fn the_tui_changes_a_tier_after_showing_the_edit() {
+    let repo = Fixture::audited("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+    // The arrows get to a folder outside every scope only when asked to.
+    press(&mut app, ".G");
+    assert!(screen(&mut app).contains("╮╭ b/"));
+    press(&mut app, "t");
+    let said = screen(&mut app);
+    for part in [
+        "Change the tier",
+        "l  locked",
+        "o  outside",
+        "never signed here",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!(press(&mut app, "l"), Flow::Stay);
+    let said = screen(&mut app);
+    for part in [
+        "Set b/ to locked.",
+        "+[scope.b]",
+        "b/other.rs  outside -> locked",
+        "This signs nothing",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // Enter and a stray click do not write it, and esc drops it.
+    assert_eq!(press(&mut app, "\n"), Flow::Stay);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), (0, 0));
+    assert!(screen(&mut app).contains("Write this?"));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!screen(&mut app).contains("Write this?"));
+    assert_eq!(config_of(&repo), SCOPE);
+
+    assert_eq!(press(&mut app, "tly"), Flow::Configured);
+    assert_eq!(repo.waiting(), [CONFIG, "b/other.rs"]);
+    let mut app = configured(&repo, app);
+    let said = screen(&mut app);
+    assert!(
+        said.contains("● 2 to review") && said.contains("╮╭ b/"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_tui_chooses_a_tier_with_the_arrows_or_a_click() {
+    let repo = Fixture::audited("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    click(&mut app, "✓ one.rs");
+    screen(&mut app);
+    // It starts at the tier the file has.
+    press(&mut app, "tj\n");
+    assert!(screen(&mut app).contains("Set a/one.rs to warn."));
+    press(&mut app, "q");
+    click(&mut app, "t tier");
+    click(&mut app, "g  generated");
+    assert!(screen(&mut app).contains("Set a/one.rs to generated."));
+    assert_eq!(press(&mut app, "y"), Flow::Configured);
+    // The file is described now, although it was shown before.
+    let mut app = configured(&repo, app);
+    let said = screen(&mut app);
+    assert!(said.contains("dependencies it pins instead"), "{said}");
+
+    press(&mut app, "tg");
+    assert!(screen(&mut app).contains("a/one.rs is generated already."));
+    assert_eq!(press(&mut app, "y"), Flow::Stay);
+    // What stands in the way is named.
+    repo.write(CONFIG, &SCOPE.replace("a/Cargo.toml", "a/*.rs"));
+    press(&mut app, "tl");
+    let said = screen(&mut app);
+    assert!(said.contains("`a/*.rs` under `warn` covers it"), "{said}");
+}
+
+#[test]
+fn an_edit_is_not_written_over_a_config_that_changed() {
+    let repo = Fixture::audited("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    click(&mut app, "✓ one.rs");
+    press(&mut app, "tg");
+    let other = format!("{SCOPE}# by somebody else\n");
+    repo.write(CONFIG, &other);
+    assert_eq!(press(&mut app, "y"), Flow::Stay);
+    assert!(screen(&mut app).contains("changed in the meantime"));
+    assert_eq!(config_of(&repo), other);
+}
+
+#[test]
+fn a_long_edit_can_be_read_to_its_end() {
+    let repo = long();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "htg");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("for more") && !said.contains("a/z.rs  locked"),
+        "{said}"
+    );
+    press(&mut app, &" ".repeat(9));
+    let said = screen(&mut app);
+    assert!(said.contains("a/z.rs  locked -> generated"), "{said}");
+    assert!(said.contains("This signs nothing"), "{said}");
 }

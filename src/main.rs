@@ -1,10 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use countersign::audit::{self, Report, State, read};
-use countersign::config::{CONFIG, Config, SIGNERS, Tier, starter};
+use countersign::config::{CONFIG, Config, Paths, SIGNERS, Tier, plan, starter};
 use countersign::git::Repo;
 use countersign::preview::{visible_line, visible_path};
 use countersign::{notes, record, tui, version};
@@ -37,6 +38,17 @@ enum Command {
     Notice,
     /// Print the notes written on lines in the review, each with its place, for an agent to work through
     Notes,
+    /// Change what the config says about a file or folder, after showing the edit and what comes of it
+    ///
+    /// Exits 0 when the config says so in the end, 1 when you decline, 2 when it cannot be done.
+    Tier {
+        /// A file or folder in the repository
+        path: PathBuf,
+        tier: Tier,
+        /// Write the edit without asking
+        #[arg(long)]
+        yes: bool,
+    },
     /// Write a starter config, with the manifests and lock files found here, and list your key as a signer
     Init {
         /// The key you will sign with, public or private half
@@ -79,15 +91,79 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Some(Command::Notice) => notice(&repo).map(|()| true),
         Some(Command::Notes) => notes::print(&repo).map(|()| true),
+        Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier, yes),
         Some(Command::Init { key, user }) => init(&repo, &key, &user).map(|()| true),
     }
 }
 
 fn config(repo: &Repo) -> Result<Config> {
+    Config::parse(&config_text(repo)?)
+}
+
+fn config_text(repo: &Repo) -> Result<String> {
     if !repo.root.join(CONFIG).is_file() {
         bail!("{CONFIG} is missing; run `countersign init`");
     }
-    Config::parse(&read(repo, CONFIG)?)
+    read(repo, CONFIG)
+}
+
+/// Says whether the config has `path` in the tier `to` now.
+fn set_tier(repo: &Repo, path: &Path, to: Tier, yes: bool) -> Result<bool> {
+    let text = config_text(repo)?;
+    let report = audit::report(repo, &Config::parse(&text)?, "HEAD")?;
+    let reported = report.files.iter();
+    let reported = reported.map(|file| (file.entry.path.as_str(), file.gone));
+    let paths = Paths::new(repo, reported)?;
+    let path = in_repo(repo, path)?;
+    let Some(found) = paths.find(&path) else {
+        bail!(
+            "no file or folder `{}` in this repository",
+            visible_path(&path)
+        );
+    };
+    let change = plan(&text, &paths, &found, to)?;
+    for (_, row) in change.rows() {
+        println!("{row}");
+    }
+    if change.is_empty() {
+        return Ok(true);
+    }
+    if !yes {
+        print!("\nWrite this to {CONFIG}? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            println!("Nothing was written.");
+            return Ok(false);
+        }
+    }
+    change.write(repo)?;
+    println!("\nWrote {CONFIG}. Run `countersign` to review and sign it before a release.");
+    Ok(true)
+}
+
+/// `path`, which is relative to the current folder, as git names it. The root itself is empty.
+fn in_repo(repo: &Repo, path: &Path) -> Result<String> {
+    let here = std::env::current_dir()?.canonicalize()?;
+    let mut full = PathBuf::new();
+    for part in here.join(path).components() {
+        match part {
+            Component::ParentDir => {
+                full.pop();
+            }
+            Component::CurDir => {}
+            part => full.push(part),
+        }
+    }
+    let shown = visible_path(&path.to_string_lossy());
+    let inside = full.strip_prefix(repo.root.canonicalize()?);
+    let inside = inside.with_context(|| format!("{shown} is outside this repository"))?;
+    let inside = inside.to_str().context("the path is not UTF-8")?;
+    if inside.is_empty() {
+        bail!("name a file or a folder; edit {CONFIG} by hand to cover the whole repository");
+    }
+    Ok(inside.to_owned())
 }
 
 fn print(report: &Report) {

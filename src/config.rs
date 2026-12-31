@@ -280,6 +280,10 @@ impl Paths {
     /// `path` as `plan` takes it, with a `/` at its end when it is a folder.
     pub fn find(&self, path: &str) -> Option<String> {
         let folder = format!("{path}/");
+        if folder.starts_with(".countersign/") {
+            // `plan` says why these cannot change.
+            return Some(folder);
+        }
         if self.there.contains(path) {
             Some(path.to_owned())
         } else if self.all().any(|known| known.starts_with(&folder)) {
