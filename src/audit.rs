@@ -1,5 +1,6 @@
 //! Decides what each file's state is. Commits are never consulted, only content.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
@@ -177,59 +178,167 @@ fn day(record: &Record) -> String {
     record.body.created.strftime("%Y-%m-%d").to_string()
 }
 
-/// Each change of signers must be signed by a key from the list before it. The first is trusted.
-fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Trust> {
+/// What the records say about who may sign.
+pub(crate) enum Followed<'a> {
+    /// Nobody has signed a list yet.
+    Nothing,
+    /// The records contradict each other. This says how to settle it.
+    Unclear(String),
+    /// Every change that counts, from the first signature on, and the list that the last one approved.
+    Changes(Vec<(&'a Record, &'a Pin)>, Signers),
+}
+
+/// Follow the list of signers from its first signature on. `records` are oldest first.
+///
+/// Each change must be signed by a key from the list before it. The first is trusted.
+///
+/// The date in a record is only what its signer says. So where two changes start from the same list,
+/// the earlier one counts only if the other, with all that follows from it, keeps the key that signed
+/// it. Otherwise a key that was dropped could still date a change from before that.
+pub(crate) fn follow<'a>(
+    records: &[&'a Record],
+    list: impl Fn(&Pin) -> Result<Signers>,
+) -> Result<Followed<'a>> {
+    let known = RefCell::new(BTreeMap::new());
     let list = |pin: &Pin| -> Result<Signers> {
-        if current.is_some_and(|entry| pin.holds(entry)) {
-            return parse_signers(&read(repo, SIGNERS)?);
+        let id = (pin.blob.clone(), pin.sha256.clone());
+        if let Some(signers) = known.borrow().get(&id) {
+            return Ok(Signers::clone(signers));
         }
-        let bytes = repo.blob(&pin.blob)?;
-        if pin.sha256 != Some(sha256(&bytes)) {
-            bail!("blob {} is not the {SIGNERS} that was signed", pin.blob);
-        }
-        parse_signers(&text(bytes)?)
+        let signers = list(pin)?;
+        known.borrow_mut().insert(id, signers.clone());
+        Ok(signers)
     };
     let changes: Vec<(&Record, &Pin)> = records
         .iter()
         .filter(|record| record.body.kind == Kind::Audit)
-        .flat_map(|record| record.body.files.iter().map(move |pin| (record, pin)))
+        .flat_map(|record| record.body.files.iter().map(move |pin| (*record, pin)))
         .filter(|(_, pin)| pin.path == SIGNERS && pin.sha256.is_some())
         .collect();
 
     let mut firsts = Vec::new();
-    for (record, pin) in changes.iter().filter(|(_, pin)| pin.base.is_none()) {
-        if list(pin)?.contains_key(&record.key) {
-            firsts.push((*record, *pin));
+    for (index, (record, pin)) in changes.iter().enumerate() {
+        if pin.base.is_none() && list(pin)?.contains_key(&record.key) {
+            firsts.push(index);
         }
     }
     let first = match firsts[..] {
-        [] => {
-            // Nothing signed yet: the file as written says who may sign it.
-            let signers = match current {
-                Some(_) => parse_signers(&read(repo, SIGNERS)?)?,
-                None => Signers::new(),
-            };
-            return Ok(Trust {
-                approved: None,
-                signers,
-            });
-        }
+        [] => return Ok(Followed::Nothing),
         [first] => first,
-        _ => bail!("{SIGNERS} has more than one first signature; remove the one you did not make"),
+        _ => {
+            return Ok(Followed::Unclear(format!(
+                "{SIGNERS} has more than one first signature; remove the one you did not make"
+            )));
+        }
     };
 
-    let mut signers = list(first.1)?;
-    let mut approved = Approval::new(first.0, first.1, &signers);
-    for (record, pin) in changes {
-        if pin.base.as_ref() == Some(&approved.pin.blob) && signers.contains_key(&record.key) {
-            approved = Approval::new(record, pin, &signers);
-            signers = list(pin)?;
+    let mut lost = BTreeSet::new();
+    loop {
+        let mut steps = vec![first];
+        let mut signers = list(changes[first].1)?;
+        for (index, (record, pin)) in changes.iter().enumerate() {
+            let from = changes[steps[steps.len() - 1]].1;
+            if !lost.contains(&index)
+                && pin.base.as_ref() == Some(&from.blob)
+                && signers.contains_key(&record.key)
+            {
+                steps.push(index);
+                signers = list(pin)?;
+            }
+        }
+        let mut dropped = None;
+        for pair in steps.windows(2) {
+            let key = &changes[pair[1]].0.key;
+            if let Some(rival) = rival(&changes, &steps, pair[0], key, &list)? {
+                dropped = Some((pair[1], rival));
+                break;
+            }
+        }
+        match dropped {
+            None => {
+                let steps = steps.into_iter().map(|index| changes[index]).collect();
+                return Ok(Followed::Changes(steps, signers));
+            }
+            Some((step, rival)) if lost.contains(&rival) => {
+                let id = |index: usize| visible_path(&changes[index].0.id);
+                return Ok(Followed::Unclear(format!(
+                    "{SIGNERS} was changed in two ways that drop each other's key, in the records {} \
+                     and {}; remove the one you did not make",
+                    id(step),
+                    id(rival)
+                )));
+            }
+            Some((step, _)) => {
+                lost.insert(step);
+            }
         }
     }
-    Ok(Trust {
-        approved: Some(approved),
-        signers,
-    })
+}
+
+/// A change that is none of `steps` and drops `key`, by itself or after others like it, starting from
+/// the list that the step `from` approved.
+fn rival(
+    changes: &[(&Record, &Pin)],
+    steps: &[usize],
+    from: usize,
+    key: &str,
+    list: &impl Fn(&Pin) -> Result<Signers>,
+) -> Result<Option<usize>> {
+    let mut seen: BTreeSet<usize> = steps.iter().copied().collect();
+    let mut open = vec![from];
+    while let Some(from) = open.pop() {
+        let signers = list(changes[from].1)?;
+        for (index, (record, pin)) in changes.iter().enumerate() {
+            if pin.base.as_ref() == Some(&changes[from].1.blob)
+                && signers.contains_key(&record.key)
+                && seen.insert(index)
+            {
+                if !list(pin)?.contains_key(key) {
+                    return Ok(Some(index));
+                }
+                open.push(index);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The list of signers that `pin` names, as this clone has it.
+pub(crate) fn signed_list(repo: &Repo, pin: &Pin) -> Result<Signers> {
+    let bytes = repo.blob(&pin.blob)?;
+    if pin.sha256 != Some(sha256(&bytes)) {
+        bail!("blob {} is not the {SIGNERS} that was signed", pin.blob);
+    }
+    parse_signers(&text(bytes)?)
+}
+
+fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Trust> {
+    let written = || parse_signers(&read(repo, SIGNERS)?);
+    let list = |pin: &Pin| match current {
+        Some(entry) if pin.holds(entry) => written(),
+        _ => signed_list(repo, pin),
+    };
+    let records: Vec<&Record> = records.iter().collect();
+    match follow(&records, list)? {
+        Followed::Unclear(why) => bail!(why),
+        // Nothing signed yet: the file as written says who may sign it.
+        Followed::Nothing => Ok(Trust {
+            approved: None,
+            signers: current.map_or_else(|| Ok(Signers::new()), |_| written())?,
+        }),
+        Followed::Changes(changes, signers) => {
+            let (record, pin) = changes[changes.len() - 1];
+            // Whoever signed it was on the list before, and may have left it with this change.
+            let before = match changes.len() {
+                1 => list(pin)?,
+                len => list(changes[len - 2].1)?,
+            };
+            Ok(Trust {
+                approved: Some(Approval::new(record, pin, &before)),
+                signers,
+            })
+        }
+    }
 }
 
 /// The state of every file in `rev`.

@@ -8,7 +8,7 @@ use std::process::{Command, Output, Stdio};
 use countersign::audit::{self, Report, State};
 use countersign::config::{CONFIG, Config, RECORDS, SIGNERS};
 use countersign::git::Repo;
-use countersign::record::{self, Kind};
+use countersign::record::{self, Body, Kind, Pin};
 use countersign::tui::{App, Flow};
 use jiff::{SignedDuration, Timestamp};
 use ratatui::Terminal;
@@ -1252,6 +1252,136 @@ fn a_second_first_signature_is_an_error() {
     record::sign(&repo.repo(), &repo.key("bob"), &body, |_| true).unwrap();
     assert!(repo.try_report().is_err());
     assert_eq!(repo.cli(&["check"]).0, 2);
+}
+
+/// Sign that the signers go from the blob `base` to `to`, dated `created`.
+fn sign_signers(repo: &Fixture, key: &str, base: &str, to: &str, created: Timestamp) {
+    repo.write(SIGNERS, to);
+    let entry = repo.repo().worktree_entry(SIGNERS).unwrap().unwrap();
+    // The list itself must be in the clone.
+    repo.git(&["hash-object", "-w", SIGNERS]);
+    let pin = Pin {
+        path: entry.path,
+        mode: entry.mode,
+        blob: entry.blob,
+        sha256: entry.sha256,
+        base: Some(base.to_owned()),
+    };
+    let mut body = Body::new(Kind::Audit, None, vec![pin], Vec::new());
+    body.created = created;
+    record::sign(&repo.repo(), &repo.key(key), &body, |_| true).unwrap();
+}
+
+fn hours_ago(hours: i64) -> Timestamp {
+    Timestamp::now() - SignedDuration::from_hours(hours)
+}
+
+/// Alice and bob may sign, and the blob that says so. Then only alice may, says alice, two hours ago.
+fn bob_dropped() -> (Fixture, String) {
+    let repo = Fixture::new("sha256");
+    let both = repo.signer("alice") + &repo.signer("bob");
+    repo.write(SIGNERS, &both);
+    repo.commit("both");
+    let created = hours_ago(9);
+    let report = repo.report();
+    let files: Vec<_> = report.files.iter().filter(|f| f.blocks()).collect();
+    let mut body = report.body(Kind::Audit, None, &files);
+    body.created = created;
+    record::sign(&repo.repo(), &repo.key("alice"), &body, |_| true).unwrap();
+    repo.commit("audit");
+    let blob = blob_of(&repo, SIGNERS);
+    sign_signers(&repo, "alice", &blob, &repo.signer("alice"), hours_ago(2));
+    repo.commit("drop bob");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    (repo, blob)
+}
+
+#[test]
+fn a_dropped_key_cannot_come_back_with_an_earlier_date() {
+    let (repo, both) = bob_dropped();
+    let mine = repo.signer("alice") + &repo.signer("bob") + "# bob again\n";
+    sign_signers(&repo, "bob", &both, &mine, hours_ago(5));
+    repo.commit("backdate");
+    repo.write("a/one.rs", "fn one() { evil() }\n");
+    repo.commit("edit");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert_eq!(repo.waiting(), [SIGNERS, "a/one.rs"]);
+    // The list alice left stands, as if bob had not tried.
+    repo.write(SIGNERS, &repo.signer("alice"));
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+}
+
+#[test]
+fn a_dropped_key_cannot_come_back_from_before_other_changes() {
+    let (repo, both) = {
+        let repo = Fixture::new("sha256");
+        let both = repo.signer("alice") + &repo.signer("bob");
+        repo.write(SIGNERS, &both);
+        repo.sign_all("alice");
+        repo.commit("audit");
+        let blob = blob_of(&repo, SIGNERS);
+        (repo, blob)
+    };
+    // Bob is dropped only by the second change, which does not start from the list he starts from.
+    let later = |hours| Timestamp::now() + SignedDuration::from_hours(hours);
+    let noted = repo.signer("alice") + &repo.signer("bob") + "# noted\n";
+    sign_signers(&repo, "alice", &both, &noted, later(5));
+    let noted = repo.repo().worktree_entry(SIGNERS).unwrap().unwrap().blob;
+    sign_signers(&repo, "alice", &noted, &repo.signer("alice"), later(6));
+    assert_eq!(repo.waiting(), [""; 0]);
+    let mine = repo.signer("alice") + &repo.signer("bob") + "# bob again\n";
+    sign_signers(&repo, "bob", &both, &mine, later(1));
+    assert_eq!(repo.waiting(), [SIGNERS]);
+}
+
+#[test]
+fn two_changes_that_drop_each_others_key_are_an_error() {
+    let (repo, both) = bob_dropped();
+    let good = repo.records();
+    for created in [hours_ago(5), hours_ago(1)] {
+        sign_signers(&repo, "bob", &both, &repo.signer("bob"), created);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("remove the one you did not make"), "{said}");
+        for path in repo.records() {
+            if !good.contains(&path) {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        repo.write(SIGNERS, &repo.signer("alice"));
+        assert_eq!(repo.cli(&["check"]).0, 0);
+    }
+}
+
+#[test]
+fn signers_added_apart_keep_the_earlier_change() {
+    let repo = shared();
+    repo.commit("audit");
+    let both = blob_of(&repo, SIGNERS);
+    let later = |hours| Timestamp::now() + SignedDuration::from_hours(hours);
+    let one = repo.signer("alice") + &repo.signer("bob") + "# one\n";
+    let two = repo.signer("alice") + &repo.signer("bob") + "# two\n";
+    sign_signers(&repo, "bob", &both, &two, later(2));
+    sign_signers(&repo, "alice", &both, &one, later(1));
+    assert_eq!(repo.waiting(), [""; 0]);
+    repo.write(SIGNERS, &two);
+    assert_eq!(repo.waiting(), [SIGNERS]);
+}
+
+#[test]
+fn a_list_of_signers_that_is_back_can_change_again() {
+    let repo = Fixture::audited("sha256");
+    let (alice, bob) = (repo.signer("alice"), repo.signer("bob"));
+    let later = |hours| Timestamp::now() + SignedDuration::from_hours(hours);
+    let blob = || repo.repo().worktree_entry(SIGNERS).unwrap().unwrap().blob;
+    let first = blob();
+    sign_signers(&repo, "alice", &first, &bob, later(1));
+    sign_signers(&repo, "bob", &blob(), &alice, later(2));
+    assert_eq!(blob(), first);
+    sign_signers(&repo, "alice", &first, &format!("{bob}# again\n"), later(3));
+    assert!(!repo.waiting().contains(&SIGNERS.to_owned()));
 }
 
 #[test]
