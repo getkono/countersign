@@ -16,7 +16,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Widget};
 
-use crate::audit::{File, State};
+use crate::audit::{File, State, Version};
 use crate::code::{Code, Name, VARIANT};
 use crate::config::{Config, Row, effects};
 use crate::git::{Entry, Repo, SUBMODULE, sha256};
@@ -50,8 +50,14 @@ impl Preview {
 
     /// What changed in `file` since its last audit, or all of it when there was none or for `whole`.
     ///
-    /// With `uncommitted`, as the working tree has it.
-    pub fn load(repo: &Repo, file: &File, whole_file: bool, uncommitted: bool) -> Self {
+    /// With `uncommitted`, as the working tree has it. With `against`, compared with that version instead.
+    pub fn load(
+        repo: &Repo,
+        file: &File,
+        whole_file: bool,
+        uncommitted: bool,
+        against: Option<&Version>,
+    ) -> Self {
         let path = &file.entry.path;
         if file.gone {
             return Self::removed(repo, file);
@@ -70,8 +76,14 @@ impl Preview {
         } else {
             repo.blob(&file.entry.blob)
         };
-        let old = compared(file, uncommitted).map(|base| repo.blob(base));
-        let old = old.transpose();
+        let since = against.map_or("last audit".to_owned(), Version::label);
+        let old = match against {
+            Some(version) => Side::signed(repo, since.clone(), version.pin.as_ref())
+                .map(|side| Some(side.content)),
+            None => compared(file, uncommitted)
+                .map(|base| repo.blob(base))
+                .transpose(),
+        };
         let (new, old) = match (new, old) {
             (Ok(new), Ok(old)) => (new, old),
             (Err(err), _) | (_, Err(err)) => return Self::note(name, format!("{err:#}")),
@@ -86,7 +98,9 @@ impl Preview {
         }
         // Compared as bytes: a control file on disk may differ from what git made its blob ID of.
         if old.as_ref() == Some(&new) {
-            let note = if uncommitted {
+            let note = if against.is_some() {
+                &format!("Same content as the {since}.")
+            } else if uncommitted {
                 "The checkout has the content of the last audit. What is committed differs."
             } else {
                 "Same content as the last audit. Its mode changed, or it was removed and is back."
@@ -108,7 +122,7 @@ impl Preview {
             Some(old) if !whole_file => {
                 let old = visible(&old);
                 (
-                    format!("{name}{mode}  since last audit"),
+                    format!("{name}{mode}  since {since}"),
                     diff(path, &old, &new),
                 )
             }

@@ -64,6 +64,7 @@ A file you audited before is shown whole, with what did not change in grey. `c` 
 | `enter` | Go to where that name is defined, or to the file it names |
 | `u` | List where it is used, tests included |
 | `ctrl-o` | Go back to before the jump |
+| `b` | Compare with any version that was ever signed, instead of the last audit |
 | `m` | Write a note on this line |
 | `e` | Open your editor at this line |
 

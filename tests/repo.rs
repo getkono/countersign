@@ -2497,10 +2497,12 @@ fn the_help_fits() {
         "w  Waived: this version may ship although nobody",
         "⊘ withdrawn",
         "nobody has to read it",
-        "Hold shift to select text.",
     ] {
         assert!(said.contains(part), "{part}: {said}");
     }
+    press(&mut app, &"j".repeat(30));
+    let said = screen(&mut app);
+    assert!(said.contains("Hold shift to select text."), "{said}");
     // On a small screen the rest of it is further down.
     assert!(!screen_at(&mut app, 80).contains("nobody has to read it"));
     for _ in 0..60 {
@@ -2513,11 +2515,7 @@ fn the_help_fits() {
     // An open file has keys of its own.
     press(&mut app, "n\n?");
     let said = screen(&mut app);
-    for part in [
-        "In an open file",
-        "back to the files",
-        "nobody has to read it",
-    ] {
+    for part in ["In an open file", "nobody has to read it"] {
         assert!(said.contains(part), "{part}: {said}");
     }
 }
@@ -5155,4 +5153,54 @@ fn a_change_waits_for_an_open_dialog_and_a_failed_read_is_said_once() {
         "{said}"
     );
     assert_eq!(app.bodies().len(), 1);
+}
+
+#[test]
+fn a_file_is_compared_with_any_version_that_was_signed() {
+    let repo = Fixture::audited("sha256");
+    for text in ["fn one() { 1 }\n", "fn one() { 2 }\n"] {
+        repo.write("a/one.rs", text);
+        repo.commit("edit");
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    }
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    click(&mut app, "one.rs");
+    // It is audited, so nothing is taken out here until another version is chosen.
+    let said = screen_at(&mut app, 200);
+    assert!(
+        !said.contains("since") && said.contains("fn one() { 2 }"),
+        "{said}"
+    );
+    press(&mut app, "b");
+    let said = screen_at(&mut app, 200);
+    assert!(said.contains("compare a/one.rs with"), "{said}");
+    assert!(said.matches("audited").count() >= 3, "{said}");
+    // The last one is what is there now.
+    press(&mut app, "j\n");
+    assert!(screen_at(&mut app, 200).contains("Same content as the"));
+    press(&mut app, "bj\n");
+    let said = screen_at(&mut app, 200);
+    assert!(
+        said.contains("- fn one() { 1 }") || said.contains("-fn one() { 1 }"),
+        "{said}"
+    );
+    assert!(said.contains("since audited"), "{said}");
+    // The choice stays when something else changes, and a version can be given up again.
+    repo.write("b/other.rs", "");
+    repo.commit("other");
+    update(&repo, &mut app);
+    assert!(screen_at(&mut app, 200).contains("since audited"));
+    press(&mut app, "bg\n");
+    assert!(!screen_at(&mut app, 200).contains("since audited"));
+
+    // Whoever marks it is told what they looked at, and signs the change since the last audit.
+    repo.write("a/one.rs", "fn one() { 3 }\n");
+    repo.commit("edit");
+    update(&repo, &mut app);
+    press(&mut app, "bG\n");
+    screen(&mut app);
+    press(&mut app, "aa");
+    assert!(screen_at(&mut app, 200).contains("you see what changed since the audited"));
+    let base = app.bodies()[0].files[0].base.clone();
+    assert_eq!(base.unwrap().len(), 64);
 }

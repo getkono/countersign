@@ -20,7 +20,7 @@ use ratatui::widgets::{
     Block, BorderType, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
-use crate::audit::{self, File, Report, State};
+use crate::audit::{self, File, Report, State, Version};
 use crate::code::Name;
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
 use crate::git::{Behind, Checkout, Repo, SUBMODULE};
@@ -40,12 +40,14 @@ mod note;
 mod outline;
 mod signers;
 mod tier;
+mod versions;
 
 use history::View;
 use names::{Left, Names, Pick};
 use note::Draft;
 use signers::Board;
 use tier::{Choice, Confirm};
+use versions::Versions;
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
 pub const GREEN: Color = Color::Rgb(166, 209, 137);
@@ -70,9 +72,9 @@ E C            open, close all folders
 .              choose any file, or pass over them again
 t              change the tier of a file or folder
 T              the tier of all that no nearer entry covers
+b              compare with another version of the file
 H              who audited it when, and compare versions
-r              read the checkout again now. It happens by
-               itself soon after something changes
+r              read the checkout again now
 e              open your editor at the file
 M              all notes
 S              who may sign, and for what
@@ -101,6 +103,7 @@ ctrl-o         back to before the jump
 o              the outline: choose, enter to go there
 m              write a note on this line
 e              open your editor at this line
+b              compare with another version of the file
 t              change the tier of this file
 H              who audited it when, and compare versions
 V              the version, and how it was built
@@ -186,6 +189,8 @@ enum Mode {
     Confirm(Confirm),
     /// Who may sign for what.
     Signers(Board),
+    /// What to compare the selected file with.
+    Versions(Versions),
     History(Box<View>),
     Leave,
 }
@@ -232,6 +237,8 @@ pub struct App {
     previews: BTreeMap<usize, Preview>,
     /// Files shown whole although they were audited before.
     whole: BTreeSet<usize>,
+    /// What each of these files is compared with, instead of the last audit.
+    against: BTreeMap<usize, Version>,
     /// Whether function bodies are folded, in every file.
     folded: bool,
     /// Whether the selected file is open, with the keys for it and the screen to itself.
@@ -285,6 +292,7 @@ impl App {
             withdrawals: BTreeMap::new(),
             previews: BTreeMap::new(),
             whole: BTreeSet::new(),
+            against: BTreeMap::new(),
             folded: false,
             reading: false,
             outlining: false,
@@ -384,6 +392,9 @@ impl App {
             if let Some(preview) = old.previews.remove(&from).filter(|_| same) {
                 self.previews.insert(to, preview);
                 self.show_notes(to);
+            }
+            if let Some(version) = old.against.remove(&from) {
+                self.against.insert(to, version);
             }
             if old.whole.contains(&from) {
                 self.whole.insert(to);
@@ -641,6 +652,10 @@ impl App {
                 return Flow::Stay;
             }
             Mode::Confirm(confirm) => return self.confirm_key(confirm, key.code),
+            Mode::Versions(open) => {
+                self.versions_key(open, key.code);
+                return Flow::Stay;
+            }
             Mode::Signers(board) => {
                 self.signers_key(board, key.code, ctrl);
                 return Flow::Stay;
@@ -737,6 +752,13 @@ impl App {
                     } else {
                         // Stay here, so nobody loses their place or signs a file they have not seen.
                         self.marks.insert(index, Mark::Audit);
+                        if let Some(version) = self.against.get(&self.selected) {
+                            let text = format!(
+                                "Marked as audited, but you see what changed since the {}.",
+                                version.label()
+                            );
+                            self.message = Some((AMBER, text));
+                        }
                         let hidden = self.text().map_or(0, |text| text.hidden());
                         if hidden > 0 {
                             let text = format!(
@@ -774,6 +796,7 @@ impl App {
             KeyCode::Char('t') => self.choose_tier(false),
             KeyCode::Char('T') => self.choose_tier(true),
             KeyCode::Char('H') => self.open_history(),
+            KeyCode::Char('b') => self.choose_version(),
             KeyCode::Char('S') => self.open_signers(),
             KeyCode::Char('.') => {
                 self.every = !self.every;
@@ -855,7 +878,8 @@ impl App {
     /// Whether there is something to compare the selected file with.
     fn is_compared(&self) -> bool {
         self.current().is_some_and(|(_, file)| {
-            compared(file, self.is_uncommitted(file)).is_some() && !file.gone
+            let is_against = self.against.contains_key(&self.selected);
+            (is_against || compared(file, self.is_uncommitted(file)).is_some()) && !file.gone
         })
     }
 
@@ -939,6 +963,12 @@ impl App {
             }
             return Flow::Stay;
         }
+        if let Mode::Versions(_) = &self.mode {
+            if let Mode::Versions(open) = std::mem::replace(&mut self.mode, Mode::Browse) {
+                self.versions_mouse(open, at, by);
+            }
+            return Flow::Stay;
+        }
         if let Mode::History(_) = &self.mode {
             if let Mode::History(view) = std::mem::replace(&mut self.mode, Mode::Browse) {
                 self.message = None;
@@ -947,7 +977,7 @@ impl App {
             return Flow::Stay;
         }
         match &mut self.mode {
-            Mode::Browse | Mode::Pick(_) | Mode::History(_) => {}
+            Mode::Browse | Mode::Pick(_) | Mode::Versions(_) | Mode::History(_) => {}
             Mode::Tier(choice) => {
                 let picked = (by == 0).then(|| choice.at(at)).flatten();
                 if let Some((path, to)) = picked {
@@ -1107,6 +1137,7 @@ impl App {
             Mode::Tier(_) => self.draw_tiers(frame),
             Mode::Confirm(_) => self.draw_confirm(frame),
             Mode::Signers(_) => self.draw_signers(frame),
+            Mode::Versions(_) => self.draw_versions(frame),
             Mode::Browse | Mode::History(_) | Mode::Leave => {}
         }
     }
@@ -1292,7 +1323,8 @@ impl App {
                 }
                 Some((_, file)) => {
                     let whole = self.whole.contains(&self.selected);
-                    Preview::load(&self.repo, file, whole, self.is_uncommitted(file))
+                    let against = self.against.get(&self.selected);
+                    Preview::load(&self.repo, file, whole, self.is_uncommitted(file), against)
                 }
                 None => {
                     let node = &self.nodes[self.selected];
@@ -1435,6 +1467,10 @@ impl App {
             }
             Mode::Pick(_) => {
                 frame.render_widget(" enter to go there, esc to stay".fg(MUTED), area);
+                return;
+            }
+            Mode::Versions(_) => {
+                frame.render_widget(" enter to compare, esc to cancel".fg(MUTED), area);
                 return;
             }
             Mode::Tier(_) => {
