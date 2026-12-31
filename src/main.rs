@@ -320,6 +320,7 @@ fn print(report: &Report) {
             }
             State::New if file.gone => println!("  removed  {path}  (no audit of it counts)"),
             State::New if file.tier == Tier::Locked => println!("  new      {path}"),
+            State::New => println!("  {label}  {path}  (never audited)"),
             State::Waived { by, on, reason } if file.gone => {
                 println!("  waived   {path}  (removed; {})", why(by, on, reason));
             }

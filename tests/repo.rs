@@ -918,6 +918,22 @@ fn outside_and_warn_files_never_block() {
 }
 
 #[test]
+fn a_warn_file_that_was_never_audited_is_reported() {
+    let repo = Fixture::new("sha256");
+    repo.sign(
+        "alice",
+        Kind::Audit,
+        &[CONFIG, SIGNERS, "a/one.rs", "a/two.rs"],
+    );
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("warning  a/Cargo.toml  (never audited)"),
+        "{said}"
+    );
+}
+
+#[test]
 fn generated_files_are_left_to_other_tools() {
     let config = SCOPE.replacen("warn", "generated = ['a/Cargo.lock']\nwarn", 1);
     let repo = Fixture::new("sha256");
