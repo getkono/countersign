@@ -117,7 +117,7 @@ In the tree, press `t` on a file or folder, or `T` for the whole repository, or 
 
 ```sh
 countersign tier crates/core locked   # asks first; --yes does not
-countersign why crates/core/src/a.rs  # the tier of a file, and the entry that decides it
+countersign why crates/core/src/a.rs  # its tier, the entry that decides it, and who may sign
 ```
 
 Either way you see the exact edit and every file that changes tier before anything is written, and nothing is
@@ -207,7 +207,8 @@ version = 1
 Configs of 0.1.0-rc.4 and older are refused. `paths` of a scope become `locked` entries and `ignore` becomes
 `open`, both without the `**` at the end. `warn` and `generated` become entries with that tier. Then decide
 about the rest. `base` is gone: the review compares with the main branch of `origin`, or with the one in
-`git config countersign.base`.
+`git config countersign.base`. The old `signers` file is not read any more either: each of its lines becomes a
+table in `signers.toml`.
 
 ```toml
 # signers.toml
@@ -289,10 +290,9 @@ conflict.
   tool where your release is decided. `check` says how many files it left to you.
 - `config.toml` and `signers.toml` are always locked.
 - A change to `signers.toml` counts only when signed by a key that could change the list before it: not retired,
-  and without `only`. The first
-  signature is trusted as it is. A date proves nothing here: when two changes start from the same list and
-  one of them, or a change that follows it, drops, limits or retires the key that signed the other, that one wins. Otherwise the
-  earlier one does. When both sides drop a key that the other one rests on, `check` cannot tell, and exits 2
+  and without `only`. The first signature is trusted as it is. A date proves nothing here: when two changes
+  start from the same list and one of them, or a change that follows it, drops, limits or retires the key that
+  signed the other, that one wins. Otherwise the earlier one does. When both sides drop a key that the other one rests on, `check` cannot tell, and exits 2
   until you remove the one you did not make.
 - Removing a key drops every audit it signed, removals included. A file that only a dropped key recorded
   still counts as removed once it is gone. What a key saw stays true after it is dropped: a file it
