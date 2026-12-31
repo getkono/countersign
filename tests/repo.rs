@@ -3215,6 +3215,20 @@ fn taking_a_removed_file_out_of_its_tier_says_so() {
     assert!(said.contains("  a/one.rs  locked -> generated"), "{said}");
 }
 
+#[test]
+fn a_removed_file_gets_no_scope_of_its_own() {
+    let repo = Fixture::new("sha256");
+    let config = SCOPE.replace("a/Cargo.toml", "b/other.rs");
+    repo.write(CONFIG, &config);
+    repo.sign_all("alice");
+    fs::remove_file(repo.root().join("b/other.rs")).unwrap();
+    repo.commit("remove");
+    let (code, said) = tier(&repo, ".", &["b/other.rs", "locked", "--yes"], "");
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("new scope `b` would match no file"), "{said}");
+    assert_eq!(config_of(&repo), config);
+}
+
 /// The review again after the config was written, as `run` does it.
 fn configured(repo: &Fixture, app: App) -> App {
     let mut fresh = App::new(repo.repo(), repo.report(), "HEAD");

@@ -449,13 +449,17 @@ pub fn plan(text: &str, paths: &Paths, path: &str, to: Tier) -> Result<Change> {
     }
     let used = |scope: &Scope| paths.there.iter().any(|path| scope.contains(path));
     for is in after.scopes.iter().filter(|scope| !used(scope)) {
-        if before
-            .scopes
-            .iter()
-            .any(|was| was.name == is.name && used(was))
-        {
-            let name = visible_line(&is.name);
-            bail!("scope `{name}` would match no file. Take it out of {CONFIG} by hand");
+        let name = visible_line(&is.name);
+        match before.scopes.iter().find(|was| was.name == is.name) {
+            None => bail!(
+                "cannot set {shown} to {to}: the new scope `{name}` would match no file. \
+                 Add it to another scope in {CONFIG} by hand"
+            ),
+            Some(was) if used(was) => {
+                bail!("scope `{name}` would match no file. Take it out of {CONFIG} by hand")
+            }
+            // It matched none before either.
+            Some(_) => {}
         }
     }
     let moved = paths.all().filter_map(|file| {
@@ -985,6 +989,17 @@ paths   = [ 'a/**' ]
         let text = "[scope.a]\npaths = ['a/one.rs']";
         let said = refused(text, "a/one.rs", Tier::Outside);
         assert!(said.contains("scope `a` would match no file"), "{said}");
+        // Nor is one made for a file that is gone.
+        let text = "warn = ['a/gone.rs']";
+        let said = refused(text, "a/gone.rs", Tier::Locked);
+        assert!(said.contains("new scope `a` would match no file"), "{said}");
+        // One that has other files can take it.
+        let text = format!("{text}\n[scope.a]\npaths = ['a/one.rs']");
+        let edited = changed(&text, "a/gone.rs", Tier::Locked);
+        assert!(edited.contains("['a/one.rs', \"a/gone.rs\"]"), "{edited}");
+        // The same scope without a file before is not this edit's doing.
+        let text = "[scope.x]\npaths = ['x/**']";
+        assert!(change(text, "b/one.rs", Tier::Warn).is_ok());
         assert!(refused(text, CONFIG, Tier::Warn).contains("always locked"));
     }
 
