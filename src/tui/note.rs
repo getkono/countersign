@@ -83,6 +83,10 @@ impl App {
         let notes = self.notes.iter().filter(|note| note.path == *path);
         let notes: Vec<Note> = notes.cloned().collect();
         if let Some(text) = self.previews.get_mut(&node).and_then(Preview::text) {
+            text.set_notes(notes.clone());
+        }
+        let aside = self.aside.as_mut().filter(|aside| aside.node == node);
+        if let Some(text) = aside.and_then(|aside| aside.preview.text()) {
             text.set_notes(notes);
         }
     }

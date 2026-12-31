@@ -23,6 +23,32 @@ pub struct Shown {
     pub number: Option<usize>,
     /// Whether it was added or taken out since the last audit.
     pub changed: bool,
+    /// Side by side, the old line and the column its text starts in.
+    pub beside: Option<(Line<'static>, usize)>,
+}
+
+/// The least width to show two versions side by side in.
+pub const ROOM: u16 = 120;
+
+/// Where each `query` in `said` is. Capital letters only matter when the query has one.
+pub fn matches(said: &str, query: &str) -> Vec<Range<usize>> {
+    let exact = query.contains(char::is_uppercase);
+    let same = |a: char, b: char| a == b || !exact && a.to_lowercase().eq(b.to_lowercase());
+    let mut found = Vec::new();
+    if query.is_empty() {
+        return found;
+    }
+    for (start, _) in said.char_indices() {
+        let mut there = said[start..].char_indices();
+        let fits = query
+            .chars()
+            .all(|c| there.next().is_some_and(|(_, is)| same(is, c)));
+        if fits {
+            let end = there.next().map_or(said.len(), |(at, _)| start + at);
+            found.push(start..end);
+        }
+    }
+    found
 }
 
 impl Shown {
@@ -96,6 +122,8 @@ impl Picked {
 
 struct Row {
     shown: Line<'static>,
+    /// Its part of the old line, when that is shown beside it.
+    beside: Option<Line<'static>>,
     /// The line it is from, or the first one it stands for.
     from: usize,
     kind: RowKind,
@@ -172,6 +200,7 @@ impl Text {
             text: column,
             number: None,
             changed: true,
+            beside: None,
         });
         let before = self.lines.len();
         self.lines.splice(0..0, shown);
@@ -201,6 +230,36 @@ impl Text {
             })
             .collect();
         self
+    }
+
+    /// Whether it has two versions side by side.
+    fn is_split(&self) -> bool {
+        self.lines.iter().any(|line| line.beside.is_some())
+    }
+
+    /// How wide the old version is and how wide the new one, in a pane of this width.
+    fn halves(&self, width: u16) -> (u16, u16) {
+        if !self.is_split() {
+            return (0, width);
+        }
+        let old = width.saturating_sub(1) / 2;
+        (old, width.saturating_sub(old + 1))
+    }
+
+    /// Take over the notes, the folds and the place of `old`, which showed the same another way.
+    pub fn follow(&mut self, old: &Self) {
+        self.set_notes(old.notes.iter().map(|(.., note)| note.clone()).collect());
+        if old.hidden() > 0 {
+            self.fold(true);
+        }
+        let above = match old.target {
+            Some((_, above)) => above,
+            None if old.rows.is_empty() => return,
+            None => Some(old.above()),
+        };
+        if let Some(number) = old.number() {
+            self.go_to(number, above);
+        }
     }
 
     /// Close or open every fold.
@@ -286,15 +345,37 @@ impl Text {
         let (top, at) = (line(self.top), line(self.cursor));
         let into = self.cursor.saturating_sub(self.row(at));
         self.width = width;
+        let (left, width) = self.halves(width);
         self.rows.clear();
         let mut from = 0;
         while let Some(line) = self.lines.get(from) {
             let mut closed = self.folds.iter().filter(|fold| fold.closed);
             let fold = closed.find(|fold| fold.first == from);
-            let row = |kind| move |shown| Row { shown, from, kind };
+            let row = |kind| {
+                move |shown| Row {
+                    shown,
+                    beside: None,
+                    from,
+                    kind,
+                }
+            };
             let Some(Fold { first, last, .. }) = fold else {
+                let first = self.rows.len();
                 let rows = line.rows(width, None).into_iter();
                 self.rows.extend(rows.map(row(RowKind::Line)));
+                if let Some((old, text)) = &line.beside {
+                    let mut old = wrap(old, *text, left);
+                    pad_diff_lines(&mut old, left);
+                    // Both start on one row, and the shorter one waits for the other.
+                    let indent = line.text.min(usize::from(width).saturating_sub(3));
+                    while self.rows.len() < first + old.len() {
+                        self.rows
+                            .push(row(RowKind::Line)(" ".repeat(indent).into()));
+                    }
+                    for (row, old) in self.rows[first..].iter_mut().zip(old) {
+                        row.beside = Some(old);
+                    }
+                }
                 for (_, same, note) in self.notes.iter().filter(|(line, ..)| *line == from) {
                     let mut text = visible_line(&note.text);
                     if !same {
@@ -439,6 +520,61 @@ impl Text {
                 })
         };
         if let Some((line, name)) = found {
+            self.choose(line, name);
+        }
+    }
+
+    /// Where a search starts: the line, and what is chosen in it.
+    pub fn spot(&self) -> (usize, Option<usize>) {
+        (self.at(), self.chosen().map(|chosen| chosen.start))
+    }
+
+    /// Choose the next `query` after `from`, or the one before, and go on at the other end. One at the
+    /// start of `from` counts when nothing is chosen there. Says whether there is any.
+    pub fn search(
+        &mut self,
+        query: &str,
+        (from, chosen): (usize, Option<usize>),
+        forward: bool,
+    ) -> bool {
+        let len = self.lines.len();
+        // The line itself comes twice: what is beyond `from` first, and the rest of it last.
+        let found = (0..=len).find_map(|by| {
+            if len == 0 {
+                return None;
+            }
+            let by_line = if forward { by } else { len - by };
+            let line = (from + by_line) % len;
+            let mut found = matches(&self.lines[line].said().0, query).into_iter();
+            let is_beyond = |at: &Range<usize>| match (by, chosen) {
+                (0, Some(chosen)) if forward => at.start > chosen,
+                (0, Some(chosen)) => at.start < chosen,
+                (0, None) => forward,
+                _ => true,
+            };
+            let found = if forward {
+                found.find(is_beyond)
+            } else {
+                found.rfind(is_beyond)
+            };
+            Some((line, found?))
+        });
+        let Some((line, at)) = found else {
+            return false;
+        };
+        if self.open(line) || self.rows.is_empty() || self.stale {
+            self.target = Some((line, None));
+            self.chosen = Some((line, at));
+        } else {
+            self.target = None;
+            self.choose(line, at);
+        }
+        true
+    }
+
+    /// Choose the text at `name` in a line, and go to the row it is on.
+    fn choose(&mut self, line: usize, name: Range<usize>) {
+        {
             let (_, moves) = self.lines[line].said();
             let to = self.lines[line].text + shown_at(&moves, name.start);
             self.cursor = self.row(line);
@@ -460,7 +596,7 @@ impl Text {
 
     /// The cells left empty before each row of a line but its first.
     fn indent(&self, line: usize) -> usize {
-        let most = usize::from(self.width).saturating_sub(3);
+        let most = usize::from(self.halves(self.width).1).saturating_sub(3);
         self.lines[line].text.min(most)
     }
 
@@ -504,12 +640,20 @@ impl Text {
     /// chosen already.
     pub fn point(&mut self, row: usize, column: usize, is_path: impl Fn(&str) -> bool) -> bool {
         let old = self.picked().and(self.chosen.take());
+        let column = match self.halves(self.width).0 {
+            0 => Some(column),
+            left => column.checked_sub(usize::from(left) + 1),
+        };
         self.cursor = (self.top + row).min(self.rows.len().saturating_sub(1));
         let Some(row) = self
             .rows
             .get(self.cursor)
             .filter(|row| row.kind == RowKind::Line)
         else {
+            return false;
+        };
+        // Names are only found in the new version.
+        let Some(column) = column else {
             return false;
         };
         let line = row.from;
@@ -543,6 +687,18 @@ impl Text {
         self.chosen.is_some() && self.chosen == old
     }
 
+    /// The number of the first line on the screen.
+    pub fn first_number(&self) -> Option<usize> {
+        let from = self.rows.get(self.top)?.from;
+        self.lines[from..].iter().find_map(|line| line.number)
+    }
+
+    /// What the line with this number says on the screen.
+    pub fn line(&self, number: usize) -> Option<String> {
+        let line = self.lines.iter().find(|line| line.number == Some(number))?;
+        Some(line.line.to_string()[line.text..].to_owned())
+    }
+
     /// The first row shown, how many can be, and how many there are, unless all of them are shown.
     pub fn position(&self) -> Option<(usize, usize, usize)> {
         (self.rows.len() > self.height).then_some((self.top, self.height, self.rows.len()))
@@ -564,6 +720,18 @@ impl Text {
         let end = self.rows.len().min(self.top + self.height);
         self.cursor = self.cursor.clamp(self.top, end.max(self.top + 1) - 1);
         let rows = &self.rows[self.top..end];
+        let (left, width) = self.halves(area.width);
+        let area = Rect {
+            x: area.right() - width,
+            width,
+            ..area
+        };
+        for (row, y) in rows.iter().zip(area.y..).filter(|_| left > 0) {
+            if let Some(old) = &row.beside {
+                buf.set_line(area.x - left - 1, y, old, left);
+            }
+            buf.set_line(area.x - 1, y, &"│".fg(ACCENT).into(), 1);
+        }
         let mut shown: Vec<Line> = rows.iter().map(|row| row.shown.clone()).collect();
         if let Some(chosen) = self.chosen().filter(|_| reading) {
             let line = &self.lines[self.at()];
@@ -598,6 +766,31 @@ impl Text {
 mod tests {
     use super::*;
 
+    #[test]
+    fn text_is_found_whatever_its_case_unless_that_was_typed() {
+        assert_eq!(matches("Ab aB ab", "ab"), [0..2, 3..5, 6..8]);
+        assert_eq!(matches("Ab aB ab aB", "aB"), [3..5, 9..11]);
+        assert_eq!(matches("aaa", "aa"), [0..2, 1..3]);
+        assert_eq!(matches("İx ÄÖ äö", "äö"), [4..8, 9..13]);
+        assert!(matches("a", "").is_empty() && matches("a", "ab").is_empty());
+    }
+
+    #[test]
+    fn a_search_goes_round_both_ways() {
+        let mut text = text(9, &[2, 5], &[]);
+        draw(&mut text, 4);
+        let mut found = Vec::new();
+        for forward in [true, true, true, false, false, false] {
+            let from = text.spot();
+            assert!(!text.search("G", from, forward));
+            assert!(text.search("bcdefg", from, forward));
+            draw(&mut text, 4);
+            found.push(text.spot());
+        }
+        let (two, five) = ((2, Some(1)), (5, Some(1)));
+        assert_eq!(found, [two, five, two, five, two, five]);
+    }
+
     /// Lines of three cells, `wide` of which take three rows.
     fn text(lines: usize, wide: &[usize], changed: &[usize]) -> Text {
         let line = |index: usize| Shown {
@@ -609,6 +802,7 @@ mod tests {
             text: 0,
             number: Some(index + 1),
             changed: changed.contains(&index),
+            beside: None,
         };
         Text::new((0..lines).map(line).collect())
     }
@@ -700,6 +894,7 @@ mod tests {
                 text: 4,
                 number: Some(1),
                 changed: false,
+                beside: None,
             }]);
             let area = Rect::new(0, 0, width, 40);
             let mut buf = Buffer::empty(area);
@@ -739,6 +934,7 @@ mod tests {
             text: 0,
             number: Some(index + 1),
             changed: false,
+            beside: None,
         });
         let mut text = Text::new(lines.collect());
         draw_at(&mut text, 20, 9);

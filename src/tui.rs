@@ -29,7 +29,7 @@ use crate::list::List;
 use crate::notes::{self, Note};
 use crate::preview::{Preview, compared, config_effects, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind, Pin};
-use crate::text::Text;
+use crate::text::{ROOM, Text};
 use crate::version;
 use crate::watch::{self, Watch};
 
@@ -38,6 +38,8 @@ mod history;
 mod names;
 mod note;
 mod outline;
+mod panes;
+mod search;
 mod signers;
 mod tier;
 mod versions;
@@ -45,6 +47,8 @@ mod versions;
 use history::View;
 use names::{Left, Names, Pick};
 use note::Draft;
+use panes::Aside;
+use search::Search;
 use signers::Board;
 use tier::{Choice, Confirm};
 use versions::Versions;
@@ -73,6 +77,8 @@ E C            open, close all folders
 t              change the tier of a file or folder
 T              the tier of all that no nearer entry covers
 b              compare with another version of the file
+d              old and new side by side, or in one column
+/              find a path
 H              who audited it when, and compare versions
 r              read the checkout again now
 e              open your editor at the file
@@ -104,6 +110,10 @@ o              the outline: choose, enter to go there
 m              write a note on this line
 e              open your editor at this line
 b              compare with another version of the file
+d              old and new side by side, or in one column
+/              find text
+|              a second file beside this one, or not
+ctrl-w         go to the other one
 t              change the tier of this file
 H              who audited it when, and compare versions
 V              the version, and how it was built
@@ -191,6 +201,7 @@ enum Mode {
     Signers(Board),
     /// What to compare the selected file with.
     Versions(Versions),
+    Search(Search),
     History(Box<View>),
     Leave,
 }
@@ -239,6 +250,8 @@ pub struct App {
     whole: BTreeSet<usize>,
     /// What each of these files is compared with, instead of the last audit.
     against: BTreeMap<usize, Version>,
+    /// Whether two versions are shown side by side, where there is room.
+    split: bool,
     /// Whether function bodies are folded, in every file.
     folded: bool,
     /// Whether the selected file is open, with the keys for it and the screen to itself.
@@ -246,6 +259,11 @@ pub struct App {
     /// Whether the outline of the open file has the keys.
     outlining: bool,
     outline_list: List,
+    /// The other open file, and whether it is the one on the left or on top.
+    aside: Option<Aside>,
+    aside_first: bool,
+    /// What was looked for last.
+    searched: String,
     /// Whether the tree has to show the selected row. The wheel may leave it behind.
     follow: bool,
     /// Whether the arrows also stop at what nobody reviews.
@@ -259,6 +277,7 @@ pub struct App {
     /// Where things were drawn last, for the mouse.
     tree_area: Rect,
     preview_area: Rect,
+    aside_area: Rect,
     outline_area: Rect,
     buttons: Vec<(Rect, KeyCode)>,
 }
@@ -293,10 +312,14 @@ impl App {
             previews: BTreeMap::new(),
             whole: BTreeSet::new(),
             against: BTreeMap::new(),
+            split: false,
             folded: false,
             reading: false,
             outlining: false,
             outline_list: List::default(),
+            aside: None,
+            aside_first: false,
+            searched: String::new(),
             follow: true,
             every: false,
             mode: Mode::Browse,
@@ -305,6 +328,7 @@ impl App {
             is_stale: false,
             tree_area: Rect::default(),
             preview_area: Rect::default(),
+            aside_area: Rect::default(),
             outline_area: Rect::default(),
             buttons: Vec::new(),
         };
@@ -346,7 +370,9 @@ impl App {
         // The selected row stays where it is on the screen, whatever comes or goes above it.
         let row_of = |app: &Self| app.rows().iter().position(|row| *row == app.selected);
         let above = row_of(&old).and_then(|row| row.checked_sub(old.top));
-        (self.folded, self.every) = (old.folded, old.every);
+        (self.folded, self.every, self.split) = (old.folded, old.every, old.split);
+        self.searched = std::mem::take(&mut old.searched);
+        let mut aside = old.aside.take();
         self.left = std::mem::take(&mut old.left);
         self.keep_names(&mut old);
         let nodes = self.nodes.iter().enumerate();
@@ -398,6 +424,18 @@ impl App {
             }
             if old.whole.contains(&from) {
                 self.whole.insert(to);
+            }
+            if let Some(mut other) = aside.take_if(|aside| aside.node == from) {
+                if !same {
+                    let place = other.preview.text();
+                    let place = place.and_then(|text| Some((text.number()?, text.above())));
+                    other.preview = self.read_node(to);
+                    if let (Some((number, above)), Some(text)) = (place, other.preview.text()) {
+                        text.go_to(number, Some(above));
+                    }
+                }
+                other.node = to;
+                (self.aside, self.aside_first) = (Some(other), old.aside_first);
             }
         }
         let row = row_of(self).zip(above);
@@ -652,6 +690,10 @@ impl App {
                 return Flow::Stay;
             }
             Mode::Confirm(confirm) => return self.confirm_key(confirm, key.code),
+            Mode::Search(search) => {
+                self.search_key(search, key.code, ctrl);
+                return Flow::Stay;
+            }
             Mode::Versions(open) => {
                 self.versions_key(open, key.code);
                 return Flow::Stay;
@@ -703,6 +745,12 @@ impl App {
             KeyCode::Char('d') if ctrl => self.scroll(page / 2),
             KeyCode::Char('u') if ctrl => self.scroll(-page / 2),
             KeyCode::Char('o') if ctrl => self.back(),
+            KeyCode::Char('w') if ctrl => {
+                if !(self.reading && self.swap()) {
+                    let text = "Nothing is open beside this. In an open file, | does that.";
+                    self.message = Some((AMBER, text.to_owned()));
+                }
+            }
             KeyCode::Backspace => self.back(),
             _ if ctrl => {}
             KeyCode::Char('q') if self.marked() == 0 => return Flow::Quit,
@@ -797,6 +845,8 @@ impl App {
             KeyCode::Char('T') => self.choose_tier(true),
             KeyCode::Char('H') => self.open_history(),
             KeyCode::Char('b') => self.choose_version(),
+            KeyCode::Char('d') => self.toggle_split(),
+            KeyCode::Char('/') => self.open_search(),
             KeyCode::Char('S') => self.open_signers(),
             KeyCode::Char('.') => {
                 self.every = !self.every;
@@ -832,6 +882,7 @@ impl App {
         match key {
             _ if ctrl => return false,
             KeyCode::Char('o') => self.open_outline(),
+            KeyCode::Char('|') => self.toggle_aside(),
             KeyCode::Char('m') => self.write_note(),
             KeyCode::Char('u') => self.list_uses(),
             KeyCode::Tab => self.next_name(true),
@@ -900,10 +951,28 @@ impl App {
         }
     }
 
+    /// Change between two versions side by side and one below the other.
+    fn toggle_split(&mut self) {
+        self.split = !self.split;
+        let is_compared = self.previews.get(&self.selected);
+        let is_compared = is_compared.is_some_and(Preview::is_compared);
+        let text = if !self.split {
+            "Old and new lines are in one column."
+        } else if !is_compared {
+            "Files that are compared with another version have it beside them now."
+        } else if self.preview_area.width < ROOM {
+            "There is no room for two versions here. Open the file, or make the window wider."
+        } else {
+            "The other version is on the left."
+        };
+        self.message = Some((MUTED, text.to_owned()));
+    }
+
     /// Fold the function bodies of every file, or open them.
     fn toggle_folds(&mut self) {
         self.folded = !self.folded;
-        let previews = self.previews.values_mut();
+        let aside = self.aside.iter_mut().map(|aside| &mut aside.preview);
+        let previews = self.previews.values_mut().chain(aside);
         let texts = previews.filter_map(Preview::text);
         texts.for_each(|text| text.fold(self.folded));
         let text = if self.folded {
@@ -999,11 +1068,11 @@ impl App {
                 return Flow::Stay;
             }
             // Only the keyboard answers these, so a stray click cannot lose what was typed or marked.
-            Mode::Reason(..) | Mode::Note(_) | Mode::Signers(_) | Mode::Leave => {
+            Mode::Reason(..) | Mode::Note(_) | Mode::Signers(_) | Mode::Search(_) | Mode::Leave => {
                 return Flow::Stay;
             }
         }
-        if self.outline_mouse(at, by) {
+        if self.outline_mouse(at, by) || self.aside_mouse(at, by) {
             return Flow::Stay;
         }
         if by != 0 {
@@ -1117,12 +1186,15 @@ impl App {
             self.draw_history(frame, body);
         } else if self.reading {
             self.tree_area = Rect::default();
-            let left = self.draw_outline(frame, body);
+            self.aside_area = Rect::default();
+            let mine = self.draw_aside(frame, body);
+            let left = self.draw_outline(frame, mine);
             self.draw_preview(frame, left);
         } else {
             let [left, right] =
                 Layout::horizontal([Constraint::Percentage(38), Constraint::Fill(1)]).areas(body);
             self.outline_area = Rect::default();
+            self.aside_area = Rect::default();
             self.draw_tree(frame, left);
             self.draw_preview(frame, right);
         }
@@ -1138,7 +1210,7 @@ impl App {
             Mode::Confirm(_) => self.draw_confirm(frame),
             Mode::Signers(_) => self.draw_signers(frame),
             Mode::Versions(_) => self.draw_versions(frame),
-            Mode::Browse | Mode::History(_) | Mode::Leave => {}
+            Mode::Browse | Mode::History(_) | Mode::Search(_) | Mode::Leave => {}
         }
     }
 
@@ -1317,57 +1389,65 @@ impl App {
     /// Read the selected file, unless it has been read.
     fn load(&mut self) {
         if !self.previews.contains_key(&self.selected) {
-            let preview = match self.current() {
-                Some((_, file)) if file.tier == Tier::Generated => {
-                    Preview::note(visible_path(&file.entry.path), GENERATED)
-                }
-                Some((_, file)) => {
-                    let whole = self.whole.contains(&self.selected);
-                    let against = self.against.get(&self.selected);
-                    Preview::load(&self.repo, file, whole, self.is_uncommitted(file), against)
-                }
-                None => {
-                    let node = &self.nodes[self.selected];
-                    let note = match (node.locked, node.waiting) {
-                        (0, _) => "Nobody has to read anything in this folder.".to_owned(),
-                        (all, 0) => format!("All {all} files to read are settled."),
-                        (all, waiting) => format!("{waiting} of {all} files need review."),
-                    };
-                    Preview::note(visible_path(&node.path), note)
-                }
-            };
-            let mut preview = preview;
-            if let Some((_, file)) = self.current().filter(|(_, file)| file.entry.path == CONFIG)
-                && file.needs_review()
-                && let Ok(Some(new)) = self.repo.on_disk(CONFIG)
-            {
-                let old = file.base().and_then(|base| self.repo.blob(base).ok());
-                let paths = self.report.paths().map(|(path, _)| path);
-                preview.say_first(config_effects(old.as_deref(), &new, paths));
-            }
-            if self
-                .current()
-                .is_some_and(|(_, file)| file.entry.path == SIGNERS)
-            {
-                preview.say_first(self.report.frozen_rows());
-            }
-            if let Some(text) = preview.text().filter(|_| self.folded) {
-                text.fold(true);
-            }
+            let preview = self.read_node(self.selected);
             self.previews.insert(self.selected, preview);
             self.show_notes(self.selected);
         }
     }
 
+    /// What to show for a row of the tree.
+    fn read_node(&self, index: usize) -> Preview {
+        let node = &self.nodes[index];
+        let Some(file) = node.file.map(|file| &self.report.files[file]) else {
+            let note = match (node.locked, node.waiting) {
+                (0, _) => "Nobody has to read anything in this folder.".to_owned(),
+                (all, 0) => format!("All {all} files to read are settled."),
+                (all, waiting) => format!("{waiting} of {all} files need review."),
+            };
+            return Preview::note(visible_path(&node.path), note);
+        };
+        let path = &file.entry.path;
+        if file.tier == Tier::Generated {
+            return Preview::note(visible_path(path), GENERATED);
+        }
+        let whole = self.whole.contains(&index);
+        let against = self.against.get(&index);
+        let mut preview =
+            Preview::load(&self.repo, file, whole, self.is_uncommitted(file), against);
+        if path == CONFIG
+            && file.needs_review()
+            && let Ok(Some(new)) = self.repo.on_disk(CONFIG)
+        {
+            let old = file.base().and_then(|base| self.repo.blob(base).ok());
+            let paths = self.report.paths().map(|(path, _)| path);
+            preview.say_first(config_effects(old.as_deref(), &new, paths));
+        }
+        if path == SIGNERS {
+            preview.say_first(self.report.frozen_rows());
+        }
+        if let Some(text) = preview.text().filter(|_| self.folded) {
+            text.fold(true);
+        }
+        preview
+    }
+
     fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
         self.load();
         if let Some(preview) = self.previews.get_mut(&self.selected) {
-            self.preview_area = draw_open(frame, area, preview, self.reading);
+            self.preview_area = draw_open(frame, area, preview, self.reading, self.split);
         }
     }
 
     /// What there is to say about the selected file, or about the last key.
     fn status(&self) -> Line<'static> {
+        if let Mode::Search(search) = &self.mode {
+            let typed = visible_line(&search.typed);
+            return if search.is_found {
+                format!(" /{typed}").fg(ACCENT).into()
+            } else {
+                format!(" /{typed}  is not here").fg(RED).into()
+            };
+        }
         if matches!(self.mode, Mode::Leave) {
             return " Quit without signing what you marked? y to quit"
                 .fg(AMBER)
@@ -1467,6 +1547,12 @@ impl App {
             }
             Mode::Pick(_) => {
                 frame.render_widget(" enter to go there, esc to stay".fg(MUTED), area);
+                return;
+            }
+            Mode::Search(_) => {
+                let keys =
+                    " type to search, ↓ next, ↑ previous, enter to stay there, esc to go back";
+                frame.render_widget(cut_to(keys.fg(MUTED).into(), area.width), area);
                 return;
             }
             Mode::Versions(_) => {
@@ -1581,7 +1667,14 @@ impl App {
 }
 
 /// Draw a file in a pane, and return where its text is.
-fn draw_open(frame: &mut Frame, area: Rect, preview: &mut Preview, reading: bool) -> Rect {
+/// Draw a file in a frame, and return where its lines are.
+fn draw_open(
+    frame: &mut Frame,
+    area: Rect,
+    preview: &mut Preview,
+    reading: bool,
+    split: bool,
+) -> Rect {
     let color = if reading { ACCENT } else { MUTED };
     let rows = title_rows(&preview.title, area);
     let title = if rows.is_empty() {
@@ -1598,9 +1691,29 @@ fn draw_open(frame: &mut Frame, area: Rect, preview: &mut Preview, reading: bool
         Constraint::Fill(1),
     ])
     .areas(inner);
+    let is_titled = rows.is_empty();
     frame.render_widget(Paragraph::new(rows), head);
     frame.render_widget("─".repeat(rule.width.into()).fg(MUTED), rule);
+    preview.split(split && body.width >= ROOM);
     preview.render(body, frame.buffer_mut(), reading);
+    if let Some(head) = preview.goes_on() {
+        let titled = if is_titled {
+            Line::raw(&preview.title).width() as u16 + 4
+        } else {
+            1
+        };
+        let place = Rect {
+            x: area.x + titled.min(area.width),
+            width: area.width.saturating_sub(titled + 2),
+            height: 1,
+            ..area
+        };
+        // Too little of it says nothing.
+        if place.width >= 20 {
+            let head = Line::from(vec!["↑ ".fg(color), format!("{head} ").fg(AMBER)]);
+            frame.render_widget(cut_to(head, place.width), place.intersection(area));
+        }
+    }
     if let Some((top, height, all)) = preview.text().and_then(|text| text.position()) {
         let last = all - height;
         let hidden = preview.text().map_or(0, |text| text.hidden());

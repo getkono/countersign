@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
 use karet_core::{BytePos, HighlightSpan, Highlights, ThemeRole, TokenSpan};
-use karet_diff::view::{DiffPalette, unified_lines};
-use karet_diff::{DiffOptions, LineKind, PreparedDiff, diff_text, unified_row};
+use karet_diff::view::{DiffPalette, side_by_side_lines, unified_lines};
+use karet_diff::{DiffOptions, LineKind, PreparedDiff, diff_text, side_by_side_row, unified_row};
 use karet_syntax::{LayeredHighlighter, OutlineExtractor};
 use karet_theme::Theme;
 use karet_treesitter::{LayeredParser, ParserPool, language_id_from_path};
@@ -36,6 +36,20 @@ pub struct Preview {
     pub outline: Vec<Name>,
     body: Body,
     height: usize,
+    /// What is compared, when something is.
+    compared: Option<Compared>,
+}
+
+/// Two versions of a file, to show them another way.
+struct Compared {
+    path: String,
+    old: String,
+    new: String,
+    /// The lines of each function body.
+    bodies: Vec<(usize, usize)>,
+    /// What is above the file.
+    first: Vec<(String, Color)>,
+    is_split: bool,
 }
 
 impl Preview {
@@ -45,6 +59,7 @@ impl Preview {
             outline: Vec::new(),
             body: Body::Note(note.into()),
             height: 0,
+            compared: None,
         }
     }
 
@@ -118,25 +133,86 @@ impl Preview {
             (code.bodies(), code.names(&mut OutlineExtractor::new()))
         });
         outline.retain(|name| name.kind != VARIANT);
-        let (title, lines) = match old {
-            Some(old) if !whole_file => {
-                let old = visible(&old);
-                (
-                    format!("{name}{mode}  since {since}"),
-                    diff(path, &old, &new),
-                )
-            }
-            _ if new.is_empty() => {
+        if let Some(old) = old.filter(|_| !whole_file) {
+            let title = format!("{name}{mode}  since {since}");
+            return Self {
+                outline,
+                ..Self::compare(title, path, visible(&old), new, bodies)
+            };
+        }
+        let (title, lines) = match () {
+            () if new.is_empty() => {
                 return Self::note(format!("{name}{mode}"), "This file is empty.");
             }
-            _ => (format!("{name}{mode}"), whole(path, &new)),
+            () => (format!("{name}{mode}"), whole(path, &new)),
         };
         Self {
             title,
             outline,
             body: Body::Text(Text::new(lines).foldable(bodies)),
             height: 0,
+            compared: None,
         }
+    }
+
+    fn compare(
+        title: String,
+        path: &str,
+        old: String,
+        new: String,
+        bodies: Vec<(usize, usize)>,
+    ) -> Self {
+        let lines = diff(path, &old, &new, false);
+        Self {
+            title,
+            outline: Vec::new(),
+            body: Body::Text(Text::new(lines).foldable(bodies.clone())),
+            height: 0,
+            compared: Some(Compared {
+                path: path.to_owned(),
+                old,
+                new,
+                bodies,
+                first: Vec::new(),
+                is_split: false,
+            }),
+        }
+    }
+
+    /// Show the two versions side by side, or as one. A file on its own stays as it is.
+    pub fn split(&mut self, is_split: bool) {
+        let Some(now) = &mut self.compared else {
+            return;
+        };
+        if now.is_split == is_split {
+            return;
+        }
+        now.is_split = is_split;
+        let lines = diff(&now.path, &now.old, &now.new, is_split);
+        let mut text = Text::new(lines).foldable(now.bodies.clone());
+        if !now.first.is_empty() {
+            text.say_first(now.first.iter().cloned());
+        }
+        if let Body::Text(old) = &self.body {
+            text.follow(old);
+        }
+        self.body = Body::Text(text);
+    }
+
+    pub fn is_compared(&self) -> bool {
+        self.compared.is_some()
+    }
+
+    /// The head of the function or type that goes on above the first line on the screen.
+    pub fn goes_on(&self) -> Option<String> {
+        let text = self.text_ref()?;
+        let first = text.first_number()?;
+        let around = |name: &&Name| name.line < first && first <= name.last;
+        let name = self.outline.iter().rfind(around)?;
+        let head = text.line(name.line)?;
+        let within = name.within.as_ref();
+        let within = within.map_or(String::new(), |name| visible_line(name) + " · ");
+        Some(format!("{} {within}{}", name.line, head.trim()))
     }
 
     /// What changed in the file at `path` from `old` to `new`.
@@ -145,27 +221,29 @@ impl Preview {
         if let Some(note) = without_lines(old, new) {
             return Self::note(title, note);
         }
-        let lines = diff(path, &visible(&old.content), &visible(&new.content));
-        Self {
-            title,
-            outline: Vec::new(),
-            body: Body::Text(Text::new(lines)),
-            height: 0,
-        }
+        let (old, new) = (visible(&old.content), visible(&new.content));
+        Self::compare(title, path, old, new, Vec::new())
     }
 
     /// Put what is not in the file above it.
     pub fn say_first(&mut self, rows: Vec<(Row, String)>) {
-        if let Body::Text(text) = &mut self.body {
-            text.say_first(rows.into_iter().map(|(row, said)| {
-                let color = match row {
-                    Row::Removed => crate::tui::RED,
-                    Row::Added => crate::tui::GREEN,
-                    Row::Heading => crate::tui::ACCENT,
-                    Row::Text => crate::tui::PEACH,
-                };
-                (said, color)
-            }));
+        let rows = rows.into_iter().map(|(row, said)| {
+            let color = match row {
+                Row::Removed => crate::tui::RED,
+                Row::Added => crate::tui::GREEN,
+                Row::Heading => crate::tui::ACCENT,
+                Row::Text => crate::tui::PEACH,
+            };
+            (said, color)
+        });
+        let rows: Vec<(String, Color)> = rows.collect();
+        if let Body::Text(text) = &mut self.body
+            && !rows.is_empty()
+        {
+            text.say_first(rows.iter().cloned());
+            if let Some(compared) = &mut self.compared {
+                compared.first.splice(0..0, rows);
+            }
         }
     }
 
@@ -193,8 +271,9 @@ impl Preview {
         Self {
             title,
             outline: Vec::new(),
-            body: Body::Text(Text::new(diff(path, &old, ""))),
+            body: Body::Text(Text::new(diff(path, &old, "", false))),
             height: 0,
+            compared: None,
         }
     }
 
@@ -706,13 +785,15 @@ fn whole(path: &str, text: &str) -> Vec<Shown> {
                 text: start,
                 number: Some(index + 1),
                 changed: false,
+                beside: None,
             }
         })
         .collect()
 }
 
-/// All lines of a file and those taken out of it, with the ones that did not change in grey.
-fn diff(path: &str, old: &str, new: &str) -> Vec<Shown> {
+/// All lines of a file and those taken out of it, with the ones that did not change in grey. The old lines
+/// are beside the new ones when it `is_split`, and otherwise between them.
+fn diff(path: &str, old: &str, new: &str, is_split: bool) -> Vec<Shown> {
     let options = DiffOptions {
         context_lines: old.lines().count().max(new.lines().count()),
         path_hint: Some(path.to_owned()),
@@ -724,23 +805,57 @@ fn diff(path: &str, old: &str, new: &str) -> Vec<Shown> {
         tokens(path, new),
     );
     let role = |role| THEME.role(role).to_ratatui();
-    let lines = unified_lines(
-        &prepared,
-        &DiffPalette {
-            foreground: role(ThemeRole::Foreground),
-            added_bg: Color::Rgb(30, 50, 38),
-            added_emphasis_bg: Color::Rgb(44, 88, 58),
-            removed_bg: Color::Rgb(58, 32, 40),
-            removed_emphasis_bg: Color::Rgb(104, 46, 60),
-            plain_emphasis_bg: Color::Rgb(49, 50, 68),
-            add_marker: crate::tui::GREEN,
-            remove_marker: crate::tui::RED,
-            gutter: crate::tui::MUTED,
-            header: crate::tui::ACCENT,
-            dim: crate::tui::MUTED,
-            token_fg: &|token| THEME.color(token).to_ratatui(),
-        },
-    );
+    let palette = DiffPalette {
+        foreground: role(ThemeRole::Foreground),
+        added_bg: Color::Rgb(30, 50, 38),
+        added_emphasis_bg: Color::Rgb(44, 88, 58),
+        removed_bg: Color::Rgb(58, 32, 40),
+        removed_emphasis_bg: Color::Rgb(104, 46, 60),
+        plain_emphasis_bg: Color::Rgb(49, 50, 68),
+        add_marker: crate::tui::GREEN,
+        remove_marker: crate::tui::RED,
+        gutter: crate::tui::MUTED,
+        header: crate::tui::ACCENT,
+        dim: crate::tui::MUTED,
+        token_fg: &|token| THEME.color(token).to_ratatui(),
+    };
+    let grey = |line: &mut Line| {
+        let spans = line.spans.iter_mut();
+        spans.for_each(|span| span.style = Style::new().fg(crate::tui::MUTED));
+    };
+    if is_split {
+        let (before, after) = side_by_side_lines(&prepared, &palette);
+        let rows = before.into_iter().zip(after).enumerate();
+        return rows
+            .filter_map(|(row, (mut before, mut after))| {
+                let (was, is) = side_by_side_row(&prepared, row);
+                let gutter = |side: &Option<karet_diff::RowContent>| {
+                    side.as_ref().map(|side| usize::from(side.gutter_width))
+                };
+                let (from, to) = (gutter(&was), gutter(&is));
+                let either = from.or(to)?;
+                let changed = after.style.bg.is_some() || before.style.bg.is_some();
+                if !changed {
+                    grey(&mut before);
+                    grey(&mut after);
+                }
+                let number = to.and_then(|to| after.to_string().get(..to)?.trim().parse().ok());
+                // Where one side has nothing, it has no number either.
+                let blank = || Line::from(" ".repeat(either));
+                Some(Shown {
+                    line: if to.is_some() { after } else { blank() },
+                    text: to.unwrap_or(either),
+                    number,
+                    changed,
+                    beside: Some((
+                        if from.is_some() { before } else { blank() },
+                        from.unwrap_or(either),
+                    )),
+                })
+            })
+            .collect();
+    }
+    let lines = unified_lines(&prepared, &palette);
     // The headers of the diff have no text of the file. With all of it here they say nothing.
     let texts = lines
         .into_iter()
@@ -752,14 +867,14 @@ fn diff(path: &str, old: &str, new: &str) -> Vec<Shown> {
         .map(|((text, mut line), about)| {
             let changed = about.kind != LineKind::Context;
             if !changed {
-                let spans = line.spans.iter_mut();
-                spans.for_each(|span| span.style = Style::new().fg(crate::tui::MUTED));
+                grey(&mut line);
             }
             Shown {
                 line,
                 text: text.into(),
                 number: about.new_lineno.map(|number| number as usize),
                 changed,
+                beside: None,
             }
         })
         .collect()
@@ -1005,6 +1120,7 @@ mod tests {
             outline: Vec::new(),
             body: Body::Text(Text::new(whole("a.txt", &visible(content)))),
             height: 0,
+            compared: None,
         };
         // Away from the corner of the screen, as in the review.
         let area = Rect::new(2, 1, width + 4, height);
@@ -1081,7 +1197,7 @@ mod tests {
         for (before, column) in [(0, 11), (10_000, 12)] {
             let old = "\n".repeat(before) + "fn one() {}\n";
             let new = format!("{}{forged}\nfn one() {{}}\n", "\n".repeat(before));
-            let lines = diff("a.rs", &old, &new);
+            let lines = diff("a.rs", &old, &new, false);
             let found = lines
                 .iter()
                 .find(|shown| shown.line.to_string().contains("forged"));
@@ -1122,7 +1238,7 @@ mod tests {
         ] {
             for width in [3, 4, 13, 14, 15, 60] {
                 let content = format!("{text}\n");
-                for lines in [diff("a.txt", "", &content), whole("a.txt", &content)] {
+                for lines in [diff("a.txt", "", &content, false), whole("a.txt", &content)] {
                     let rows: Vec<_> = lines
                         .iter()
                         .flat_map(|shown| wrap(&shown.line, shown.text, width))
@@ -1159,6 +1275,73 @@ mod tests {
         assert_ne!(color("fn", 3), color("main", 3));
     }
 
+    /// The lines of one half of the pane, put together again from its rows.
+    fn half(buf: &Buffer, from: u16, to: u16) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        for y in 0..buf.area.height {
+            let (mut row, mut x) = (String::new(), from);
+            while x < to {
+                row += buf[(x, y)].symbol();
+                x += buf[(x, y)].symbol().cell_width().max(1);
+            }
+            let (number, said) = row.split_at(5);
+            // A space may fill the last cell of a row, so only the end of the line is cut.
+            let said = said.trim_end_matches(GAP);
+            match (number.trim(), lines.last_mut()) {
+                ("", Some(last)) => last.push_str(said),
+                ("", None) => assert_eq!(said.trim(), ""),
+                (number, _) => {
+                    lines.push(said.to_owned());
+                    assert_eq!(number, lines.len().to_string());
+                }
+            }
+        }
+        let lines = lines.iter();
+        lines.map(|line| line.trim_end().to_owned()).collect()
+    }
+
+    #[test]
+    fn side_by_side_shows_every_line_of_both_versions() {
+        let long = "one two 漢字 three ".repeat(12) + ".";
+        let pool = ["a", "b", "", "x\u{202e}y\t", "    1 +fake", &long, "行"];
+        let mut seed = 7_u64;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % below
+        };
+        for _ in 0..200 {
+            let mut file = || {
+                let count = 1 + random(9);
+                (0..count)
+                    .map(|_| pool[random(pool.len())].to_owned() + "\n")
+                    .collect()
+            };
+            let (old, new): (String, String) = (file(), file());
+            if old == new {
+                continue;
+            }
+            let (old, new) = (visible(old), visible(new));
+            let title = String::new();
+            let mut preview = Preview::compare(title, "a.txt", old.clone(), new.clone(), vec![]);
+            for width in [120, 121, 163] {
+                let area = Rect::new(0, 0, width, 120);
+                let mut buf = Buffer::empty(area);
+                preview.split(true);
+                preview.render(area, &mut buf, true);
+                let middle = (width - 1) / 2;
+                assert_eq!(buf[(middle, 0)].symbol(), "│");
+                let lines = |text: &str| -> Vec<String> {
+                    let lines = text.lines();
+                    lines.map(|line| line.trim_end().to_owned()).collect()
+                };
+                assert_eq!(half(&buf, 0, middle), lines(&old));
+                assert_eq!(half(&buf, middle + 1, width), lines(&new));
+                preview.split(false);
+                preview.render(area, &mut buf, true);
+            }
+        }
+    }
+
     #[test]
     fn a_new_width_keeps_the_line_at_the_top() {
         let content = "one two three four five six\n".repeat(50);
@@ -1167,6 +1350,7 @@ mod tests {
             outline: Vec::new(),
             body: Body::Text(Text::new(whole("a.txt", &content))),
             height: 0,
+            compared: None,
         };
         let first = |preview: &mut Preview, width| {
             let area = Rect::new(0, 0, width, 5);
@@ -1190,8 +1374,9 @@ mod tests {
         let mut preview = Preview {
             title: String::new(),
             outline: Vec::new(),
-            body: Body::Text(Text::new(diff("a.txt", "", "one two three\n"))),
+            body: Body::Text(Text::new(diff("a.txt", "", "one two three\n", false))),
             height: 0,
+            compared: None,
         };
         let area = Rect::new(0, 0, 20, 3);
         let mut buf = Buffer::empty(area);
@@ -1211,6 +1396,7 @@ mod tests {
             "a.rs",
             &format!("{same}fn old() {{}}\n{same}"),
             &format!("{same}fn new() {{}}\n{same}"),
+            false,
         );
         assert_eq!(lines.len(), 402);
         for (index, shown) in lines.iter().enumerate() {

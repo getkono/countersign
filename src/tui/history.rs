@@ -100,6 +100,7 @@ impl App {
             let text = open.text();
             match key {
                 KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Left => view.difference = None,
+                KeyCode::Char('d') => self.split = !self.split,
                 _ => {
                     if let Some(text) = text {
                         self.message = difference_key(text, key, page);
@@ -209,7 +210,7 @@ impl App {
             return;
         };
         if let Some(open) = &mut view.difference {
-            draw_open(frame, area, open, true);
+            draw_open(frame, area, open, true, self.split);
             return;
         }
         let title = if view.all || view.path.is_empty() {

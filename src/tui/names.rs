@@ -279,6 +279,10 @@ impl App {
 
     /// Open a file at a line, and remember where the reader was.
     fn jump(&mut self, node: usize, line: usize, name: &str) {
+        // What is read stays where it is, when there is another pane.
+        if self.reading && self.aside.is_some() {
+            self.swap();
+        }
         self.remember();
         self.reveal(node);
         self.reading = true;

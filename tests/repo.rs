@@ -2237,10 +2237,10 @@ fn init_fills_in_the_manifests_and_lock_files_it_finds() {
 fn press(app: &mut App, keys: &str) -> Flow {
     let mut flow = Flow::Stay;
     for key in keys.chars() {
-        let code = if key == '\n' {
-            KeyCode::Enter
-        } else {
-            KeyCode::Char(key)
+        let code = match key {
+            '\n' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
+            key => KeyCode::Char(key),
         };
         flow = app.key(KeyEvent::new(code, KeyModifiers::NONE));
     }
@@ -5203,4 +5203,156 @@ fn a_file_is_compared_with_any_version_that_was_signed() {
     assert!(screen_at(&mut app, 200).contains("you see what changed since the audited"));
     let base = app.bodies()[0].files[0].base.clone();
     assert_eq!(base.unwrap().len(), 64);
+}
+
+fn ctrl(app: &mut App, key: char) {
+    app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL));
+}
+
+#[test]
+fn two_versions_are_shown_side_by_side_where_there_is_room() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { 1 }\nfn more() {}\n");
+    repo.commit("edit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen_at(&mut app, 200);
+    press(&mut app, "ld");
+    let said = screen_at(&mut app, 200);
+    let row = said.lines().find(|row| row.contains("fn one() { 1 }"));
+    assert!(row.unwrap().contains("1 fn one() {}"), "{said}");
+    // On a narrower screen they are one below the other, and come back.
+    let said = screen_at(&mut app, 100);
+    let row = said.lines().find(|row| row.contains("fn one() { 1 }"));
+    assert!(!row.unwrap().contains("fn one() {}"), "{said}");
+    screen_at(&mut app, 200);
+    // What the reader does works in the new version.
+    press(&mut app, "jmhere\n");
+    let said = screen_at(&mut app, 200);
+    assert!(said.contains("✎ here"), "{said}");
+    press(&mut app, "d");
+    let said = screen_at(&mut app, 200);
+    assert!(
+        said.contains("✎ here") && said.contains("-fn one() {}"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_jump_opens_beside_what_is_read() {
+    let repo = Fixture::new("sha256");
+    repo.write("a/one.rs", "fn one() {\n    two();\n}\n");
+    repo.write("a/two.rs", "fn two() {\n    one();\n}\n");
+    repo.commit("calls");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+    click(&mut app, "◆ one.rs");
+    ctrl(&mut app, 'w');
+    assert!(screen_at(&mut app, 200).contains("Nothing is open beside this"));
+    press(&mut app, "l|");
+    let said = screen_at(&mut app, 200);
+    assert_eq!(said.matches(" a/one.rs ").count(), 2, "{said}");
+    // The jump leaves one.rs on the left, and the mark is for what has the keys.
+    let left_of = |app: &mut App, first: &str, second: &str| {
+        let said = screen_at(app, 200);
+        let row = said.lines().nth(1).unwrap().to_owned();
+        let at = row.find(first).zip(row.find(second));
+        assert!(at.is_some_and(|(first, second)| first < second), "{said}");
+    };
+    press(&mut app, "j\t");
+    press_with_names(&mut app, KeyCode::Enter);
+    left_of(&mut app, " a/one.rs ", " a/two.rs ");
+    press(&mut app, "a");
+    assert_eq!(app.bodies()[0].files[0].path, "a/two.rs");
+    // On a narrow screen the first is on top.
+    let said = screen_at(&mut app, 100);
+    let at = |name: &str| said.lines().position(|row| row.contains(name));
+    assert!(
+        at("─ a/one.rs ").or(at(" a/one.rs ")) < at(" a/two.rs "),
+        "{said}"
+    );
+    // From there a jump goes to the first pane, and ctrl-o takes that back.
+    press(&mut app, "j\t\n");
+    ctrl(&mut app, 'o');
+    left_of(&mut app, " a/one.rs ", " a/two.rs ");
+    ctrl(&mut app, 'w');
+    press(&mut app, "a");
+    assert_eq!(app.bodies().len(), 0);
+
+    // Both stay when something changes, and the one that did is read again.
+    repo.write("a/one.rs", "fn one() {\n    two(1);\n}\n");
+    repo.commit("edit");
+    update(&repo, &mut app);
+    left_of(&mut app, " a/one.rs ", " a/two.rs ");
+    assert!(screen_at(&mut app, 200).contains("two(1);"));
+    press(&mut app, "|");
+    assert!(!screen_at(&mut app, 200).contains(" a/one.rs "));
+}
+
+#[test]
+fn a_search_finds_text_in_a_file_and_paths_in_the_tree() {
+    let repo = Fixture::audited("sha256");
+    let lines: String = (1..=90).map(|n| format!("// line {n}\n")).collect();
+    repo.write("a/one.rs", &format!("{lines}fn Needle() {{}}\n// needle\n"));
+    repo.commit("edit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+    press(&mut app, "l/needle");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("fn Needle()") && said.contains("/needle"),
+        "{said}"
+    );
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    press(&mut app, "\n");
+    press(&mut app, "mfound\n");
+    screen(&mut app);
+    press(&mut app, "J");
+    let said = screen(&mut app);
+    let row = said.lines().position(|row| row.contains("// needle"));
+    let note = said.lines().position(|row| row.contains("✎ found"));
+    assert_eq!(row.map(|row| row + 1), note, "{said}");
+    // One that is not there is said, and esc goes back to where it started.
+    press(&mut app, "g/line 70");
+    assert!(screen(&mut app).contains("// line 70"));
+    press(&mut app, "x");
+    assert!(screen(&mut app).contains("is not here"));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let said = screen(&mut app);
+    assert!(
+        said.contains("// line 1 ") && !said.contains("// line 70"),
+        "{said}"
+    );
+
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    press(&mut app, "C/OTHER");
+    assert!(screen(&mut app).contains("is not here"));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!screen(&mut app).contains("other.rs"));
+    press(&mut app, "/other\n");
+    assert!(screen(&mut app).contains("╮╭ b/other.rs"));
+}
+
+#[test]
+fn the_frame_says_which_function_goes_on() {
+    let repo = Fixture::new("sha256");
+    let body: String = (1..=90)
+        .map(|n| format!("        let _{n} = {n};\n"))
+        .collect();
+    let text = format!("struct A;\nimpl A {{\n    fn long(&self) {{\n{body}    }}\n}}\n");
+    repo.write("a/one.rs", &text);
+    repo.commit("long");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+    click(&mut app, "◆ one.rs");
+    press(&mut app, "l");
+    assert!(!screen(&mut app).contains("↑ 3"));
+    press(&mut app, &"j".repeat(60));
+    let said = screen(&mut app);
+    assert!(
+        said.lines()
+            .nth(1)
+            .unwrap()
+            .contains("↑ 3 A · fn long(&self) {"),
+        "{said}"
+    );
 }

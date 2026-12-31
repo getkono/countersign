@@ -56,6 +56,7 @@ so, so you cannot vouch for something that came in as you pressed the key.
 
 A file you audited before is shown whole, with what did not change in grey. `c` goes to the next change, and
 `f` turns the marking off and on. On the right is an outline: press `o` to choose from it.
+The frame names the function that goes on above the first line you see.
 
 | Key | In an open file |
 | --- | --- |
@@ -65,6 +66,9 @@ A file you audited before is shown whole, with what did not change in grey. `c` 
 | `u` | List where it is used, tests included |
 | `ctrl-o` | Go back to before the jump |
 | `b` | Compare with any version that was ever signed, instead of the last audit |
+| `d` | Old and new side by side, or in one column. It takes 120 columns |
+| `/` | Find text. In the tree, find a path |
+| <code>&#124;</code> | A second file beside this one. `ctrl-w` goes to the other, and a jump opens there |
 | `m` | Write a note on this line |
 | `e` | Open your editor at this line |
 
