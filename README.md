@@ -218,6 +218,22 @@ conflict.
   last case the including line does need review, and its diff is where you would notice. Audit in
   dependency order, lock whole folders, put manifests under `warn`, and audit your dependencies.
 
+## How it differs from DCO
+
+With the [Developer Certificate of Origin](https://developercertificate.org/) (DCO), contributors state that
+they have the right to submit their work. With `countersign`, a reviewer states that they have read it.
+
+| | DCO | `countersign` |
+| --- | --- | --- |
+| Says | I may contribute this under the project's license | I read exactly this content |
+| Said by | Whoever contributes the change | Someone whose key is listed in `signers` |
+| Covers | A commit | The path, mode and content of a file |
+| Kept as | A `Signed-off-by` line in the commit message, which is plain text | A record in `.countersign/`, signed with an SSH key |
+| Usually checked | Before a merge | Before a release |
+
+Neither replaces the other: a DCO sign-off does not say that anyone reviewed the code, and an audit says
+nothing about its license or origin. A project can use both.
+
 ## Before the first stable release
 
 0.1.0 follows the release candidates once these are done:
