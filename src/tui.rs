@@ -36,11 +36,13 @@ mod history;
 mod names;
 mod note;
 mod outline;
+mod signers;
 mod tier;
 
 use history::View;
 use names::{Left, Names, Pick};
 use note::Draft;
+use signers::Board;
 use tier::{Choice, Confirm};
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
@@ -70,6 +72,7 @@ H              who audited it when, and compare versions
 r              read the checkout again
 e              edit the file, then read it again
 M              all notes
+S              who may sign, and for what
 V              the version, and how it was built
 pgup pgdn      scroll the file beside the tree
 
@@ -175,6 +178,8 @@ enum Mode {
     Tier(Choice),
     /// Whether to write the edit that does it.
     Confirm(Confirm),
+    /// Who may sign for what.
+    Signers(Board),
     History(Box<View>),
     Leave,
 }
@@ -186,8 +191,8 @@ pub enum Flow {
     Sign,
     /// Read the repository again.
     Reload,
-    /// The config was edited. Read the repository again, and say so.
-    Configured,
+    /// This control file was edited. Read the repository again, and say so.
+    Configured(&'static str),
     /// Open the selected file in an editor, then read the repository again.
     Edit,
 }
@@ -571,6 +576,10 @@ impl App {
                 return Flow::Stay;
             }
             Mode::Confirm(confirm) => return self.confirm_key(confirm, key.code),
+            Mode::Signers(board) => {
+                self.signers_key(board, key.code, ctrl);
+                return Flow::Stay;
+            }
             Mode::History(view) => {
                 self.history_key(view, key.code);
                 return Flow::Stay;
@@ -700,6 +709,7 @@ impl App {
             KeyCode::Char('t') => self.choose_tier(false),
             KeyCode::Char('T') => self.choose_tier(true),
             KeyCode::Char('H') => self.open_history(),
+            KeyCode::Char('S') => self.open_signers(),
             KeyCode::Char('.') => {
                 self.every = !self.every;
                 let text = if self.every {
@@ -894,7 +904,9 @@ impl App {
                 return Flow::Stay;
             }
             // Only the keyboard answers these, so a stray click cannot lose what was typed or marked.
-            Mode::Reason(..) | Mode::Note(_) | Mode::Leave => return Flow::Stay,
+            Mode::Reason(..) | Mode::Note(_) | Mode::Signers(_) | Mode::Leave => {
+                return Flow::Stay;
+            }
         }
         if self.outline_mouse(at, by) {
             return Flow::Stay;
@@ -1029,6 +1041,7 @@ impl App {
             Mode::Note(draft) => Self::draw_note(frame, draft),
             Mode::Tier(_) => self.draw_tiers(frame),
             Mode::Confirm(_) => self.draw_confirm(frame),
+            Mode::Signers(_) => self.draw_signers(frame),
             Mode::Browse | Mode::History(_) | Mode::Leave => {}
         }
     }
@@ -1343,7 +1356,12 @@ impl App {
     /// The keys that do something now. They can be clicked too.
     fn draw_keys(&mut self, frame: &mut Frame, area: Rect) {
         match &self.mode {
-            Mode::Reason(..) | Mode::Note(_) => {
+            Mode::Signers(board) if !board.asks() => {
+                let keys = " a add a key, l limit to areas, r retire, d drop, esc to leave";
+                frame.render_widget(keys.fg(MUTED), area);
+                return;
+            }
+            Mode::Reason(..) | Mode::Note(_) | Mode::Signers(_) => {
                 frame.render_widget(" enter to confirm, esc to cancel".fg(MUTED), area);
                 return;
             }
@@ -1763,9 +1781,9 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
             Flow::Stay => {}
             Flow::Quit => break Ok(()),
             Flow::Reload => app.message = Some(reload(&mut app)),
-            Flow::Configured => {
+            Flow::Configured(file) => {
                 let (color, read) = reload(&mut app);
-                let text = format!("Wrote {CONFIG}. Review and sign it before a release. {read}");
+                let text = format!("Wrote {file}. Review and sign it before a release. {read}");
                 app.message = Some((color, text));
             }
             Flow::Edit => {

@@ -39,6 +39,14 @@ pub(super) struct Confirm {
 }
 
 impl Confirm {
+    pub(super) fn new(change: Change) -> Self {
+        Self {
+            change,
+            top: 0,
+            height: 1,
+        }
+    }
+
     pub(super) fn scroll(&mut self, by: isize) {
         self.top = self.top.saturating_add_signed(by);
     }
@@ -87,11 +95,7 @@ impl App {
             .and_then(|paths| plan(&audit::read(&self.repo, CONFIG)?, &paths, path, to));
         match change {
             Ok(change) => {
-                self.mode = Mode::Confirm(Confirm {
-                    change,
-                    top: 0,
-                    height: 1,
-                });
+                self.mode = Mode::Confirm(Confirm::new(change));
             }
             Err(err) => self.message = Some((RED, format!("{err:#}"))),
         }
@@ -103,7 +107,7 @@ impl App {
         match key {
             KeyCode::Char('y') if !confirm.change.is_empty() => {
                 return match confirm.change.write(&self.repo) {
-                    Ok(()) => Flow::Configured,
+                    Ok(()) => Flow::Configured(confirm.change.file()),
                     Err(err) => {
                         self.message = Some((RED, format!("{err:#}")));
                         Flow::Stay
@@ -182,7 +186,10 @@ impl App {
             });
         }
         if !confirm.change.is_empty() {
-            let text = format!("This signs nothing. Review and sign {CONFIG} before a release.");
+            let text = format!(
+                "This signs nothing. Review and sign {} before a release.",
+                confirm.change.file()
+            );
             lines.extend([Line::default(), text.fg(AMBER).into()]);
         }
         let lines = lines.iter();

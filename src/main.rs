@@ -5,12 +5,14 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use countersign::audit::{self, Report, State, Version, read};
-use countersign::config::{CONFIG, Config, Paths, SIGNERS, Tier, plan, shown_together, starter};
+use countersign::config::{
+    CONFIG, Change, Config, Paths, SIGNERS, Tier, plan, shown_together, starter,
+};
 use countersign::git::Repo;
 use countersign::history::History;
 use countersign::preview::{Side, difference, visible_line, visible_path};
 use countersign::record::Kind;
-use countersign::signers::Signers;
+use countersign::signers::{self, Signers, Step};
 use countersign::{notes, record, tui, version};
 
 /// Signed human audits of source files. With no command, opens the review.
@@ -84,6 +86,13 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// List who may sign for what, or change that after showing the edit
+    ///
+    /// Exits like `tier`. A change counts once somebody who may change the list has signed it.
+    Signer {
+        #[command(subcommand)]
+        step: Option<SignerCommand>,
+    },
     /// Write a starter config, with the manifests and lock files found here, and list your key as a signer
     Init {
         /// The key you will sign with, public or private half
@@ -92,6 +101,49 @@ enum Command {
         /// Your GitHub username, or another name to be known by
         #[arg(long)]
         user: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SignerCommand {
+    /// Give somebody a key, and put them on the list when they are not
+    Add {
+        name: String,
+        /// A key file, public or private half, or the fingerprint of one
+        key: String,
+        /// The areas somebody new may sign for, instead of everything
+        #[arg(long, value_delimiter = ',')]
+        only: Option<Vec<String>>,
+        /// Write the edit without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Say which areas somebody may sign for
+    Limit {
+        name: String,
+        #[arg(required_unless_present = "everything", conflicts_with = "everything")]
+        areas: Vec<String>,
+        #[arg(long)]
+        everything: bool,
+        /// Write the edit without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Let a key sign nothing new. What it signed before still counts
+    Retire {
+        /// The fingerprint, or the name of somebody with one key
+        who: String,
+        /// Write the edit without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Take a key off the list, or somebody with all of theirs. What it signed counts no more
+    Drop {
+        /// The fingerprint, or the name
+        who: String,
+        /// Write the edit without asking
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -132,6 +184,8 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Some(Command::Why { path }) => why(&repo, &path).map(|()| true),
         Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier, yes),
+        Some(Command::Signer { step: None }) => list_signers(&repo).map(|()| true),
+        Some(Command::Signer { step: Some(step) }) => change_signers(&repo, step),
         Some(Command::Init { key, user }) => init(&repo, &key, &user).map(|()| true),
     }
 }
@@ -279,6 +333,53 @@ fn set_tier(repo: &Repo, path: &Path, to: Tier, yes: bool) -> Result<bool> {
         );
     };
     let change = plan(&text, &paths, &found, to)?;
+    write_after_asking(repo, &change, yes)
+}
+
+fn list_signers(repo: &Repo) -> Result<()> {
+    for (name, signer) in Signers::parse(&read(repo, SIGNERS)?)?.people() {
+        let only = signer.only.as_ref().map(|only| only.join(", "));
+        let only = only.map_or("everything".to_owned(), |only| visible_line(&only));
+        println!("{}: {only}", visible_line(name));
+        for key in &signer.keys {
+            println!("  {key}");
+        }
+        for key in &signer.retired {
+            println!("  {key}  retired");
+        }
+    }
+    Ok(())
+}
+
+fn change_signers(repo: &Repo, step: SignerCommand) -> Result<bool> {
+    let (step, yes) = match step {
+        SignerCommand::Add {
+            name,
+            key,
+            only,
+            yes,
+        } => {
+            let key = record::key_named(&key)?;
+            (Step::Add { name, key, only }, yes)
+        }
+        SignerCommand::Limit {
+            name,
+            areas,
+            everything,
+            yes,
+        } => {
+            let only = (!everything).then_some(areas);
+            (Step::Limit { name, only }, yes)
+        }
+        SignerCommand::Retire { who, yes } => (Step::Retire(who), yes),
+        SignerCommand::Drop { who, yes } => (Step::Drop(who), yes),
+    };
+    write_after_asking(repo, &signers::plan(repo, &step)?, yes)
+}
+
+/// Says whether the file has it now.
+fn write_after_asking(repo: &Repo, change: &Change, yes: bool) -> Result<bool> {
+    let file = change.file();
     for (_, row) in change.rows() {
         println!("{row}");
     }
@@ -286,7 +387,7 @@ fn set_tier(repo: &Repo, path: &Path, to: Tier, yes: bool) -> Result<bool> {
         return Ok(true);
     }
     if !yes {
-        print!("\nWrite this to {CONFIG}? [y/N] ");
+        print!("\nWrite this to {file}? [y/N] ");
         std::io::stdout().flush()?;
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
@@ -296,7 +397,7 @@ fn set_tier(repo: &Repo, path: &Path, to: Tier, yes: bool) -> Result<bool> {
         }
     }
     change.write(repo)?;
-    println!("\nWrote {CONFIG}. Run `countersign` to review and sign it before a release.");
+    println!("\nWrote {file}. Run `countersign` to review and sign it before a release.");
     Ok(true)
 }
 

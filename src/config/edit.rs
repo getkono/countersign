@@ -121,15 +121,13 @@ pub fn effects<'a>(
     rows
 }
 
-/// An edit of the config that gives a path another tier.
+/// An edit of a control file, to look at before it is written.
 pub struct Change {
     edit: Written,
-    path: String,
-    to: Tier,
+    /// What it is for or, when the file says so already, that it does.
+    about: String,
     /// What comes of it.
-    effects: Vec<(Row, String)>,
-    /// Each file in the folder that keeps another tier, and the entry it has it from.
-    kept: Vec<(String, usize, String)>,
+    after: Vec<(Row, String)>,
 }
 
 /// A control file before and after an edit.
@@ -185,55 +183,58 @@ impl Written {
 }
 
 impl Change {
-    /// Whether the config says so already.
+    pub(crate) fn new(edit: Written, about: String, after: Vec<(Row, String)>) -> Self {
+        Self { edit, about, after }
+    }
+
+    /// Whether the file says so already.
     pub fn is_empty(&self) -> bool {
         self.edit.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_text(&self) -> &str {
+        &self.edit.new
+    }
+
+    /// The path of the file it is about.
+    pub fn file(&self) -> &'static str {
+        self.edit.file
+    }
+
     /// The exact edit and what comes of it, with what a terminal hides spelled out.
     pub fn rows(&self) -> Vec<(Row, String)> {
-        let path = visible_path(&self.path);
-        if self.is_empty() {
-            let mut rows = vec![(Row::Text, format!("{path} is {} already.", self.to))];
-            rows.extend(self.kept_rows());
-            return rows;
+        let mut rows = vec![(Row::Text, self.about.clone())];
+        if !self.is_empty() {
+            rows.push((Row::Text, String::new()));
+            rows.extend(self.edit.rows());
+            rows.push((Row::Text, String::new()));
         }
-        let mut rows = vec![
-            (Row::Text, format!("Set {path} to {}.", self.to)),
-            (Row::Text, String::new()),
-        ];
-        rows.extend(self.edit.rows());
-        rows.push((Row::Text, String::new()));
-        if self.effects.is_empty() {
-            let text = "No file changes tier now, but new ones here would.";
-            rows.push((Row::Heading, text.to_owned()));
-        }
-        rows.extend(self.effects.iter().cloned());
-        rows.extend(self.kept_rows());
+        rows.extend(self.after.iter().cloned());
         rows
     }
 
-    fn kept_rows(&self) -> Vec<(Row, String)> {
-        let mut rows = Vec::new();
-        match self.kept.iter().map(|(_, count, _)| count).sum() {
-            0 => return rows,
-            1 => rows.push((Row::Heading, "1 file here keeps another tier:".to_owned())),
-            many => rows.push((
-                Row::Heading,
-                format!("{many} files here keep another tier:"),
-            )),
-        }
-        for (name, count, by) in &self.kept {
-            let name = shown_together(name, *count);
-            rows.push((Row::Text, format!("  {name}  {by}")));
-        }
-        rows
-    }
-
-    /// Write the edit, unless the config is no longer the one it was made for.
+    /// Write the edit, unless the file is no longer the one it was made for.
     pub fn write(&self, repo: &Repo) -> Result<()> {
         self.edit.write(repo)
     }
+}
+
+/// The files in a folder that keep another tier. Beside each is how many it stands for, and the entry that
+/// it has the tier from.
+fn kept_rows(kept: &[(String, usize, String)]) -> Vec<(Row, String)> {
+    let heading = match kept.iter().map(|(_, count, _)| count).sum() {
+        0 => return Vec::new(),
+        1 => "1 file here keeps another tier:".to_owned(),
+        many => format!("{many} files here keep another tier:"),
+    };
+    let rows = kept.iter().map(|(name, count, by)| {
+        let name = shown_together(name, *count);
+        (Row::Text, format!("  {name}  {by}"))
+    });
+    std::iter::once((Row::Heading, heading))
+        .chain(rows)
+        .collect()
 }
 
 /// The edit of the config `text` that puts `path` in the tier `to`.
@@ -286,13 +287,20 @@ pub fn plan(text: &str, paths: &Paths, path: &str, to: Tier) -> Result<Change> {
         (inside && after.tier(file) != to).then(|| after.decided_by(file))
     };
     let kept: Vec<(&str, Option<String>)> = paths.all().map(|file| (file, kept(file))).collect();
-    Ok(Change {
-        edit: Written::new(CONFIG, text, new),
-        path: path.to_owned(),
-        to,
-        effects: effects(&before, &after, paths.all()),
-        kept: together(&kept),
-    })
+    let edit = Written::new(CONFIG, text, new);
+    let shown = visible_path(path);
+    let mut rows = effects(&before, &after, paths.all());
+    if rows.is_empty() && !edit.is_empty() {
+        let text = "No file changes tier now, but new ones here would.";
+        rows.push((Row::Heading, text.to_owned()));
+    }
+    rows.extend(kept_rows(&together(&kept)));
+    let about = if edit.is_empty() {
+        format!("{shown} is {to} already.")
+    } else {
+        format!("Set {shown} to {to}.")
+    };
+    Ok(Change::new(edit, about, rows))
 }
 
 /// A control file while its entries are changed. Everything else in it stays as it is.

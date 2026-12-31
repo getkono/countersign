@@ -344,6 +344,14 @@ pub fn signing_key(file: &Path) -> Result<String> {
     Ok(key)
 }
 
+/// The fingerprint that `named` is, or that of the key file it names.
+pub fn key_named(named: &str) -> Result<String> {
+    if named.starts_with("SHA256:") {
+        return Ok(named.to_owned());
+    }
+    signing_key(Path::new(named))
+}
+
 /// The fingerprint of a key file, public or private.
 pub fn fingerprint(key: &Path) -> Result<Key> {
     let out = Command::new("ssh-keygen")

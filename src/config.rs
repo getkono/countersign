@@ -12,8 +12,8 @@ use crate::preview::{visible_line, visible_path};
 
 mod edit;
 
-pub(crate) use edit::quoted;
 pub use edit::{Change, Paths, Row, effects, plan};
+pub(crate) use edit::{Edit, Written, quoted};
 
 pub const CONFIG: &str = ".countersign/config.toml";
 pub const SIGNERS: &str = ".countersign/signers.toml";

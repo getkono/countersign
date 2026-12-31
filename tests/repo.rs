@@ -1754,7 +1754,7 @@ fn what_no_entry_covers_blocks_until_somebody_decides() {
     // Deciding does it, once that is signed.
     press(&mut app, "To");
     assert!(screen(&mut app).contains("+\"/\" = \"open\""));
-    assert_eq!(press(&mut app, "y"), Flow::Configured);
+    assert_eq!(press(&mut app, "y"), Flow::Configured(CONFIG));
     assert_eq!(repo.waiting(), [CONFIG]);
     repo.sign_all("alice");
     assert_eq!(repo.cli(&["check"]).0, 0);
@@ -3740,9 +3740,19 @@ fn a_stray_path_that_is_not_utf8_does_not_stop_the_review() {
 
 /// Run `countersign tier` in a folder of the repository, with an answer to its question.
 fn tier(repo: &Fixture, folder: &str, args: &[&str], answer: &str) -> (i32, String) {
+    asked(repo, folder, "tier", args, answer)
+}
+
+fn asked(
+    repo: &Fixture,
+    folder: &str,
+    command: &str,
+    args: &[&str],
+    answer: &str,
+) -> (i32, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_countersign"))
         .current_dir(repo.root().join(folder))
-        .arg("tier")
+        .arg(command)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -3903,7 +3913,7 @@ fn the_tui_changes_a_tier_after_showing_the_edit() {
     assert!(!screen(&mut app).contains("Write this?"));
     assert_eq!(config_of(&repo), FILES);
 
-    assert_eq!(press(&mut app, "tly"), Flow::Configured);
+    assert_eq!(press(&mut app, "tly"), Flow::Configured(CONFIG));
     assert_eq!(repo.waiting(), [CONFIG, "b/other.rs"]);
     let mut app = configured(&repo, app);
     let said = screen(&mut app);
@@ -3926,7 +3936,7 @@ fn the_tui_chooses_a_tier_with_the_arrows_or_a_click() {
     click(&mut app, "t tier");
     click(&mut app, "g  generated");
     assert!(screen(&mut app).contains("Set a/one.rs to generated."));
-    assert_eq!(press(&mut app, "y"), Flow::Configured);
+    assert_eq!(press(&mut app, "y"), Flow::Configured(CONFIG));
     // The file is described now, although it was shown before.
     let mut app = configured(&repo, app);
     let said = screen(&mut app);
@@ -3938,8 +3948,145 @@ fn the_tui_chooses_a_tier_with_the_arrows_or_a_click() {
     // Going back takes the entry out again.
     press(&mut app, "tl");
     assert!(screen(&mut app).contains("-\"a/one.rs\" = \"generated\""));
-    assert_eq!(press(&mut app, "y"), Flow::Configured);
+    assert_eq!(press(&mut app, "y"), Flow::Configured(CONFIG));
     assert_eq!(config_of(&repo), FILES);
+}
+
+fn list_of(repo: &Fixture) -> String {
+    fs::read_to_string(repo.root().join(SIGNERS)).unwrap()
+}
+
+#[test]
+fn the_list_of_signers_is_changed_from_the_command_line() {
+    let repo = limited();
+    let bob = repo.fingerprint("bob");
+    let before = list_of(&repo);
+    let (code, said) = repo.cli(&["signer"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.ends_with(&format!("bob: two\n  {bob}\n")), "{said}");
+
+    // Without a yes nothing is written.
+    let limit = ["limit", "bob", "--everything"];
+    let (code, said) = asked(&repo, ".", "signer", &limit, "n\n");
+    assert_eq!(code, 1, "{said}");
+    for part in ["Let bob sign for everything.", "-only = ['two']"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!(list_of(&repo), before);
+    let (code, said) = asked(&repo, ".", "signer", &limit, "y\n");
+    assert_eq!(code, 0, "{said}");
+    assert!(!list_of(&repo).contains("only"));
+    assert_eq!(repo.waiting(), [SIGNERS]);
+    repo.write(SIGNERS, &before);
+
+    // What makes no sense changes nothing, and is not a yes.
+    for (args, why) in [
+        (vec!["limit", "bob", "sea", "--yes"], "no area `sea`"),
+        (vec!["drop", "alice", "--yes"], "nobody could change it"),
+        (vec!["retire", "carol", "--yes"], "carol is not on the list"),
+    ] {
+        let (code, said) = asked(&repo, ".", "signer", &args, "");
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(why), "{said}");
+    }
+    assert_eq!(list_of(&repo), before);
+
+    let args = ["-q", "-t", "ed25519", "-N", "", "-f", "carol"];
+    run(repo.dir.path(), "ssh-keygen", &args);
+    let key = repo.key("carol.pub");
+    let add = [
+        "add",
+        "carol",
+        key.to_str().unwrap(),
+        "--only",
+        "two",
+        "--yes",
+    ];
+    let (code, said) = asked(&repo, ".", "signer", &add, "");
+    assert_eq!(code, 0, "{said}");
+    assert!(repo.cli(&["signer"]).1.contains("carol: two\n"));
+    let (code, said) = asked(&repo, ".", "signer", &["drop", "carol", "--yes"], "");
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(list_of(&repo), before);
+}
+
+#[test]
+fn a_key_retired_from_the_command_line_keeps_its_audits() {
+    let repo = shared();
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    let (code, said) = asked(&repo, ".", "signer", &["retire", "bob"], "y\n");
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("It signed 1 record, which counts on"),
+        "{said}"
+    );
+    assert_eq!(repo.waiting(), [SIGNERS]);
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    assert_eq!(repo.waiting(), [""; 0]);
+    // The next change is checked against this one, so this one has to be kept.
+    let (code, said) = asked(&repo, ".", "signer", &["drop", "bob", "--yes"], "");
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("Commit it first"), "{said}");
+    repo.commit("retire bob");
+    // Dropped, it approves nothing any more.
+    let (code, said) = asked(&repo, ".", "signer", &["drop", "bob", "--yes"], "");
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("1 record approves nothing any more."),
+        "{said}"
+    );
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+}
+
+#[test]
+fn the_tui_changes_who_may_sign() {
+    let repo = limited();
+    let before = list_of(&repo);
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "S");
+    let said = screen(&mut app);
+    for part in [
+        "who may sign",
+        "alice  signs for everything",
+        "bob  signs only for two",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // An error leaves the list open.
+    press(&mut app, "d");
+    let said = screen_at(&mut app, 200);
+    assert!(
+        said.contains("nobody could change it") && said.contains("bob  signs"),
+        "{said}"
+    );
+    // Down to bob, where an area that is not there can be typed again.
+    press(&mut app, "jjlsea\n");
+    let said = screen_at(&mut app, 200);
+    assert!(said.contains("no area `sea`"), "{said}");
+    press(&mut app, "l\n");
+    let said = screen(&mut app);
+    assert!(said.contains("Let bob sign for everything."), "{said}");
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(list_of(&repo), before);
+
+    press(&mut app, "Sjjr");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("Retire SHA256:") && said.contains("Write this?"),
+        "{said}"
+    );
+    assert_eq!(press(&mut app, "y"), Flow::Configured(SIGNERS));
+    assert!(list_of(&repo).contains("retired = ["));
+    let mut app = configured(&repo, app);
+    assert!(screen(&mut app).contains("● 1 to review"));
+
+    let alice = format!("Sadave {}\n", repo.fingerprint("alice"));
+    press(&mut app, &alice);
+    let said = screen_at(&mut app, 200);
+    assert!(said.contains("is on the list twice"), "{said}");
 }
 
 #[test]

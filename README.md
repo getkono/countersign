@@ -233,6 +233,10 @@ new, and what it signed before still counts. A date could be made up, so the rec
 names each of those records, and the review lists them before you sign. A record that comes in later, from a
 branch for example, does not count: audit those files again.
 
+`countersign signer` prints the list, and `signer add`, `limit`, `retire` and `drop` change it after showing the
+edit. In the review, `S` does the same. Commit a signed list before you change it again: each change is checked
+against the one before.
+
 Take a key out altogether when somebody else may have used it. That drops every audit it signed.
 
 `records/` holds one signed file per review. Records are only ever added, so parallel reviews do not

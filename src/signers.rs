@@ -2,12 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use toml_edit::{Array, Item, Table};
 
-use crate::config::{CONFIG, SIGNERS, from_toml, quoted};
+use crate::audit;
+use crate::config::{CONFIG, Change, Config, Edit, Row, SIGNERS, Written, from_toml, quoted};
+use crate::git::Repo;
 use crate::preview::visible_line;
-use crate::record::{Frozen, Record};
+use crate::record::{self, Frozen, Record};
 
 /// One person, by the name of their table.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -229,6 +232,234 @@ impl Roll {
     }
 }
 
+/// A change of the list, for `plan`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Give this person a key, and put them on the list when they are not.
+    Add {
+        name: String,
+        key: String,
+        /// Only for somebody new.
+        only: Option<Vec<String>>,
+    },
+    /// Limit this person to areas, or let them sign for everything.
+    Limit {
+        name: String,
+        only: Option<Vec<String>>,
+    },
+    /// Let this key, or the one key of this person, sign nothing new.
+    Retire(String),
+    /// Take this key off the list, or everything about this person.
+    Drop(String),
+}
+
+/// The edit of the list in the checkout that `step` asks for, and what comes of it.
+pub fn plan(repo: &Repo, step: &Step) -> Result<Change> {
+    let (records, _) = record::load(repo)?;
+    let config = Config::parse(&audit::read(repo, CONFIG)?)?;
+    let text = audit::read(repo, SIGNERS)?;
+    // Each change is checked against the list before it, so a signed one must not get lost.
+    let blob = repo.worktree_entry(SIGNERS)?.map(|entry| entry.blob);
+    let pins = records.iter().flat_map(|record| &record.body.files);
+    let is_signed = pins
+        .filter(|pin| pin.path == SIGNERS)
+        .any(|pin| Some(&pin.blob) == blob.as_ref());
+    let committed = repo.entries("HEAD")?;
+    let committed = committed.into_iter().find(|entry| entry.path == SIGNERS);
+    if is_signed && committed.map(|entry| entry.blob) != blob {
+        bail!(
+            "{SIGNERS} is signed as it is, but not committed. Commit it first: without that version, \
+             nobody can check the next one"
+        );
+    }
+    change(&text, &config, &records, step)
+}
+
+/// The edit of the list `text` that `step` asks for, and what comes of it. `records` are all there are.
+fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Result<Change> {
+    let before = Signers::parse(text)?;
+    let mut edit = Edit::new(SIGNERS, text)?;
+    let shown = |name: &str| visible_line(name);
+    let limit = |only: &Option<Vec<String>>| match only {
+        None => "everything".to_owned(),
+        Some(only) => format!("only {}", visible_line(&only.join(", "))),
+    };
+    let count = |key: &str| records.iter().filter(|record| record.key == key).count();
+    let mut after = Vec::new();
+    let about = match step {
+        Step::Add { name, key, only } => {
+            match before.people.get(name) {
+                Some(_) if only.is_some() => bail!(
+                    "{} is on the list already. Change the limit on its own",
+                    shown(name)
+                ),
+                Some(_) => {}
+                None => {
+                    let table = edit.doc.as_table_mut();
+                    let mut new = Table::new();
+                    new.decor_mut().set_prefix("\n");
+                    table.insert(name, Item::Table(new));
+                    set_only(&mut edit, name, only.as_deref())?;
+                }
+            }
+            list(&mut edit, name, "keys")?.push(key.as_str());
+            let signer = before.people.get(name);
+            let only = signer.map_or(only, |signer| &signer.only);
+            format!("Let {key} of {} sign for {}.", shown(name), limit(only))
+        }
+        Step::Limit { name, only } => {
+            before.known(name)?;
+            set_only(&mut edit, name, only.as_deref())?;
+            let text = "What they signed for other files needs review again.".to_owned();
+            if only.is_some() {
+                after.push((Row::Heading, text));
+            }
+            format!("Let {} sign for {}.", shown(name), limit(only))
+        }
+        Step::Retire(who) => {
+            let (name, key) = before.one_key(who)?;
+            take(&mut edit, &name, "keys", &key)?;
+            list(&mut edit, &name, "retired")?.push(key.as_str());
+            let text = match count(&key) {
+                0 => "It signed no record so far.".to_owned(),
+                1 => "It signed 1 record, which counts on once the list is signed.".to_owned(),
+                many => {
+                    format!("It signed {many} records, which count on once the list is signed.")
+                }
+            };
+            after.push((Row::Heading, text));
+            format!("Retire {key} of {}. It signs nothing new.", shown(&name))
+        }
+        Step::Drop(who) => {
+            let keys = match before.people.get(who) {
+                Some(signer) => [&signer.keys[..], &signer.retired].concat(),
+                None => vec![before.owner(who)?.1],
+            };
+            let lost: usize = keys.iter().map(|key| count(key)).sum();
+            let name = match before.people.get(who) {
+                Some(_) => who.clone(),
+                None => before.owner(who)?.0,
+            };
+            for key in &keys {
+                let retired = before.is_retired(key);
+                let field = if retired { "retired" } else { "keys" };
+                take(&mut edit, &name, field, key)?;
+            }
+            let signer = &before.people[&name];
+            let whole = keys.len() == signer.keys.len() + signer.retired.len();
+            let has_comment = edit
+                .doc
+                .get(&name)
+                .and_then(Item::as_table)
+                .is_none_or(|table| {
+                    let prefix = table.decor().prefix().and_then(|raw| raw.as_str());
+                    prefix.is_some_and(|text| text.contains('#'))
+                });
+            if whole && !has_comment {
+                edit.doc.remove(&name);
+            }
+            let text = match lost {
+                0 => "Nothing on record was signed with it.".to_owned(),
+                1 => "1 record approves nothing any more.".to_owned(),
+                many => format!("{many} records approve nothing any more."),
+            };
+            after.push((Row::Removed, text));
+            if whole {
+                format!("Take {} off the list.", shown(&name))
+            } else {
+                format!("Take {} of {} off the list.", keys[0], shown(&name))
+            }
+        }
+    };
+    let new = edit.text();
+    let list = Signers::parse(&new)?;
+    if let Some((_, area)) = list.areas().find(|(_, area)| !config.has_area(area)) {
+        let area = visible_line(area);
+        bail!("{CONFIG} has no area `{area}`. Put it under `[areas]` first");
+    }
+    let edit = Written::new(SIGNERS, text, new);
+    Ok(Change::new(edit, about, after))
+}
+
+impl Signers {
+    fn known(&self, name: &str) -> Result<&Signer> {
+        let signer = self.people.get(name);
+        signer.with_context(|| format!("{} is not on the list", visible_line(name)))
+    }
+
+    fn owner(&self, key: &str) -> Result<(String, String)> {
+        let found = self.keys.get(key);
+        let (name, _) =
+            found.with_context(|| format!("{} is not on the list", visible_line(key)))?;
+        Ok((name.clone(), key.to_owned()))
+    }
+
+    /// The name and the key that `who` stands for, when that is one key in use.
+    fn one_key(&self, who: &str) -> Result<(String, String)> {
+        if self.is_retired(who) {
+            bail!("{who} is retired already");
+        }
+        let Some(signer) = self.people.get(who) else {
+            return self.owner(who);
+        };
+        match &signer.keys[..] {
+            [key] => Ok((who.to_owned(), key.clone())),
+            [] => bail!("{} has no key in use", visible_line(who)),
+            keys => bail!(
+                "{} has more than one key in use. Name one: {}",
+                visible_line(who),
+                keys.join(", ")
+            ),
+        }
+    }
+}
+
+/// The array `field` of `name`, made when there is none.
+fn list<'a>(edit: &'a mut Edit, name: &str, field: &str) -> Result<&'a mut Array> {
+    let table = edit.doc.get_mut(name).and_then(Item::as_table_like_mut);
+    let table = table.context("a signer is not a table")?;
+    let empty = || toml_edit::value(Array::new());
+    let item = table.entry(field).or_insert_with(empty);
+    item.as_array_mut().context("the keys are not a list")
+}
+
+fn take(edit: &mut Edit, name: &str, field: &str, key: &str) -> Result<()> {
+    let array = list(edit, name, field)?;
+    let at = array.iter().position(|value| value.as_str() == Some(key));
+    let at = at.context("the key is not where it was")?;
+    if array.to_string().contains('#') {
+        bail!(
+            "`{field}` of {} has comments, which an edit could lose. Edit {SIGNERS} by hand",
+            visible_line(name)
+        );
+    }
+    array.remove(at);
+    if let Some(first) = array.get_mut(0).filter(|_| at == 0) {
+        first.decor_mut().set_prefix("");
+    }
+    if array.is_empty()
+        && let Some(table) = edit.doc.get_mut(name).and_then(Item::as_table_like_mut)
+    {
+        table.remove(field);
+    }
+    Ok(())
+}
+
+fn set_only(edit: &mut Edit, name: &str, only: Option<&[String]>) -> Result<()> {
+    if only.is_none() {
+        let table = edit.doc.get_mut(name).and_then(Item::as_table_like_mut);
+        table.context("a signer is not a table")?.remove("only");
+        return Ok(());
+    }
+    let array = list(edit, name, "only")?;
+    array.clear();
+    only.iter()
+        .copied()
+        .flatten()
+        .for_each(|area| array.push(area));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +482,76 @@ mod tests {
         assert!(!list.reaches("SHA256:none", "x", Some("net")));
         assert_eq!(list.who("x", Some("net")), ["ann", "ben"]);
         assert_eq!(list.who(SIGNERS, None), ["ann"]);
+    }
+
+    fn changed(text: &str, step: Step) -> Result<String> {
+        let config = Config::parse("version = 1\n[areas]\nnet = ['a/']\nweb = ['b/']\n")?;
+        let found = change(text, &config, &[], &step)?;
+        let rows: Vec<String> = found.rows().into_iter().map(|(_, row)| row).collect();
+        assert!(rows.len() > 1, "{rows:?}");
+        Ok(found.new_text().to_owned())
+    }
+
+    #[test]
+    fn each_step_edits_only_what_it_is_about() {
+        let text = "\
+# Everybody.
+[ann]
+keys = ['SHA256:a']
+
+# Knows the network.
+[ben]
+keys = ['SHA256:b', 'SHA256:c']
+only = ['net'] # for now
+";
+        let ben = |key: &str| Step::Retire(key.to_owned());
+        let names = |only: &[&str]| Some(only.iter().map(|name| (*name).to_owned()).collect());
+        let add = |name: &str, only| Step::Add {
+            name: name.to_owned(),
+            key: "SHA256:n".to_owned(),
+            only,
+        };
+        let limit = |name: &str, only| Step::Limit {
+            name: name.to_owned(),
+            only,
+        };
+        let edited = changed(text, ben("SHA256:b")).unwrap();
+        let expected = text.replace("['SHA256:b', 'SHA256:c']", "['SHA256:c']");
+        assert_eq!(edited, expected + "retired = [\"SHA256:b\"]\n");
+
+        let edited = changed(text, add("cat", names(&["web", "net"]))).unwrap();
+        let cat = "\n[cat]\nonly = [\"web\", \"net\"]\nkeys = [\"SHA256:n\"]\n";
+        assert_eq!(edited, format!("{text}{cat}"));
+        assert_eq!(
+            changed(&edited, Step::Drop("cat".to_owned())).unwrap(),
+            text
+        );
+        let edited = changed(text, add("ann", None)).unwrap();
+        assert_eq!(
+            edited,
+            text.replace("'SHA256:a'", "'SHA256:a', \"SHA256:n\"")
+        );
+
+        let edited = changed(text, limit("ben", names(&["web"]))).unwrap();
+        assert_eq!(edited, text.replace("['net']", "[\"web\"]"));
+        assert!(!changed(text, limit("ben", None)).unwrap().contains("only"));
+        // A comment above somebody is not lost with them.
+        let edited = changed(text, Step::Drop("ben".to_owned())).unwrap();
+        assert!(edited.contains("# Knows the network."), "{edited}");
+
+        for (step, why) in [
+            (ben("ben"), "more than one key"),
+            (ben("ann"), "nobody could change it"),
+            (ben("SHA256:x"), "not on the list"),
+            (Step::Drop("ann".to_owned()), "nobody could change it"),
+            (limit("ann", names(&["net"])), "nobody could change it"),
+            (limit("ben", names(&["sea"])), "no area `sea`"),
+            (limit("dan", None), "not on the list"),
+            (add("ben", names(&["web"])), "on the list already"),
+        ] {
+            let said = format!("{:#}", changed(text, step.clone()).unwrap_err());
+            assert!(said.contains(why), "{step:?}: {said}");
+        }
     }
 
     #[test]
