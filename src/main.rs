@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use countersign::audit::{self, Report, State, read};
-use countersign::config::{CONFIG, Config, SIGNERS, STARTER, Tier};
+use countersign::config::{CONFIG, Config, SIGNERS, Tier, starter};
 use countersign::git::Repo;
 use countersign::preview::{visible_line, visible_path};
 use countersign::{notes, record, tui, version};
@@ -37,7 +37,7 @@ enum Command {
     Notice,
     /// Print the notes written on lines in the review, each with its place, for an agent to work through
     Notes,
-    /// Write a starter config and list your key as a signer
+    /// Write a starter config, with the manifests and lock files found here, and list your key as a signer
     Init {
         /// The key you will sign with, public or private half
         #[arg(long)]
@@ -185,7 +185,7 @@ fn init(repo: &Repo, key: &Path, user: &str) -> Result<()> {
         println!("created  {path}");
         Ok(())
     };
-    write(CONFIG, STARTER)?;
+    write(CONFIG, &starter(&repo.files()?))?;
     write(
         SIGNERS,
         &format!(

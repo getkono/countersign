@@ -1607,6 +1607,38 @@ fn init_lists_the_key_and_keeps_an_existing_config() {
     assert_eq!(fs::read_to_string(repo.root().join(CONFIG)).unwrap(), SCOPE);
 }
 
+#[test]
+fn init_fills_in_the_manifests_and_lock_files_it_finds() {
+    let repo = Fixture::new("sha256");
+    fs::remove_file(repo.root().join(CONFIG)).unwrap();
+    repo.write(".gitignore", "vendor/\n");
+    repo.write("vendor/yarn.lock", "");
+    repo.write("Cargo.lock", "");
+    repo.commit("lock");
+    // Not committed yet, but not ignored either.
+    repo.write("web/pnpm-lock.yaml", "");
+    let key = repo.key("alice");
+    let args = ["init", "--key", key.to_str().unwrap(), "--user", "alice"];
+    let (code, said) = repo.cli(&args);
+    assert_eq!(code, 0, "{said}");
+    let text = fs::read_to_string(repo.root().join(CONFIG)).unwrap();
+    assert!(
+        text.contains("\nwarn = [\n    \"**/Cargo.toml\",\n]\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\ngenerated = [\n    \"**/Cargo.lock\",\n    \"**/pnpm-lock.yaml\",\n]\n"),
+        "{text}"
+    );
+
+    // A second run finds more, and still leaves the config alone.
+    repo.write("go.sum", "");
+    let (code, said) = repo.cli(&args);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("kept     {CONFIG}")), "{said}");
+    assert_eq!(fs::read_to_string(repo.root().join(CONFIG)).unwrap(), text);
+}
+
 fn press(app: &mut App, keys: &str) -> Flow {
     let mut flow = Flow::Stay;
     for key in keys.chars() {

@@ -82,6 +82,21 @@ impl Repo {
             .collect()
     }
 
+    /// The path of every file git tracks or would add. Ignored files are left out.
+    pub fn files(&self) -> Result<Vec<String>> {
+        let args = [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ];
+        let out = self.run(&args)?;
+        // A path that is not UTF-8 must not stop `init`, which only looks for names it knows.
+        let out = String::from_utf8_lossy(&out);
+        Ok(out.split_terminator('\0').map(str::to_owned).collect())
+    }
+
     /// The working-tree copy of `path`, or `None` when there is none.
     pub fn worktree_entry(&self, path: &str) -> Result<Option<Entry>> {
         let file = self.root.join(path);
