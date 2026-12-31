@@ -208,8 +208,6 @@ pub struct App {
     notes: Vec<Note>,
     /// Once somebody has asked for it.
     history: Option<History>,
-    /// Files to audit again to repair the history, although their content may be audited.
-    again: BTreeSet<String>,
     selected: usize,
     top: usize,
     marks: BTreeMap<usize, Mark>,
@@ -262,7 +260,6 @@ impl App {
             left: Vec::new(),
             notes: Vec::new(),
             history: None,
-            again: BTreeSet::new(),
             selected: 0,
             top: 0,
             marks: BTreeMap::new(),
@@ -462,6 +459,12 @@ impl App {
         self.current().map(|(_, file)| file.tier)
     }
 
+    /// Whether to audit `file` again to repair the history, although its content may be audited.
+    fn wants_again(&self, file: &File) -> bool {
+        let history = self.history.as_ref();
+        history.is_some_and(|history| history.wants_again(file))
+    }
+
     /// The file a mark would apply to, or a message saying why there is none.
     fn markable(&mut self, kind: Kind) -> Option<usize> {
         let problem = match self.current() {
@@ -475,7 +478,7 @@ impl App {
             }
             Some((_, file))
                 if matches!(file.state, State::Audited { .. })
-                    && (kind != Kind::Audit || !self.again.contains(&file.entry.path)) =>
+                    && (kind != Kind::Audit || !self.wants_again(file)) =>
             {
                 "This content is already audited."
             }
@@ -1298,7 +1301,7 @@ impl App {
         } else {
             button(KeyCode::Enter, "enter", "open", MUTED);
         }
-        let again = file.is_some_and(|file| self.again.contains(&file.entry.path));
+        let again = file.is_some_and(|file| self.wants_again(file));
         if again && !file.is_some_and(File::needs_review) {
             let does = if mark.is_some() {
                 "unmark"

@@ -3873,6 +3873,81 @@ fn a_deleted_record_is_repaired_by_auditing_everything_it_named_again() {
 }
 
 #[test]
+fn a_deleted_withdrawal_needs_an_audit_of_what_it_withdrew() {
+    // Bob was never on the list, and what he withdrew stays withdrawn all the same.
+    for key in ["alice", "bob"] {
+        let repo = Fixture::audited("sha256");
+        let id = signed_id(&repo, || repo.sign(key, Kind::Withdraw, &["a/one.rs"]));
+        repo.commit("withdraw");
+        assert_eq!(repo.cli(&["check"]).0, 1);
+        delete(&repo, &id);
+        repo.commit("tamper");
+        assert_eq!(repo.cli(&["check"]).0, 0);
+        let gone = format!("! deleted record {id}, withdrawn");
+        let open = [
+            &gone as &str,
+            "not repaired: bring it back, or audit exactly",
+        ];
+        log(&repo, 1, &open);
+
+        // An audit of the fix, or of the same content under another mode, says nothing about it.
+        repo.write("a/one.rs", "fn one() { fixed() }\n");
+        repo.commit("fix");
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        repo.commit("audit the fix");
+        log(&repo, 1, &open);
+        repo.write("a/one.rs", "fn one() {}\n");
+        repo.git(&["add", "-A"]);
+        repo.git(&["update-index", "--chmod=+x", "a/one.rs"]);
+        repo.git(&["commit", "-q", "-m", "mode"]);
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        log(&repo, 1, &open);
+
+        repo.git(&["update-index", "--chmod=-x", "a/one.rs"]);
+        repo.git(&["commit", "-q", "-m", "revert"]);
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        log(&repo, 0, &[&gone, "was audited again"]);
+
+        // Or it comes back.
+        repo.git(&["checkout", "-q", "HEAD~5", "--", RECORDS]);
+        log(&repo, 0, &[&gone, "it is back as it was"]);
+    }
+}
+
+#[test]
+fn a_deleted_removal_needs_an_audit_of_a_removal() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("remove");
+    let id = signed_id(&repo, || repo.sign("alice", Kind::Audit, &["a/one.rs"]));
+    repo.commit("audit the removal");
+    delete(&repo, &id);
+    repo.commit("tamper");
+    let gone = format!("! deleted record {id}, audited");
+    let open = [
+        &gone as &str,
+        "not repaired: bring it back, or audit the removal again",
+    ];
+    log(&repo, 1, &open);
+
+    repo.write("a/one.rs", "fn one() { other() }\n");
+    repo.commit("another file");
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    repo.commit("audit it");
+    log(&repo, 1, &open);
+    // What was there before the removal passes again.
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.commit("bring it back");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    log(&repo, 1, &open);
+
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("remove again");
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    log(&repo, 0, &[&gone, "was audited again"]);
+}
+
+#[test]
 fn an_audit_from_before_the_deletion_repairs_nothing() {
     let (repo, first, _) = audited_twice();
     repo.sign(
@@ -3942,7 +4017,7 @@ fn a_record_without_a_valid_signature_is_shown_until_it_is_gone() {
     let broken = "! record x⟨U+202E⟩: missing or invalid signature";
     log(&repo, 1, &[broken, "not repaired"]);
     repo.git(&["revert", "--no-edit", "HEAD"]);
-    log(&repo, 0, &[broken, "it is gone", "it never counted"]);
+    log(&repo, 0, &[broken, "it is gone", "it could not approve"]);
 }
 
 #[test]
@@ -3965,7 +4040,7 @@ fn a_record_by_a_key_off_the_list_is_shown_until_it_is_settled() {
                 }
                 repo.git(&["checkout", "-q", "HEAD^", "--", RECORDS]);
                 repo.commit("delete");
-                log(&repo, 0, &[&refused, "it is gone", "it never counted"]);
+                log(&repo, 0, &[&refused, "it is gone", "it could not approve"]);
             }
             "audit" => {
                 repo.sign("alice", Kind::Audit, &["a/one.rs"]);
@@ -4204,6 +4279,31 @@ fn the_tui_audits_again_what_the_history_lacks() {
     let mut fresh = App::new(repo.repo(), repo.report(), "HEAD");
     fresh.resume(app);
     assert!(!screen(&mut fresh).contains("sign 1 marked"));
+}
+
+#[test]
+fn the_tui_audits_again_only_what_repairs_a_lost_withdrawal() {
+    let repo = Fixture::audited("sha256");
+    let id = signed_id(&repo, || repo.sign("alice", Kind::Withdraw, &["a/one.rs"]));
+    repo.commit("withdraw");
+    delete(&repo, &id);
+    repo.write("a/one.rs", "fn one() { fixed() }\n");
+    repo.commit("tamper and fix");
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    repo.commit("audit the fix");
+    let offered = |text: &str| {
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        press(&mut app, ".");
+        while !screen(&mut app).contains(text) {
+            press(&mut app, "j");
+        }
+        press(&mut app, "Hq");
+        screen(&mut app).contains("audit again")
+    };
+    assert!(!offered("fn one() { fixed() }"));
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.commit("revert");
+    assert!(offered("fn one() {}"));
 }
 
 #[test]

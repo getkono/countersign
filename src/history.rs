@@ -8,7 +8,7 @@ use std::fs;
 
 use anyhow::{Context, Result, bail};
 
-use crate::audit::{Followed, approved_lists, day, follow, name, signed_list};
+use crate::audit::{File, Followed, approved_lists, day, follow, name, signed_list};
 use crate::config::{CONFIG, RECORDS, SIGNERS, Signers};
 use crate::git::{Repo, sha256};
 use crate::parallel;
@@ -74,12 +74,12 @@ enum Repair {
     /// Nobody has put it right.
     Open,
     Restored,
-    /// Every file it names was audited again.
+    /// Everything it names was audited again.
     Audited,
     /// Its key is on the list of signers now.
     MaySign,
     Gone,
-    /// What is gone never counted.
+    /// What is gone could not approve anything, nor take that back.
     NeverCounted,
 }
 
@@ -290,13 +290,25 @@ impl History {
         self.repairs().filter(open).count()
     }
 
-    /// The files to audit again to put right what is not.
-    pub fn to_audit_again(&self) -> BTreeSet<String> {
+    /// Whether auditing `file` again as it is helps to put right what is not.
+    pub fn wants_again(&self, file: &File) -> bool {
+        let entry = &file.entry;
+        let now = (!file.gone).then(|| Pin {
+            path: entry.path.clone(),
+            mode: entry.mode.clone(),
+            blob: entry.blob.clone(),
+            sha256: entry.sha256.clone(),
+            base: None,
+        });
         self.repairs()
             .filter(|(_, repair)| *repair == Repair::Open)
-            .filter_map(|(event, _)| event.signed.as_ref())
-            .flat_map(|signed| signed.about.iter().map(|(path, _)| path.clone()))
-            .collect()
+            .filter_map(|(event, _)| Some((event.is_loss(), event.signed.as_ref()?)))
+            .any(|(loss, signed)| {
+                let mut about = signed.about.iter();
+                about.any(|(path, was)| {
+                    *path == entry.path && makes_up(loss, signed.kind, was.as_ref(), now.as_ref())
+                })
+            })
     }
 
     /// Whether the history can be believed, in a sentence.
@@ -309,9 +321,26 @@ impl History {
             (None, 0, all) => format!("{all} problems in the history, all repaired."),
             (None, open, all) => format!(
                 "{open} of {all} problems in the history not repaired. Restore the record, or audit \
-                 the files it names again."
+                 what it names again."
             ),
         }
+    }
+}
+
+/// Whether an audit that found `now` at a path makes up for what a record of `kind` said, which is that
+/// `was` was there. That record was lost, or its key was not on the list.
+fn makes_up(loss: bool, kind: Kind, was: Option<&Pin>, now: Option<&Pin>) -> bool {
+    match was {
+        // What was withdrawn passes again without the withdrawal, whatever else is audited.
+        Some(was) if loss && kind == Kind::Withdraw => now.is_some_and(|now| {
+            now.is_whole()
+                && now.mode == was.mode
+                && now.blob == was.blob
+                && now.sha256 == was.sha256
+        }),
+        // So does all that was there before a removal.
+        None if loss => now.is_none(),
+        _ => now.is_none_or(Pin::is_whole),
     }
 }
 
@@ -606,10 +635,11 @@ impl Judge {
         lists.iter().any(|list| list.contains_key(key))
     }
 
-    /// Whether losing `record` loses something that counted.
+    /// Whether losing `record` loses something that counted. A withdrawal does, whoever signed it.
     fn counted(&self, version: Version, record: &Record) -> bool {
         let mut commits = self.introduced[&version].iter();
-        self.now.contains_key(&record.key)
+        record.body.kind == Kind::Withdraw
+            || self.now.contains_key(&record.key)
             || commits.any(|commit| self.might_sign(*commit, &record.key))
     }
 
@@ -679,7 +709,7 @@ impl Judge {
         let repair = match self.record(version) {
             _ if self.is_there(version) => Repair::Restored,
             Some(record) if self.counted(version, record) => {
-                if self.is_audited_again(commit, version, record) {
+                if self.is_audited_again(commit, version, record, true) {
                     Repair::Audited
                 } else {
                     Repair::Open
@@ -712,7 +742,7 @@ impl Judge {
                     Repair::MaySign
                 } else if !there {
                     Repair::Gone
-                } else if self.is_audited_again(commit, version, record) {
+                } else if self.is_audited_again(commit, version, record, false) {
                     Repair::Audited
                 } else {
                     Repair::Open
@@ -741,20 +771,14 @@ impl Judge {
         let list = lists
             .into_iter()
             .find(|list| list.contains_key(&record.key));
-        let files = body
-            .files
-            .iter()
-            .map(|pin| (pin.path.clone(), Some(pin.clone())));
-        let removed = body
-            .removed
-            .iter()
-            .map(|removal| (removal.path.clone(), None));
         Some(Signed {
             kind: body.kind,
             by: name(list.unwrap_or(&self.now), &record.key),
             on: day(record),
             reason: body.reason.clone(),
-            about: files.chain(removed).collect(),
+            about: about(record)
+                .map(|(path, pin)| (path.to_owned(), pin.cloned()))
+                .collect(),
         })
     }
 
@@ -763,11 +787,12 @@ impl Judge {
         self.tree(self.parents.len() - 1).has(version)
     }
 
-    /// Whether everything that `lost` names was audited again since `commit` lost it, or took it in.
+    /// Whether everything that `lost` names was audited again since `commit` took it in or, when this is
+    /// a `loss`, lost it.
     ///
     /// Only by someone who might sign both before that and now: whoever took a record away may have made
     /// themselves a signer by it.
-    fn is_audited_again(&self, commit: usize, version: Version, lost: &Record) -> bool {
+    fn is_audited_again(&self, commit: usize, version: Version, lost: &Record, loss: bool) -> bool {
         let before = &self.parents[commit];
         let trusted = |key: &str| {
             self.now.contains_key(key)
@@ -801,18 +826,23 @@ impl Judge {
             .filter(|(version, _)| since(version))
             .map(|(_, record)| record)
             .collect();
-        let covered = |path: &str| {
-            again.iter().any(|record| {
-                let mut files = record.body.files.iter();
-                let mut removed = record.body.removed.iter();
-                files.any(|pin| pin.path == path && pin.is_whole())
-                    || removed.any(|removal| removal.path == path)
-            })
+        let covered = |(path, was): (&str, Option<&Pin>)| {
+            again
+                .iter()
+                .flat_map(|record| about(record))
+                .any(|(named, now)| named == path && makes_up(loss, lost.body.kind, was, now))
         };
-        let files = lost.body.files.iter().map(|pin| &pin.path);
-        let mut paths = files.chain(lost.body.removed.iter().map(|removal| &removal.path));
-        paths.all(|path| covered(path))
+        about(lost).all(covered)
     }
+}
+
+/// Each path that `record` names, with what was there.
+fn about(record: &Record) -> impl Iterator<Item = (&str, Option<&Pin>)> {
+    let files = record.body.files.iter();
+    let removed = record.body.removed.iter();
+    files
+        .map(|pin| (&*pin.path, Some(pin)))
+        .chain(removed.map(|removal| (&*removal.path, None)))
 }
 
 /// What a row of the history is, for its color.
@@ -845,6 +875,23 @@ fn is_within(path: &str, within: &str) -> bool {
 }
 
 impl Event {
+    fn is_loss(&self) -> bool {
+        matches!(self.what, What::Deleted | What::Altered)
+    }
+
+    /// What it takes to put it right, when that is more than to audit the files.
+    fn remedy(&self) -> &'static str {
+        match &self.signed {
+            Some(signed) if self.is_loss() && signed.kind == Kind::Withdraw => {
+                ": bring it back, or audit exactly what it withdrew"
+            }
+            Some(signed) if self.is_loss() && signed.about.iter().any(|(_, pin)| pin.is_none()) => {
+                ": bring it back, or audit the removal again"
+            }
+            _ => "",
+        }
+    }
+
     /// Whether to show this in the history of `path`. Nobody can leave out what is wrong.
     fn is_about(&self, path: &str) -> bool {
         self.repair.is_some()
@@ -897,13 +944,17 @@ impl Event {
             Repair::Audited => "repaired: what it names was audited again",
             Repair::MaySign => "settled: this key may sign now",
             Repair::Gone => "repaired: it is gone",
-            Repair::NeverCounted => "nothing to repair: it never counted",
+            Repair::NeverCounted => "nothing to repair: it could not approve anything",
         });
+        let remedy = match self.repair {
+            Some(Repair::Open) => self.remedy(),
+            _ => "",
+        };
         if self.repair.is_some_and(|repair| repair != Repair::Open) {
             tone = Tone::Repaired;
         }
         let mut rows = vec![row(tone, text)];
-        rows.extend(state.map(|state| row(tone, format!("  {state}"))));
+        rows.extend(state.map(|state| row(tone, format!("  {state}{remedy}"))));
         let Some(signed) = &self.signed else {
             return rows;
         };

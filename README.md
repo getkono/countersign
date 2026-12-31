@@ -110,9 +110,13 @@ graph. To repair:
 
 - Bring back an altered or deleted record as it was, with `git checkout COMMIT -- .countersign/records`.
 - Or audit every file it names again, also when `check` asks for nothing. After `H` has found the problem, `a`
-  works on those files even though their content is audited. The key must have been on the list before the
+  works on those files even though their content is audited. For a lost withdrawal only an audit of exactly
+  what it withdrew will do, and for a lost removal only an audit of a removal, because otherwise the old
+  content would pass again. The key must have been on the list before the
   damage and be on it now, so nobody can repair how they made themselves a signer.
-- Delete a record that never counted.
+- Delete a record that has no valid signature, or whose key was not on the list. That takes back what it says
+  was there or gone, which can still end an approval (see below), but never an approval. A withdrawal holds
+  whoever signed it, so deleting one is a loss like any other.
 
 This says nothing about whether you may release. `check` never looks at the history, and `log` cannot see
 commits that were taken out of it, by a force push for example.

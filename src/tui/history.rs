@@ -62,10 +62,7 @@ impl App {
     pub(super) fn open_history(&mut self) {
         if self.history.is_none() {
             match History::load(&self.repo) {
-                Ok(history) => {
-                    self.again = history.to_audit_again();
-                    self.history = Some(history);
-                }
+                Ok(history) => self.history = Some(history),
                 Err(err) => {
                     self.message = Some((RED, format!("{err:#}")));
                     return;
