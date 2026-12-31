@@ -28,8 +28,19 @@ pub struct Entry {
 pub struct Checkout {
     /// Every path with changes that are not committed, untracked ones included.
     pub uncommitted: BTreeSet<String>,
-    /// How many commits of the main branch `HEAD` lacks, or `None` when that is unknown.
-    pub behind: Option<usize>,
+    pub behind: Behind,
+}
+
+/// Whether `HEAD` lacks commits of the main branch.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum Behind {
+    /// It has all of them, or there is no other repository to have more.
+    #[default]
+    No,
+    /// So many of this branch.
+    By(usize, String),
+    /// This says why that is unknown.
+    Unknown(String),
 }
 
 pub struct Repo {
@@ -130,10 +141,25 @@ impl Repo {
         }
     }
 
-    /// Compare the working tree with `HEAD`, and `HEAD` with `base`.
+    /// The branch audits are meant to land on: `git config countersign.base`, or what the clone took for
+    /// the main one. `None` when neither says.
+    pub fn base(&self) -> Option<String> {
+        let set = self.line(&["config", "--get", "countersign.base"]);
+        let main = || {
+            self.line(&[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+            ])
+        };
+        set.or_else(|_| main()).ok().filter(|base| !base.is_empty())
+    }
+
+    /// Compare the working tree with `HEAD`, and `HEAD` with the main branch.
     ///
     /// The control files are left out: they are always read from the working tree.
-    pub fn checkout(&self, base: &str) -> Result<Checkout> {
+    pub fn checkout(&self) -> Result<Checkout> {
         let out = self.run(&[
             // Refreshing the index would lock it, and an agent may be committing.
             "--no-optional-locks",
@@ -152,12 +178,31 @@ impl Repo {
             .filter(|path| !path.starts_with(".countersign/"))
             .map(str::to_owned)
             .collect();
-        let missing = |base: String| self.line(&["rev-list", "--count", &format!("HEAD..{base}")]);
-        let behind = self.commit(base).and_then(missing).ok();
         Ok(Checkout {
             uncommitted,
-            behind: behind.and_then(|count| count.parse().ok()),
+            behind: self.behind(),
         })
+    }
+
+    fn behind(&self) -> Behind {
+        let Some(base) = self.base() else {
+            let alone = self
+                .line(&["remote"])
+                .is_ok_and(|remotes| remotes.is_empty());
+            let help = "main branch unknown, set `git config countersign.base`";
+            return if alone {
+                Behind::No
+            } else {
+                Behind::Unknown(help.to_owned())
+            };
+        };
+        let missing = |base: String| self.line(&["rev-list", "--count", &format!("HEAD..{base}")]);
+        let count = self.commit(&base).and_then(missing);
+        match count.ok().and_then(|count| count.parse().ok()) {
+            Some(0) => Behind::No,
+            Some(count) => Behind::By(count, base),
+            None => Behind::Unknown(format!("cannot compare with {base}")),
+        }
     }
 
     /// The SHA-256 of each blob's content, read in one process. Blobs this clone lacks are left out.

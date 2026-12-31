@@ -18,6 +18,7 @@ use ratatui::widgets::{Paragraph, Widget};
 
 use crate::audit::{File, State};
 use crate::code::{Code, Name, VARIANT};
+use crate::config::{Config, Row, effects};
 use crate::git::{Entry, Repo, SUBMODULE, sha256};
 use crate::record::Pin;
 use crate::text::{Shown, Text};
@@ -136,6 +137,21 @@ impl Preview {
             outline: Vec::new(),
             body: Body::Text(Text::new(lines)),
             height: 0,
+        }
+    }
+
+    /// Put what is not in the file above it.
+    pub fn say_first(&mut self, rows: Vec<(Row, String)>) {
+        if let Body::Text(text) = &mut self.body {
+            text.say_first(rows.into_iter().map(|(row, said)| {
+                let color = match row {
+                    Row::Removed => crate::tui::RED,
+                    Row::Added => crate::tui::GREEN,
+                    Row::Heading => crate::tui::ACCENT,
+                    Row::Text => crate::tui::PEACH,
+                };
+                (said, color)
+            }));
         }
     }
 
@@ -280,6 +296,19 @@ impl Side {
         self.mode != other.mode || self.content != other.content || self.is_other_commit(other)
     }
 
+    /// What the config on this side does to each of `paths` that the one on the `old` side did not.
+    pub fn effects_since<'a>(
+        &self,
+        old: &Self,
+        paths: impl Iterator<Item = &'a str>,
+    ) -> Vec<(Row, String)> {
+        config_effects(
+            old.mode.as_ref().map(|_| &old.content[..]),
+            &self.content,
+            paths,
+        )
+    }
+
     fn is_submodule(&self) -> bool {
         self.mode.as_deref() == Some(SUBMODULE)
     }
@@ -300,6 +329,29 @@ impl Side {
             String::new()
         };
         format!("{}: {mode}{commit}", self.label)
+    }
+}
+
+/// What a config does to each of `paths` that the `old` one, when there is one, did not.
+pub fn config_effects<'a>(
+    old: Option<&[u8]>,
+    new: &[u8],
+    paths: impl Iterator<Item = &'a str>,
+) -> Vec<(Row, String)> {
+    let read = |text: &[u8]| Config::parse(std::str::from_utf8(text)?);
+    let old = old.map_or_else(|| Ok(Config::default()), read);
+    match old.and_then(|old| Ok((old, read(new)?))) {
+        Ok((old, new)) => {
+            let rows = effects(&old, &new, paths);
+            if rows.is_empty() {
+                return vec![(Row::Heading, "No file changes tier or area.".to_owned())];
+            }
+            rows
+        }
+        Err(err) => {
+            let text = format!("Cannot tell which files change tier: {err:#}");
+            vec![(Row::Removed, text)]
+        }
     }
 }
 

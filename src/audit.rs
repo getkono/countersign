@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{CONFIG, Config, SIGNERS, Signers, Tier, parse_signers};
+use crate::config::{CONFIG, Config, SIGNERS, Signers, Tier, parse_signers, together};
 use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
 use crate::preview::{visible_line, visible_path};
 use crate::record::{self, Body, Kind, Pin, Record, Removal};
@@ -36,8 +36,8 @@ pub enum State {
         base: Option<String>,
     },
     New,
-    /// Not for a person to review here.
-    Outside,
+    /// Not for a person to review here, or nobody has decided that yet.
+    Unreviewed,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +47,10 @@ pub struct File {
     /// Recorded once, and not in this revision.
     pub gone: bool,
     pub tier: Tier,
+    /// The tier, and what decides it, in words for the screen.
+    pub decided: String,
+    /// The area it belongs to, when there is one.
+    pub area: Option<String>,
     pub state: State,
     /// The last audited content, unless it is withdrawn already.
     pub audited: Option<Pin>,
@@ -61,7 +65,7 @@ impl File {
     }
 
     pub fn blocks(&self) -> bool {
-        self.tier == Tier::Locked && self.needs_review()
+        self.tier == Tier::Undecided || self.tier == Tier::Locked && self.needs_review()
     }
 
     /// The last audited blob, when the current content is to be compared with it.
@@ -82,6 +86,8 @@ pub struct Report {
     pub gone_unreviewed: Vec<String>,
     /// Reasons to block that belong to no file.
     pub problems: Vec<String>,
+    /// Entries of the config that cover no file, although a file missing from them would not be locked.
+    pub unused: Vec<String>,
     /// Records that do not count, because their key may not sign or they lack a SHA-256.
     pub refused: Vec<String>,
     /// Who may sign the next record.
@@ -102,6 +108,16 @@ impl Report {
         let files = self.files.iter();
         let files = files.map(|file| (file.entry.path.as_str(), file.gone));
         files.chain(self.gone_unreviewed.iter().map(|path| (&**path, true)))
+    }
+
+    /// Files that no entry of the config covers, as whole folders where that says it. Beside each is how
+    /// many files it stands for.
+    pub fn undecided(&self) -> Vec<(String, usize)> {
+        let there = self.files.iter().filter(|file| !file.gone);
+        let said = |file: &'_ File| (file.tier == Tier::Undecided).then_some(());
+        let all: Vec<_> = there.map(|file| (&*file.entry.path, said(file))).collect();
+        let found = together(&all).into_iter();
+        found.map(|(name, count, ())| (name, count)).collect()
     }
 
     /// A record of `kind` about `files`, whether they are there or gone.
@@ -535,7 +551,7 @@ fn judge(
     let (gone, gone_unreviewed): (Vec<File>, Vec<File>) = history
         .iter()
         .filter(|(path, _)| !paths.contains(*path) && !path.starts_with(".countersign/"))
-        .filter_map(|(path, known)| gone(known, config.tier(path), &trust))
+        .filter_map(|(path, known)| gone(path, known, config, &trust))
         .partition(|file| file.tier.reviewed());
     let gone_unreviewed = gone_unreviewed.into_iter().map(|file| file.entry.path);
 
@@ -544,10 +560,14 @@ fn judge(
     if signers_entry.is_none() {
         problems.push(format!("{SIGNERS} is missing; run `countersign init`"));
     }
-    for scope in &config.scopes {
-        if !paths.iter().any(|path| scope.contains(path)) {
-            let name = visible_line(&scope.name);
-            problems.push(format!("scope `{name}` matches no file"));
+    let mut unused = Vec::new();
+    for rule in config.unused(&paths) {
+        let key = visible_line(&rule.key);
+        // What it was meant to lock may be open instead, with nothing else to show for it.
+        if rule.tier == Tier::Locked {
+            problems.push(format!("`{key}` is to be locked, but covers no file"));
+        } else {
+            unused.push(key);
         }
     }
 
@@ -575,7 +595,7 @@ fn judge(
                 }
             });
             let state = match entry.path.as_str() {
-                _ if !tier.reviewed() => State::Outside,
+                _ if !tier.reviewed() => State::Unreviewed,
                 SIGNERS => match &trust.approved {
                     Some(ok) if ok.pin.holds(&entry) => State::Audited {
                         by: ok.by.clone(),
@@ -614,6 +634,8 @@ fn judge(
                 _ => state,
             };
             File {
+                decided: config.decided_by(&entry.path),
+                area: config.area(&entry.path).map(str::to_owned),
                 entry,
                 gone: false,
                 tier,
@@ -630,6 +652,7 @@ fn judge(
         files,
         gone_unreviewed: gone_unreviewed.collect(),
         problems,
+        unused,
         refused,
         signers: trust.signers,
         signers_base: trust.approved.map(|ok| ok.pin.blob),
@@ -640,7 +663,7 @@ fn judge(
 /// The SHA-256 of blobs in this clone, by ID.
 type Digests = BTreeMap<String, String>;
 
-/// Give each of `entries` in a scope the SHA-256 of its content, and return those of the last audited
+/// Give each of `entries` that a person reviews the SHA-256 of its content, and return those of the last audited
 /// contents that this clone has.
 fn read_contents(
     repo: &Repo,
@@ -780,17 +803,24 @@ fn last_there<'a>(all: &[Said<'a>]) -> Option<&'a Pin> {
 
 /// A path with no file where something was once recorded, or `None` when a person audited that it is
 /// gone.
-fn gone(known: &Known, tier: Tier, trust: &Trust) -> Option<File> {
+fn gone(path: &str, known: &Known, config: &Config, trust: &Trust) -> Option<File> {
     let all = &known.said[..];
     let pin = last_there(all)?;
     let state = state(None, standing(all, true), all, trust, &Digests::new());
     if matches!(state, State::Audited { .. }) {
         return None;
     }
+    // An entry only for something that is gone would be of no use, so without one it is locked.
+    let (tier, decided) = match config.tier(path) {
+        Tier::Undecided => (Tier::Locked, "locked, as no entry covers it".to_owned()),
+        tier => (tier, config.decided_by(path)),
+    };
     Some(File {
         entry: entry(pin),
         gone: true,
         tier,
+        decided,
+        area: config.area(path).map(str::to_owned),
         state,
         audited: known.audited(),
     })
@@ -848,14 +878,15 @@ pub fn touched(repo: &Repo, config: &Config) -> Result<Vec<String>> {
     let before: BTreeMap<String, bool> = judge(repo, config, parent, &loaded)?
         .files
         .into_iter()
-        .filter(|file| file.tier == Tier::Locked)
-        .map(|file| (file.entry.path.clone(), !file.needs_review()))
+        .filter(|file| matches!(file.tier, Tier::Locked | Tier::Undecided))
+        .map(|file| (file.entry.path.clone(), !file.blocks()))
         .collect();
     let after = judge(repo, config, revision(repo, "HEAD")?, &loaded)?;
+    // Where one entry locks a new file and an audited one, somebody has begun to read what it is about.
     let started = |path: &str| {
-        config.scopes.iter().any(|scope| {
-            scope.contains(path) && before.iter().any(|(path, ok)| *ok && scope.contains(path))
-        })
+        let rule = config.rule(path);
+        let mut read = before.iter().filter(|(_, ok)| **ok);
+        rule.is_some() && read.any(|(path, _)| config.rule(path) == rule)
     };
     Ok(after
         .files

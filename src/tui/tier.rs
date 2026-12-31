@@ -8,22 +8,26 @@ const TIERS: [(char, Tier, &str); 4] = [
     ('l', Tier::Locked, "a person must audit it before a release"),
     ('w', Tier::Warn, "reported when it changes, never blocks"),
     ('g', Tier::Generated, "written by a tool, never signed here"),
-    ('o', Tier::Outside, "not reviewed here"),
+    ('o', Tier::Open, "nobody has to read it"),
 ];
 
 /// The tiers to choose from.
-#[derive(Default)]
 pub(super) struct Choice {
+    /// What gets one: a file, a folder, or `/` for the whole repository.
+    path: String,
+    /// The tier it has now, when that is one for a file.
+    now: Option<Tier>,
     chosen: usize,
     /// Where the rows were drawn last.
     area: Rect,
 }
 
 impl Choice {
-    /// The tier in the row at a place on the screen.
-    pub(super) fn at(&self, at: Position) -> Option<Tier> {
+    /// The path, and the tier in the row at a place on the screen.
+    pub(super) fn at(&self, at: Position) -> Option<(String, Tier)> {
         let row = self.area.rows().position(|row| row.contains(at))?;
-        TIERS.get(row).map(|(_, tier, _)| *tier)
+        let (_, tier, _) = TIERS.get(row)?;
+        Some((self.path.clone(), *tier))
     }
 }
 
@@ -41,11 +45,18 @@ impl Confirm {
 }
 
 impl App {
-    /// Ask which tier the selected file or folder gets.
-    pub(super) fn choose_tier(&mut self) {
-        let now = self.current_tier();
+    /// Ask which tier the selected file or folder gets, or the whole repository.
+    pub(super) fn choose_tier(&mut self, all: bool) {
+        let now = self.current_tier().filter(|_| !all);
+        let path = if all {
+            "/".to_owned()
+        } else {
+            self.nodes[self.selected].path.clone()
+        };
         let chosen = TIERS.iter().position(|(_, tier, _)| Some(*tier) == now);
         self.mode = Mode::Tier(Choice {
+            path,
+            now,
             chosen: chosen.unwrap_or(0),
             area: Rect::default(),
         });
@@ -55,14 +66,14 @@ impl App {
     pub(super) fn tier_key(&mut self, mut choice: Choice, key: KeyCode) {
         match key {
             KeyCode::Esc | KeyCode::Char('q') => return,
-            KeyCode::Enter => return self.confirm_tier(TIERS[choice.chosen].1),
+            KeyCode::Enter => return self.confirm_tier(&choice.path, TIERS[choice.chosen].1),
             KeyCode::Down | KeyCode::Char('j') => {
                 choice.chosen = (choice.chosen + 1).min(TIERS.len() - 1);
             }
             KeyCode::Up | KeyCode::Char('k') => choice.chosen = choice.chosen.saturating_sub(1),
             KeyCode::Char(typed) => {
                 if let Some((_, tier, _)) = TIERS.iter().find(|(key, ..)| *key == typed) {
-                    return self.confirm_tier(*tier);
+                    return self.confirm_tier(&choice.path, *tier);
                 }
             }
             _ => {}
@@ -70,9 +81,8 @@ impl App {
         self.mode = Mode::Tier(choice);
     }
 
-    /// Show the edit that puts the selected file or folder in a tier, or say why there is none.
-    pub(super) fn confirm_tier(&mut self, to: Tier) {
-        let path = &self.nodes[self.selected].path;
+    /// Show the edit that puts `path` in a tier, or say why there is none.
+    pub(super) fn confirm_tier(&mut self, path: &str, to: Tier) {
         let change = Paths::new(&self.repo, self.report.paths())
             .and_then(|paths| plan(&audit::read(&self.repo, CONFIG)?, &paths, path, to));
         match change {
@@ -113,10 +123,13 @@ impl App {
     }
 
     pub(super) fn draw_tiers(&mut self, frame: &mut Frame) {
-        let path = visible_path(&self.nodes[self.selected].path);
-        let now = self.current_tier();
         let Mode::Tier(choice) = &mut self.mode else {
             return;
+        };
+        let now = choice.now;
+        let path = match choice.path.as_str() {
+            "/" => "The whole repository, but for what a nearer entry covers".to_owned(),
+            path => visible_path(path),
         };
         let width = frame.area().width.min(74);
         let mut about = wrap(&Line::from(path), 0, width.saturating_sub(4));

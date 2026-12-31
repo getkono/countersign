@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 
 use countersign::audit::{self, Report, State};
 use countersign::config::{CONFIG, Config, RECORDS, SIGNERS};
-use countersign::git::Repo;
+use countersign::git::{Behind, Repo};
 use countersign::record::{self, Body, Kind, Pin};
 use countersign::tui::{App, Flow};
 use jiff::{SignedDuration, Timestamp};
@@ -18,7 +18,8 @@ use ratatui::crossterm::event::{
 };
 use tempfile::TempDir;
 
-const SCOPE: &str = "base = 'HEAD'\nwarn = ['a/Cargo.toml']\n[scope.a]\npaths = ['a/**']\n";
+const FILES: &str =
+    "version = 1\n\n[files]\n'a/' = 'locked'\n'a/Cargo.toml' = 'warn'\n'b/' = 'open'\n";
 
 struct Fixture {
     dir: TempDir,
@@ -51,7 +52,7 @@ fn run(dir: &Path, program: &str, args: &[&str]) -> Output {
 }
 
 impl Fixture {
-    /// Two locked files, one warn-only and one outside, with nothing signed.
+    /// Two locked files, one warn-only and one open, with nothing signed.
     fn new(format: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("repo")).unwrap();
@@ -71,7 +72,7 @@ impl Fixture {
         new.write("a/two.rs", "fn two() {}\n");
         new.write("a/Cargo.toml", "[package]\n");
         new.write("b/other.rs", "fn other() {}\n");
-        new.write(CONFIG, SCOPE);
+        new.write(CONFIG, FILES);
         new.write(SIGNERS, &new.signer("alice"));
         new.commit("first");
         new
@@ -889,10 +890,10 @@ fn a_removal_under_warn_is_reported_and_never_blocks() {
 }
 
 #[test]
-fn taking_a_removed_file_out_of_its_scope_needs_a_signature() {
+fn opening_a_removed_file_needs_a_signature() {
     let repo = Fixture::audited("sha256");
     repo.git(&["rm", "-q", "a/one.rs"]);
-    repo.write(CONFIG, &format!("{SCOPE}ignore = ['a/one.rs']\n"));
+    repo.write(CONFIG, &format!("{FILES}'a/one.rs' = 'open'\n"));
     repo.commit("delete and ignore");
     assert_eq!(repo.waiting(), [CONFIG]);
     assert_eq!(repo.cli(&["check"]).0, 1);
@@ -907,7 +908,7 @@ fn a_mode_change_blocks() {
 }
 
 #[test]
-fn outside_and_warn_files_never_block() {
+fn open_and_warn_files_never_block() {
     let repo = Fixture::audited("sha256");
     repo.write("b/other.rs", "changed\n");
     repo.write("a/Cargo.toml", "[package]\nname = 'x'\n");
@@ -935,7 +936,7 @@ fn a_warn_file_that_was_never_audited_is_reported() {
 
 #[test]
 fn generated_files_are_left_to_other_tools() {
-    let config = SCOPE.replacen("warn", "generated = ['a/Cargo.lock']\nwarn", 1);
+    let config = format!("{FILES}'a/Cargo.lock' = 'generated'\n");
     let repo = Fixture::new("sha256");
     repo.write(".countersign/config.toml", &config);
     repo.write("a/Cargo.lock", "pinned\n");
@@ -1456,14 +1457,14 @@ fn a_list_of_signers_that_is_back_can_change_again() {
 }
 
 #[test]
-fn shrinking_a_scope_needs_a_signature_even_when_it_restores_an_old_one() {
+fn opening_a_folder_needs_a_signature_even_when_that_restores_an_old_config() {
     let repo = Fixture::audited("sha256");
-    repo.write(CONFIG, &format!("{SCOPE}[scope.b]\npaths = ['b/**']\n"));
+    repo.write(CONFIG, &FILES.replace("'open'", "'locked'"));
     repo.commit("grow");
     assert_eq!(repo.waiting(), [CONFIG, "b/other.rs"]);
     repo.sign_all("alice");
     assert_eq!(repo.waiting(), [""; 0]);
-    repo.write(CONFIG, SCOPE);
+    repo.write(CONFIG, FILES);
     repo.commit("shrink back");
     assert_eq!(repo.waiting(), [CONFIG]);
 }
@@ -1472,11 +1473,11 @@ fn shrinking_a_scope_needs_a_signature_even_when_it_restores_an_old_one() {
 fn dropping_a_key_does_not_bring_back_the_config_before_its_own() {
     for seen in [Kind::Audit, Kind::Waive] {
         let repo = shared();
-        repo.write(CONFIG, &format!("{SCOPE}[scope.b]\npaths = ['b/**']\n"));
+        repo.write(CONFIG, &FILES.replace("'open'", "'locked'"));
         repo.commit("grow");
         repo.sign("bob", seen, &[CONFIG, "b/other.rs"]);
         assert_eq!(repo.waiting(), [""; 0]);
-        repo.write(CONFIG, SCOPE);
+        repo.write(CONFIG, FILES);
         repo.commit("shrink back");
         assert_eq!(repo.waiting(), [CONFIG]);
 
@@ -1486,7 +1487,7 @@ fn dropping_a_key_does_not_bring_back_the_config_before_its_own() {
         assert!(said.contains(&format!("changed  {CONFIG}")), "{said}");
         // It is what alice audited once, so there is no diff: the whole file has to be read.
         let shown = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
-        assert!(shown.contains("[scope.a]"), "{shown}");
+        assert!(shown.contains("'a/' = 'locked'"), "{shown}");
         assert!(!shown.contains("Same content"), "{shown}");
 
         // What bob signs can end an approval, but never be one.
@@ -1506,13 +1507,109 @@ fn a_dropped_key_that_signed_the_same_config_ends_nothing() {
 }
 
 #[test]
-fn a_scope_that_matches_nothing_blocks() {
+fn an_entry_that_locks_nothing_blocks_and_others_are_listed() {
     let repo = Fixture::audited("sha256");
-    repo.git(&["mv", "a", "c"]);
-    repo.commit("rename the folder");
+    repo.write(CONFIG, &format!("{FILES}'z/' = 'open'\n'B/' = 'locked'\n"));
+    repo.sign_all("alice");
     let (code, said) = repo.cli(&["check"]);
     assert_eq!(code, 1);
-    assert!(said.contains("scope `a` matches no file"), "{said}");
+    let problem = "problem  `B/` is to be locked, but covers no file";
+    assert!(said.contains(problem), "{said}");
+    assert!(said.contains("unused   `z/` in"), "{said}");
+    repo.write(CONFIG, &format!("{FILES}'z/' = 'open'\n"));
+    repo.sign_all("alice");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+}
+
+#[test]
+fn what_no_entry_covers_blocks_until_somebody_decides() {
+    let repo = Fixture::audited("sha256");
+    repo.write("new/x/one.rs", "fn one() {}\n");
+    repo.write("new/two.rs", "fn two() {}\n");
+    repo.write("build.rs", "fn main() {}\n");
+    repo.commit("sneak in");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("undecided  new/ (2 files)\n"), "{said}");
+    assert!(said.contains("undecided  build.rs\n"), "{said}");
+    assert!(said.contains("No entry covers 3 files."), "{said}");
+
+    // Nobody can sign that away.
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "n");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("? 3 undecided") && said.contains("? one.rs"),
+        "{said}"
+    );
+    press(&mut app, "a");
+    assert!(screen(&mut app).contains("Press t to lock or open it"));
+
+    // Deciding does it, once that is signed.
+    press(&mut app, "To");
+    assert!(screen(&mut app).contains("+\"/\" = \"open\""));
+    assert_eq!(press(&mut app, "y"), Flow::Configured);
+    assert_eq!(repo.waiting(), [CONFIG]);
+    repo.sign_all("alice");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+}
+
+#[test]
+fn a_removed_file_that_no_entry_covers_still_needs_a_signature() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["rm", "-rq", "a"]);
+    repo.write(CONFIG, "version = 1\n[files]\n'b/' = 'open'\n");
+    repo.commit("take it all out");
+    assert_eq!(
+        repo.waiting(),
+        [CONFIG, "a/one.rs", "a/two.rs", "a/Cargo.toml"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    repo.sign_all("alice");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+}
+
+#[test]
+fn why_names_the_entry_that_decides() {
+    let repo = Fixture::new("sha256");
+    repo.write(CONFIG, &format!("{FILES}[areas]\nnet = ['a/']\n"));
+    let why = |path| repo.cli(&["why", path]);
+    let said = "a/one.rs: locked by `a/`\narea: net\n";
+    assert_eq!(why("a/one.rs"), (0, said.to_owned()));
+    let said = "c/new.rs: undecided: no entry covers it\n";
+    assert_eq!(why("c/new.rs"), (0, said.to_owned()));
+    assert_eq!(why(CONFIG), (0, format!("{CONFIG}: locked, always\n")));
+    assert_eq!(why("a").0, 2);
+}
+
+#[test]
+fn a_change_of_the_config_says_what_it_does() {
+    let repo = Fixture::audited("sha256");
+    repo.write(CONFIG, &FILES.replace("'a/' = 'locked'", "'a/' = 'open'"));
+    let (code, said) = repo.cli(&["diff", CONFIG]);
+    assert_eq!(code, 1);
+    for part in ["2 files change tier:", "  a/one.rs  locked -> open"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let said = screen(&mut app);
+    assert!(said.contains(">   a/two.rs  locked -> open"), "{said}");
+
+    // The first config is an edit too.
+    let repo = Fixture::new("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let said = screen(&mut app);
+    assert!(said.contains("undecided -> locked"), "{said}");
+
+    repo.sign_all("alice");
+    repo.write(CONFIG, "base = 'origin/master'\n");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("it has no `version = 1`"), "{said}");
 }
 
 #[test]
@@ -1734,14 +1831,11 @@ fn a_reason_and_a_signer_are_spelled_out() {
 }
 
 #[test]
-fn a_scope_is_named_with_its_name_spelled_out() {
+fn an_entry_is_named_with_its_key_spelled_out() {
     let repo = Fixture::new("sha256");
     let name = r#""x\r\n  ready\u001b[2K\u202e""#;
-    repo.write(
-        CONFIG,
-        &format!("{SCOPE}[scope.{name}]\npaths = ['c/**']\n"),
-    );
-    let row = format!("  problem  scope `{SHOWN}` matches no file");
+    repo.write(CONFIG, &format!("{FILES}{name} = 'locked'\n"));
+    let row = format!("  problem  `{SHOWN}` is to be locked, but covers no file");
     check_shows(&repo, 1, &row);
 }
 
@@ -1771,13 +1865,14 @@ fn an_error_spells_out_what_it_quotes() {
     check_shows(&repo, 2, &error);
     fs::remove_file(&path).unwrap();
 
-    repo.write(CONFIG, &format!("{hidden} = 1\n"));
-    let error = format!("invalid {CONFIG}: TOML parse error at line 1, column 1: unknown field");
+    repo.write(CONFIG, &format!("version = 1\n{hidden} = 1\n"));
+    let error = format!("invalid {CONFIG}: TOML parse error at line 2, column 1: unknown field");
     check_shows(&repo, 2, &format!("{error} `{SHOWN}`"));
-    let pattern = hidden.replace("ready", "ready[");
-    repo.write(CONFIG, &format!("warn = [{pattern}]\n"));
-    let shown = SHOWN.replace("ready", "ready[");
-    let error = format!("invalid pattern in {CONFIG}: error parsing glob '{shown}'");
+    repo.write(CONFIG, &format!("version = 1\n[files]\n'**/a*'={hidden}\n"));
+    check_shows(&repo, 2, &format!("unknown variant `{SHOWN}`"));
+    let key = hidden.replace("ready", "/**/a/");
+    repo.write(CONFIG, &format!("version = 1\n[files]\n{key} = 'open'\n"));
+    let error = format!("invalid {CONFIG}: `{}`", SHOWN.replace("ready", "/**/a/"));
     check_shows(&repo, 2, &error);
 
     let repo = Fixture::new("sha256");
@@ -1806,7 +1901,7 @@ fn init_lists_the_key_and_keeps_an_existing_config() {
     assert_eq!(code, 0, "{said}");
     let signers = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
     assert!(signers.contains(repo.signer("bob").trim()));
-    assert_eq!(fs::read_to_string(repo.root().join(CONFIG)).unwrap(), SCOPE);
+    assert_eq!(fs::read_to_string(repo.root().join(CONFIG)).unwrap(), FILES);
 }
 
 #[test]
@@ -1824,14 +1919,18 @@ fn init_fills_in_the_manifests_and_lock_files_it_finds() {
     let (code, said) = repo.cli(&args);
     assert_eq!(code, 0, "{said}");
     let text = fs::read_to_string(repo.root().join(CONFIG)).unwrap();
-    assert!(
-        text.contains("\nwarn = [\n    \"**/Cargo.toml\",\n]\n"),
-        "{text}"
-    );
-    assert!(
-        text.contains("\ngenerated = [\n    \"**/Cargo.lock\",\n    \"**/pnpm-lock.yaml\",\n]\n"),
-        "{text}"
-    );
+    let files = r#"
+[files]
+"**/Cargo.toml" = "warn"
+"**/Cargo.lock" = "generated"
+"**/pnpm-lock.yaml" = "generated"
+".gitignore" = "open"
+"a/" = "open"
+"b/" = "open"
+"web/" = "open"
+"#;
+    assert!(text.ends_with(files), "{text}");
+    assert!(repo.report().undecided().is_empty());
 
     // A second run finds more, and still leaves the config alone.
     repo.write("go.sum", "");
@@ -2103,18 +2202,18 @@ fn the_help_fits() {
         "x  Withdrawn: the last audit was wrong.",
         "w  Waived: this version may ship although nobody",
         "⊘ withdrawn",
-        "outside every scope",
+        "nobody has to read it",
         "Hold shift to select text.",
     ] {
         assert!(said.contains(part), "{part}: {said}");
     }
     // On a small screen the rest of it is further down.
-    assert!(!screen_at(&mut app, 80).contains("outside every scope"));
+    assert!(!screen_at(&mut app, 80).contains("nobody has to read it"));
     for _ in 0..60 {
         press(&mut app, "j");
     }
     let said = screen_at(&mut app, 80);
-    assert!(said.contains("outside every scope"), "{said}");
+    assert!(said.contains("nobody has to read it"), "{said}");
     press(&mut app, "?");
     assert!(!screen(&mut app).contains(" help ─"));
     // An open file has keys of its own.
@@ -2123,7 +2222,7 @@ fn the_help_fits() {
     for part in [
         "In an open file",
         "back to the files",
-        "outside every scope",
+        "nobody has to read it",
     ] {
         assert!(said.contains(part), "{part}: {said}");
     }
@@ -2391,7 +2490,7 @@ fn a_changed_file_can_be_read_whole() {
 #[test]
 fn the_arrows_pass_over_what_nobody_reviews() {
     let repo = Fixture::new("sha256");
-    let config = SCOPE.replacen("warn", "generated = ['a/lock']\nwarn", 1);
+    let config = format!("{FILES}'a/lock' = 'generated'\n'c.txt' = 'open'\n");
     repo.write(CONFIG, &config);
     repo.write("a/lock", "pinned\n");
     repo.write("a/zz.rs", "fn zz() {}\n");
@@ -2919,16 +3018,16 @@ fn only_a_mode_change_is_called_the_same_content() {
 fn a_control_file_that_differs_only_on_disk_shows_its_change() {
     let repo = Fixture::audited("sha256");
     repo.git(&["config", "core.autocrlf", "input"]);
-    repo.write(CONFIG, &SCOPE.replace('\n', "\r\n"));
+    repo.write(CONFIG, &FILES.replace('\n', "\r\n"));
     assert_eq!(repo.waiting(), [CONFIG]);
     let said = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
-    assert!(said.contains("+[scope.a]␍"), "{said}");
+    assert!(said.contains("+[files]␍"), "{said}");
 }
 
 /// The review of what is checked out, as `run` opens it.
 fn checkout(repo: &Fixture) -> App {
-    let checkout = repo.repo().checkout("HEAD").unwrap();
-    App::new(repo.repo(), repo.report(), "HEAD").on(checkout, "HEAD")
+    let checkout = repo.repo().checkout().unwrap();
+    App::new(repo.repo(), repo.report(), "HEAD").on(checkout)
 }
 
 #[test]
@@ -2936,7 +3035,7 @@ fn a_file_that_is_not_committed_is_shown_as_it_is_and_cannot_be_signed() {
     both(|repo| {
         repo.sign_all("alice");
         repo.commit("audit");
-        assert!(repo.repo().checkout("HEAD").unwrap().uncommitted.is_empty());
+        assert!(repo.repo().checkout().unwrap().uncommitted.is_empty());
         repo.write("a/one.rs", "fn one() { fixed() }\n");
         repo.write("a/new one.rs", "fn untracked() {}\n");
         let mut app = checkout(repo);
@@ -2983,17 +3082,34 @@ fn a_checkout_behind_the_main_branch_says_so() {
     repo.git(&["checkout", "-q", "main"]);
     repo.commit("one more");
     repo.git(&["checkout", "-q", "master"]);
-    for (base, says) in [
+    let says = |says: &str| {
+        let found = repo.repo().checkout().unwrap();
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD").on(found);
+        let said = screen_at(&mut app, 140);
+        assert!(said.contains(says), "{said}");
+    };
+    for (base, said) in [
         ("main", "1 behind main"),
         ("gone", "cannot compare with gone"),
     ] {
-        let found = repo.repo().checkout(base).unwrap();
-        let mut app = App::new(repo.repo(), repo.report(), "HEAD").on(found, base);
-        let said = screen_at(&mut app, 140);
-        assert!(said.contains(says), "{said}");
+        repo.git(&["config", "countersign.base", base]);
+        says(said);
     }
-    let found = repo.repo().checkout("master").unwrap();
-    assert_eq!(found.behind, Some(0));
+    repo.git(&["config", "countersign.base", "master"]);
+    assert_eq!(repo.repo().checkout().unwrap().behind, Behind::No);
+
+    // Without a word about it, the main branch of the clone counts.
+    repo.git(&["config", "--unset", "countersign.base"]);
+    assert_eq!(repo.repo().checkout().unwrap().behind, Behind::No);
+    repo.git(&["remote", "add", "origin", "."]);
+    says("main branch unknown");
+    repo.git(&["fetch", "-q", "origin"]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    says("1 behind origin/main");
 }
 
 #[test]
@@ -3220,7 +3336,7 @@ fn a_note_stays_with_its_line_until_it_is_deleted() {
         let printed = "a/one.rs:2\n  code: slow();\n  note: qui⟨U+200B⟩cker?\n\n";
         assert_eq!(repo.cli(&["notes"]), (0, printed.to_owned()));
         // It is nothing to commit.
-        assert!(repo.repo().checkout("HEAD").unwrap().uncommitted.is_empty());
+        assert!(repo.repo().checkout().unwrap().uncommitted.is_empty());
 
         // It moves with its line, and says so when that is gone.
         repo.write("a/one.rs", "// New.\nfn one() {\n    slow();\n}\n");
@@ -3326,7 +3442,7 @@ fn a_stray_path_that_is_not_utf8_does_not_stop_the_review() {
     let repo = Fixture::new("sha256");
     let name = std::ffi::OsStr::from_bytes(b"a/\xff.rs");
     fs::write(repo.root().join(name), "").unwrap();
-    assert_eq!(repo.repo().checkout("HEAD").unwrap().uncommitted.len(), 1);
+    assert_eq!(repo.repo().checkout().unwrap().uncommitted.len(), 1);
 }
 
 /// Run `countersign tier` in a folder of the repository, with an answer to its question.
@@ -3359,20 +3475,20 @@ fn a_tier_is_changed_from_the_command_line_and_needs_a_signature() {
         let (code, said) = tier(&repo, ".", &["b", "locked"], answer);
         assert_eq!(code, 1, "{said}");
         for part in [
-            "+[scope.b]",
-            "+paths = [\"b/**\"]",
-            "  b/other.rs  outside -> locked",
+            "-'b/' = 'open'",
+            "+'b/' = \"locked\"",
+            "  b/ (1 file)  open -> locked",
             "Nothing was written.",
         ] {
             assert!(said.contains(part), "{part}: {said}");
         }
-        assert_eq!(config_of(&repo), SCOPE);
+        assert_eq!(config_of(&repo), FILES);
     }
     let (code, said) = tier(&repo, ".", &["b", "locked"], "y\n");
     assert_eq!(code, 0, "{said}");
     assert_eq!(
         config_of(&repo),
-        format!("{SCOPE}\n[scope.b]\npaths = [\"b/**\"]\n")
+        FILES.replace("'b/' = 'open'", "'b/' = \"locked\"")
     );
     assert_eq!(repo.waiting(), [CONFIG, "b/other.rs"]);
 
@@ -3390,15 +3506,12 @@ fn a_tier_is_changed_from_the_command_line_and_needs_a_signature() {
 #[test]
 fn a_tier_that_cannot_be_set_exits_2_and_writes_nothing() {
     let repo = Fixture::new("sha256");
-    let config = SCOPE.replace("a/Cargo.toml", "**/Cargo.toml");
-    repo.write(CONFIG, &config);
+    let config = config_of(&repo);
     for (args, why) in [
-        (["a/Cargo.toml", "locked"], "`**/Cargo.toml` under `warn`"),
         ([CONFIG, "warn"], "always locked"),
         (["nowhere", "warn"], "no file or folder `nowhere`"),
         (["../elsewhere", "warn"], "outside this repository"),
-        ([".", "warn"], "whole repository"),
-        (["a", "outside"], "scope `a` would match no file"),
+        (["a", "undecided"], "invalid value"),
     ] {
         let (code, said) = tier(&repo, ".", &[args[0], args[1], "--yes"], "");
         assert_eq!(code, 2, "{said}");
@@ -3429,8 +3542,8 @@ fn a_removed_file_that_nobody_reviewed_is_shown_when_it_is_locked_again() {
 
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
     screen(&mut app);
-    // From `b/`, the last, to `a/`.
-    press(&mut app, ".Gktl");
+    // From `b/`, the last, to a file in `a/`, and to that.
+    press(&mut app, ".Gkhtl");
     let said = screen(&mut app);
     assert!(said.contains("a/one.rs  generated -> locked"), "{said}");
 
@@ -3441,16 +3554,16 @@ fn a_removed_file_that_nobody_reviewed_is_shown_when_it_is_locked_again() {
 }
 
 #[test]
-fn a_removed_file_gets_no_scope_of_its_own() {
+fn a_removed_file_gets_no_entry_that_locks_it() {
     let repo = Fixture::new("sha256");
-    let config = SCOPE.replace("a/Cargo.toml", "b/other.rs");
+    let config = FILES.replace("a/Cargo.toml", "b/other.rs");
     repo.write(CONFIG, &config);
     repo.sign_all("alice");
     fs::remove_file(repo.root().join("b/other.rs")).unwrap();
     repo.commit("remove");
     let (code, said) = tier(&repo, ".", &["b/other.rs", "locked", "--yes"], "");
     assert_eq!(code, 2, "{said}");
-    assert!(said.contains("new scope `b` would match no file"), "{said}");
+    assert!(said.contains("no file is there"), "{said}");
     assert_eq!(config_of(&repo), config);
 }
 
@@ -3466,7 +3579,7 @@ fn the_tui_changes_a_tier_after_showing_the_edit() {
     let repo = Fixture::audited("sha256");
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
     screen(&mut app);
-    // The arrows get to a folder outside every scope only when asked to.
+    // The arrows get to a folder that is open only when asked to.
     press(&mut app, ".G");
     assert!(screen(&mut app).contains("╮╭ b/"));
     press(&mut app, "t");
@@ -3474,7 +3587,7 @@ fn the_tui_changes_a_tier_after_showing_the_edit() {
     for part in [
         "Change the tier",
         "l  locked",
-        "o  outside",
+        "o  open",
         "never signed here",
     ] {
         assert!(said.contains(part), "{part}: {said}");
@@ -3483,8 +3596,8 @@ fn the_tui_changes_a_tier_after_showing_the_edit() {
     let said = screen(&mut app);
     for part in [
         "Set b/ to locked.",
-        "+[scope.b]",
-        "b/other.rs  outside -> locked",
+        "+'b/' = \"locked\"",
+        "b/ (1 file)  open -> locked",
         "This signs nothing",
     ] {
         assert!(said.contains(part), "{part}: {said}");
@@ -3495,7 +3608,7 @@ fn the_tui_changes_a_tier_after_showing_the_edit() {
     assert!(screen(&mut app).contains("Write this?"));
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(!screen(&mut app).contains("Write this?"));
-    assert_eq!(config_of(&repo), SCOPE);
+    assert_eq!(config_of(&repo), FILES);
 
     assert_eq!(press(&mut app, "tly"), Flow::Configured);
     assert_eq!(repo.waiting(), [CONFIG, "b/other.rs"]);
@@ -3529,11 +3642,11 @@ fn the_tui_chooses_a_tier_with_the_arrows_or_a_click() {
     press(&mut app, "tg");
     assert!(screen(&mut app).contains("a/one.rs is generated already."));
     assert_eq!(press(&mut app, "y"), Flow::Stay);
-    // What stands in the way is named.
-    repo.write(CONFIG, &SCOPE.replace("a/Cargo.toml", "a/*.rs"));
+    // Going back takes the entry out again.
     press(&mut app, "tl");
-    let said = screen(&mut app);
-    assert!(said.contains("`a/*.rs` under `warn` covers it"), "{said}");
+    assert!(screen(&mut app).contains("-\"a/one.rs\" = \"generated\""));
+    assert_eq!(press(&mut app, "y"), Flow::Configured);
+    assert_eq!(config_of(&repo), FILES);
 }
 
 #[test]
@@ -3542,7 +3655,7 @@ fn an_edit_is_not_written_over_a_config_that_changed() {
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
     click(&mut app, "✓ one.rs");
     press(&mut app, "tg");
-    let other = format!("{SCOPE}# by somebody else\n");
+    let other = format!("{FILES}# by somebody else\n");
     repo.write(CONFIG, &other);
     assert_eq!(press(&mut app, "y"), Flow::Stay);
     assert!(screen(&mut app).contains("changed in the meantime"));
@@ -3554,14 +3667,14 @@ fn a_long_edit_can_be_read_to_its_end() {
     let repo = long();
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
     press(&mut app, "htg");
-    let said = screen(&mut app);
+    let said = screen_of(&mut app, 100, 12);
     assert!(
-        said.contains("for more") && !said.contains("a/z.rs  locked"),
+        said.contains("for more") && !said.contains("locked -> generated"),
         "{said}"
     );
     press(&mut app, &" ".repeat(9));
-    let said = screen(&mut app);
-    assert!(said.contains("a/z.rs  locked -> generated"), "{said}");
+    let said = screen_of(&mut app, 100, 12);
+    assert!(said.contains("locked -> generated"), "{said}");
     assert!(said.contains("This signs nothing"), "{said}");
 }
 
@@ -3765,7 +3878,7 @@ fn diff_spells_out_modes_removals_and_what_a_terminal_would_hide() {
     assert!(said.contains("\n-fn two() {}"), "{said}");
 
     // A control file is compared as the checkout has it.
-    repo.write(CONFIG, &format!("{SCOPE}# more\n"));
+    repo.write(CONFIG, &format!("{FILES}# more\n"));
     let (code, said) = repo.cli(&["diff", CONFIG]);
     assert_eq!(code, 1, "{said}");
     assert!(said.contains("\n+# more\n"), "{said}");

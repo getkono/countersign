@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use countersign::audit::{self, Report, State, Version, read};
-use countersign::config::{CONFIG, Config, Paths, SIGNERS, Tier, plan, starter};
+use countersign::config::{CONFIG, Config, Paths, SIGNERS, Tier, plan, shown_together, starter};
 use countersign::git::Repo;
 use countersign::history::History;
 use countersign::preview::{Side, difference, visible_line, visible_path};
@@ -64,11 +64,16 @@ enum Command {
         /// Compare with what this record names, instead of what is there now
         to: Option<String>,
     },
+    /// Say how much a file matters to a release, and which entry of the config decides that
+    Why {
+        /// A file in the repository, or where one could be
+        path: PathBuf,
+    },
     /// Change what the config says about a file or folder, after showing the edit and what comes of it
     ///
     /// Exits 0 when the config says so in the end, 1 when you decline, 2 when it cannot be done.
     Tier {
-        /// A file or folder in the repository
+        /// A file or folder in the repository, or its top for everything that no nearer entry covers
         path: PathBuf,
         tier: Tier,
         /// Write the edit without asking
@@ -121,6 +126,7 @@ fn run(cli: Cli) -> Result<bool> {
         Some(Command::Diff { path, from, to }) => {
             diff(&repo, &path, from.as_deref(), to.as_deref())
         }
+        Some(Command::Why { path }) => why(&repo, &path).map(|()| true),
         Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier, yes),
         Some(Command::Init { key, user }) => init(&repo, &key, &user).map(|()| true),
     }
@@ -199,7 +205,28 @@ fn diff(repo: &Repo, path: &Path, from: Option<&str>, to: Option<&str>) -> Resul
     for row in difference(&path, &old, &new) {
         println!("{row}");
     }
+    if path == CONFIG && old.differs(&new) {
+        println!();
+        let entries = repo.entries("HEAD")?;
+        let paths = entries.iter().map(|entry| &*entry.path);
+        for (_, row) in new.effects_since(&old, paths) {
+            println!("{row}");
+        }
+    }
     Ok(!old.differs(&new))
+}
+
+fn why(repo: &Repo, path: &Path) -> Result<()> {
+    let path = in_repo(repo, path)?;
+    if path.is_empty() || repo.root.join(&path).is_dir() {
+        bail!("name a file. A folder can hold files of every tier");
+    }
+    let config = config(repo)?;
+    println!("{}: {}", visible_path(&path), config.decided_by(&path));
+    if let Some(area) = config.area(&path) {
+        println!("area: {}", visible_line(area));
+    }
+    Ok(())
 }
 
 /// What the record `named`, an ID or COMMIT:ID, said about `path` when the checkout has no such record.
@@ -236,9 +263,6 @@ fn set_tier(repo: &Repo, path: &Path, to: Tier, yes: bool) -> Result<bool> {
     let report = audit::report(repo, &Config::parse(&text)?, "HEAD")?;
     let paths = Paths::new(repo, report.paths())?;
     let path = in_repo(repo, path)?;
-    if path.is_empty() {
-        bail!("name a file or a folder; edit {CONFIG} by hand to cover the whole repository");
-    }
     let Some(found) = paths.find(&path) else {
         bail!(
             "no file or folder `{}` in this repository",
@@ -330,21 +354,34 @@ fn print(report: &Report) {
             _ => {}
         }
     }
+    for (name, files) in report.undecided() {
+        println!("  undecided  {}", shown_together(&name, files));
+    }
+    for key in &report.unused {
+        println!("  unused   `{key}` in {CONFIG} covers no file");
+    }
     for refused in &report.refused {
         println!("  refused  {refused}");
     }
     let count = |tier| report.files.iter().filter(|file| file.tier == tier).count();
-    let waiting = report.files.iter().filter(|file| file.blocks()).count();
+    let locked = report.files.iter().filter(|file| file.tier == Tier::Locked);
+    let waiting = locked.filter(|file| file.blocks()).count();
     let verdict = if report.blocked() {
         "not ready"
     } else {
         "ready"
     };
     println!(
-        "countersign: {verdict}. {waiting} of {} locked files need review; {} files are outside every scope.",
+        "countersign: {verdict}. {waiting} of {} locked files need review; {} files are open.",
         count(Tier::Locked),
-        count(Tier::Outside),
+        count(Tier::Open),
     );
+    let undecided = count(Tier::Undecided);
+    if undecided > 0 {
+        println!(
+            "No entry covers {undecided} files. Lock or open them with `countersign tier PATH TIER`."
+        );
+    }
     let generated = count(Tier::Generated);
     if generated > 0 {
         println!(
@@ -393,6 +430,8 @@ fn init(repo: &Repo, key: &Path, user: &str) -> Result<()> {
     let key = std::path::absolute(key)?;
     let key = key.to_str().context("the key's path is not UTF-8")?;
     repo.run(&["config", "countersign.key", key])?;
-    println!("\nSet the scopes in {CONFIG}, then run `countersign` to audit and sign.");
+    println!(
+        "\nEverything here is open now. Lock what a person must read with `countersign tier PATH locked`,\nthen run `countersign` to audit and sign."
+    );
     Ok(())
 }

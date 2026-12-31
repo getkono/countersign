@@ -3,7 +3,7 @@
 Agents merge all day. `countersign` makes sure a person has read the code you consider settled before
 you **release** it, without slowing a single merge.
 
-You list the folders you have audited. When you audit a file, you sign its exact content with your SSH
+You say which folders a person has to read. When you audit a file, you sign its exact content with your SSH
 key. Any later change to it, by anyone, shows up as waiting for review, and a release check fails until
 you sign or waive it. Deleting it is a change too. Undo the change and the old signature counts again,
 unless you withdrew it.
@@ -34,18 +34,18 @@ countersign                                                # review and sign
 countersign check                                          # the release gate
 ```
 
-`init` writes a config that lists the lock files it finds under `generated` and the dependency manifests
-under `warn`, for the common package managers. A manifest that is itself a program, like `Gemfile` or
-`setup.py`, is left out. Look the lists over before you sign them: neither kind blocks a release. A config you
-already have is left alone.
+`init` writes a config in which everything at the top of the repository is `open`, with the lock files it finds
+as `generated` and the dependency manifests as `warn`, for the common package managers. A manifest that is
+itself a program, like `Gemfile` or `setup.py`, is left out. Lock what a person must read, and look the rest over
+before you sign it: nothing else blocks a release. A config you already have is left alone.
 
 `countersign` opens the files of your checkout in a tree, with what changed since your last audit beside
 it. Press `n` for the next file waiting, `enter` to open it, `a` once you have read it, `s` to
 sign everything you marked, and `?` for the rest. The mouse works too. Then commit `.countersign/`.
 
 What you sign is what `HEAD` has. A file with changes that are not committed is shown as it is on disk, and
-cannot be signed until you commit it and press `r`. The header warns when `HEAD` is behind `base`, as far as
-your last fetch can tell. `--rev` reviews another revision.
+cannot be signed until you commit it and press `r`. The header warns when `HEAD` is behind the main
+branch, as far as your last fetch can tell. `--rev` reviews another revision.
 
 ### Reading a file
 
@@ -70,23 +70,48 @@ never signed. `M` lists them, and `countersign notes` prints them for an agent t
 
 ### Choosing what is reviewed
 
-Every file is in one of four tiers: `locked`, `warn`, `generated` or `outside` every scope. In the tree, press
-`t` on a file or folder and choose one, or say it on the command line:
+`[files]` in `.countersign/config.toml` gives every file one of four tiers:
+
+| Tier | |
+| --- | --- |
+| `locked` | A person must audit it before a release |
+| `warn` | Reported when it changes, never blocks |
+| `generated` | Written by a tool, never signed. Review the dependencies it pins instead |
+| `open` | Nobody has to read it |
+
+```toml
+[files]
+"core/"         = "locked"     # all of a folder
+"core/gen/"     = "open"       # but not this one
+"core/gen/a.rs" = "locked"     # but this file
+"**/Cargo.toml" = "warn"       # this name, in any folder. "core/**/Cargo.toml" is only below core/
+"**/*.snap"     = "generated"  # so is every name that ends like this
+```
+
+**The nearest entry decides, in whatever order they are:** the file itself, then a name, then the deepest
+folder. Of two names the one from the deeper folder counts, then the longer one. `"/"` is the whole repository.
+Anywhere but in a name after `**/`, a `*` is only a `*`.
+
+**A file that no entry covers is undecided, and blocks a release** until you give it a tier, so nobody can add a
+folder without you noticing. New files in an open folder do not block.
+
+In the tree, press `t` on a file or folder, or `T` for the whole repository, or say it on the command line:
 
 ```sh
 countersign tier crates/core locked   # asks first; --yes does not
+countersign why crates/core/src/a.rs  # the tier of a file, and the entry that decides it
 ```
 
-Either way you see the exact edit of `config.toml` and every file that changes tier before anything is
-written, and nothing is signed for you: the new config needs an audit like any other change to it. The arrows
-pass over files that nobody reviews. Press `.` to make them stop there too.
+Either way you see the exact edit and every file that changes tier before anything is written, and nothing is
+signed for you: the new config needs an audit like any other change to it. When you review a config, however it
+was changed, the files that change tier are listed above it, those no longer locked first.
 
-- The edit adds or takes out a pattern for exactly that file or folder. Your other patterns, comments and
-  layout stay. When one of your patterns stands in the way, nothing is written and you are told which one it is.
-- In a folder, files that a narrower pattern is about keep their tier, and are listed. Locking
-  `crates/core` leaves its `Cargo.toml` under `**/Cargo.toml` in `warn`.
-- A path that no scope lists goes into the scope named like its folder, which is made when there is none. A
-  file at the top of the repository goes into the scope `root`. Renaming or removing scopes, and changing `base`, is done by hand.
+- The edit is about one entry, for exactly that file or folder. Your comments and layout stay.
+- In a folder, files with a nearer entry keep their tier, and are listed. Locking `crates/core` leaves its
+  `Cargo.toml` as `"**/Cargo.toml"` has it.
+- An entry that locks something but covers no file blocks, because a typo there would lock nothing. Others are
+  only listed.
+- The arrows pass over files that nobody reviews. Press `.` to make them stop there too.
 
 ### Looking back
 
@@ -147,14 +172,20 @@ that they changed audited code, and says nothing otherwise.
 
 ```toml
 # config.toml
-base = "origin/master"        # where audits land; the review warns when you are behind
-warn = ["**/Cargo.toml"]      # reported when changed, never blocks
-generated = ["**/Cargo.lock"] # never signed here, see below
+version = 1
 
-[scope.core]
-paths = ["crates/core/**"]    # `*` stays within a folder, `**` does not
-ignore = ["crates/core/CHANGELOG.md"]
+[files]
+"crates/core/"             = "locked"
+"crates/core/CHANGELOG.md" = "open"
+"crates/web/"              = "open"
+"**/Cargo.toml"            = "warn"
+"**/Cargo.lock"            = "generated"
 ```
+
+Configs of 0.1.0-rc.4 and older are refused. `paths` of a scope become `locked` entries and `ignore` becomes
+`open`, both without the `**` at the end. `warn` and `generated` become entries with that tier. Then decide
+about the rest. `base` is gone: the review compares with the main branch of `origin`, or with the one in
+`git config countersign.base`.
 
 ```
 # signers
@@ -175,7 +206,7 @@ conflict.
 - Records signed by 0.1.0-rc.2 and older have no SHA-256, so they no longer approve any file, and `check`
   lists those that name one. Look at `signers`, then sign what is waiting. Once `signers` is signed
   again, what they say about a submodule still counts: a new record would say the same.
-- A new file in a scope needs review. So does a moved one.
+- A new file in a locked folder needs review. So does a moved one.
 - Removing a file needs a signature or a waiver too, and so does the old path of a moved one. It covers
   the path until a file is there again. That file then needs review, even with its old content.
 - A file that a record names but the checked revision lacks counts as removed, even when it was audited
@@ -186,7 +217,7 @@ conflict.
   it. A waiver cannot. 0.1.0-rc.2 and older skip withdrawals, so check with a newer version.
 - Records count in the order of their dates. A new one is dated after every record already in its clone,
   even when the signer's clock is behind. Reviews made apart in two clones go by their clocks.
-- Files under `generated` are never offered for review, even inside a scope. That is for lock files: nobody
+- Files that are `generated` are never offered for review. That is for lock files: nobody
   reads one line by line, yet a change can swap a dependency. Review the dependency graph it pins
   instead, with a tool made for that, such as `cargo vet`, `cargo deny` or `osv-scanner`, and run that
   tool where your release is decided. `check` says how many files it left to you.
@@ -213,10 +244,10 @@ conflict.
   makes approvals attributable.
 - **It knows a removed file only by its records.** Delete a file together with every record of what
   it held and `check` has nothing left to miss it. `countersign log` does show that a record is gone.
-- **It sees files, not behavior.** Code outside every scope can change what locked code does: a
+- **It sees files, not behavior.** Open code can change what locked code does: a
   dependency, a feature flag, the compiler, or a new file that a locked one starts to include. In that
   last case the including line does need review, and its diff is where you would notice. Audit in
-  dependency order, lock whole folders, put manifests under `warn`, and audit your dependencies.
+  dependency order, lock whole folders, keep manifests on `warn`, and audit your dependencies.
 
 ## How it differs from DCO
 

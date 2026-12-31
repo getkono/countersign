@@ -164,6 +164,25 @@ impl Text {
         }
     }
 
+    /// Put rows of ours above the file, and start there. They have a `>` where the numbers are.
+    pub fn say_first(&mut self, rows: impl Iterator<Item = (String, Color)>) {
+        let column = self.lines.first().map_or(4, |line| line.text).max(2);
+        let shown = rows.map(|(said, color)| Shown {
+            line: aside('>', said, column, color),
+            text: column,
+            number: None,
+            changed: true,
+        });
+        let before = self.lines.len();
+        self.lines.splice(0..0, shown);
+        let added = self.lines.len() - before;
+        for fold in &mut self.folds {
+            (fold.first, fold.last) = (fold.first + added, fold.last + added);
+        }
+        self.target = Some((0, None));
+        self.stale = true;
+    }
+
     /// Say which lines of the file can be folded, by number.
     ///
     /// Not where there is a change: folding must never hide one.

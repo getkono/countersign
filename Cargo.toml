@@ -15,7 +15,6 @@ include = ["/build.rs", "/src", "/tests", "/README.md", "/CHANGELOG.md", "/LICEN
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-globset = "0.4"
 jiff = { version = "1", features = ["serde"] }
 karet-core = "0.8"
 karet-diff = { version = "0.8", features = ["view"] }

@@ -5,21 +5,25 @@ use std::fmt;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
-use crate::git::Repo;
 use crate::preview::{visible_line, visible_path};
+
+mod edit;
+
+pub use edit::{Change, Paths, Row, effects, plan};
 
 pub const CONFIG: &str = ".countersign/config.toml";
 pub const SIGNERS: &str = ".countersign/signers";
 pub const RECORDS: &str = ".countersign/records";
 
+/// The config format read and written here.
+const VERSION: i64 = 1;
+
 /// Names of data files in which people declare dependencies. One written in a programming language,
 /// like `setup.py` or `Gemfile`, is code its tool runs, so it is left out, as is a name with other
-/// common uses: what is not listed here stays locked inside a scope.
+/// common uses: what is not listed here has the tier of its folder.
 const MANIFESTS: &[&str] = &[
     "Cargo.toml",
     "Chart.yaml",
@@ -73,93 +77,77 @@ const LOCK_FILES: &[&str] = &[
     "yarn.lock",
 ];
 
-/// The config `init` writes, with the manifests and lock files found among `paths` filled in.
+/// The config `init` writes: what is at the top of the repository now is open, and the manifests and lock
+/// files among `paths` are listed by name. Whatever comes to the top later is not decided, so it blocks.
 pub fn starter(paths: &[String]) -> String {
     let present: BTreeSet<&str> = paths
         .iter()
         .filter_map(|path| path.rsplit('/').next())
         .collect();
-    let list = |names: &[&str]| -> String {
-        let found: String = names
-            .iter()
-            .filter(|name| present.contains(*name))
-            .map(|name| format!("    \"**/{name}\",\n"))
-            .collect();
-        if found.is_empty() {
-            "[]".to_owned()
-        } else {
-            format!("[\n{found}]")
+    let mut text = r#"# What a person must have read before a release. Changes here need a signature too.
+#
+# The nearest entry decides, whatever the order: a file itself, then `**/name`, then the deepest folder.
+#   locked     a person must audit it before a release
+#   warn       reported when it changes, never blocks
+#   generated  written by a tool, never signed: review the dependencies it pins instead
+#   open       nobody has to read it
+# A file that no entry covers blocks a release until somebody decides.
+version = 1
+
+[files]
+"#
+    .to_owned();
+    let mut add = |key: &str, tier: Tier| {
+        let line = format!("{} = \"{tier}\"\n", edit::quoted(key));
+        // A name that means something else as an entry is left for a person to decide.
+        if Rule::new(key, tier).is_ok() {
+            text.push_str(&line);
         }
     };
-    let (warn, generated) = (list(MANIFESTS), list(LOCK_FILES));
-    format!(
-        r#"# What a person must have read before a release. Changes here need a signature too.
-
-# The branch audits are meant to land on. The review warns when the checkout is behind it.
-base = "origin/master"
-
-# Reported when they change, but never block a release, even inside a scope.
-warn = {warn}
-
-# Files a tool writes, like lock files. Nobody signs them: review the dependencies they pin instead.
-generated = {generated}
-
-# [scope.core]
-# paths = ["crates/core/**"]
-# ignore = ["**/CHANGELOG.md"]
-"#
-    )
+    for (names, tier) in [(MANIFESTS, Tier::Warn), (LOCK_FILES, Tier::Generated)] {
+        for name in names.iter().filter(|name| present.contains(*name)) {
+            add(&format!("**/{name}"), tier);
+        }
+    }
+    let known = |path: &str| MANIFESTS.contains(&path) || LOCK_FILES.contains(&path);
+    let top: BTreeSet<&str> = paths
+        .iter()
+        .map(|path| path.split_inclusive('/').next().unwrap_or(path))
+        .filter(|top| *top != ".countersign/" && !known(top))
+        .collect();
+    for key in top {
+        add(key, Tier::Open);
+    }
+    text
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
-    #[serde(default = "default_base")]
-    base: String,
+    #[serde(rename = "version")]
+    _version: i64,
     #[serde(default)]
-    warn: Vec<String>,
+    files: BTreeMap<String, Tier>,
     #[serde(default)]
-    generated: Vec<String>,
-    #[serde(default)]
-    scope: BTreeMap<String, RawScope>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawScope {
-    paths: Vec<String>,
-    #[serde(default)]
-    ignore: Vec<String>,
-}
-
-fn default_base() -> String {
-    "origin/master".to_owned()
-}
-
-pub struct Scope {
-    pub name: String,
-    paths: GlobSet,
-    ignore: GlobSet,
-}
-
-pub struct Config {
-    pub base: String,
-    pub scopes: Vec<Scope>,
-    warn: GlobSet,
-    generated: GlobSet,
+    areas: BTreeMap<String, Vec<String>>,
 }
 
 /// How much a file matters to a release.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Tier {
     /// A person must audit it before a release
     Locked,
     /// Reported when it changes, but never blocks a release
     Warn,
-    /// Written by a tool and reviewed by other means, even inside a scope
+    /// Written by a tool and reviewed by other means
     Generated,
-    /// Not reviewed here
-    Outside,
+    /// Nobody has to read it
+    Open,
+    /// No entry covers it, which blocks a release until somebody decides
+    #[value(skip)]
+    #[serde(skip)]
+    Undecided,
 }
 
 impl fmt::Display for Tier {
@@ -168,7 +156,8 @@ impl fmt::Display for Tier {
             Self::Locked => "locked",
             Self::Warn => "warn",
             Self::Generated => "generated",
-            Self::Outside => "outside",
+            Self::Open => "open",
+            Self::Undecided => "undecided",
         })
     }
 }
@@ -180,46 +169,258 @@ impl Tier {
     }
 }
 
-impl Config {
-    pub fn parse(text: &str) -> Result<Self> {
-        let raw: Raw = from_toml(text).with_context(|| format!("invalid {CONFIG}"))?;
-        let scopes = raw
-            .scope
-            .into_iter()
-            .map(|(name, scope)| {
-                Ok(Scope {
-                    name,
-                    paths: globs(&scope.paths)?,
-                    ignore: globs(&scope.ignore)?,
-                })
-            })
-            .collect::<Result<_>>()?;
+/// What an entry is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum About {
+    File,
+    /// Everything below a folder, which ends with `/` or, for the whole repository, is empty.
+    Folder(String),
+    /// Every file with this name, or with a name that ends like this, below a folder.
+    Name {
+        folder: String,
+        name: String,
+        is_end: bool,
+    },
+}
+
+/// An entry of `[files]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub key: String,
+    pub tier: Tier,
+    about: About,
+}
+
+impl Rule {
+    fn new(key: &str, tier: Tier) -> Result<Self> {
         Ok(Self {
-            base: raw.base,
-            scopes,
-            warn: globs(&raw.warn)?,
-            generated: globs(&raw.generated)?,
+            key: key.to_owned(),
+            tier,
+            about: about(key)?,
         })
     }
 
-    pub fn tier(&self, path: &str) -> Tier {
-        if path == CONFIG || path == SIGNERS {
-            Tier::Locked
-        } else if self.generated.is_match(path) {
-            Tier::Generated
-        } else if self.warn.is_match(path) {
-            Tier::Warn
-        } else if self.scopes.iter().any(|scope| scope.contains(path)) {
-            Tier::Locked
-        } else {
-            Tier::Outside
+    fn covers(&self, path: &str) -> bool {
+        match &self.about {
+            About::File => self.key == path,
+            About::Folder(folder) => path.starts_with(folder.as_str()),
+            About::Name {
+                folder,
+                name,
+                is_end,
+            } => {
+                let file = path.rsplit('/').next().unwrap_or(path);
+                path.starts_with(folder.as_str())
+                    && if *is_end {
+                        file.ends_with(name.as_str())
+                    } else {
+                        file == name
+                    }
+            }
+        }
+    }
+
+    /// The greatest of those that cover a path decides. No two of them are equal.
+    fn weight(&self) -> (u8, usize, bool, usize) {
+        match &self.about {
+            About::File => (2, 0, false, 0),
+            About::Name {
+                folder,
+                name,
+                is_end,
+            } => (1, folder.len(), !is_end, name.len()),
+            About::Folder(folder) => (0, folder.len(), false, 0),
         }
     }
 }
 
-impl Scope {
-    pub fn contains(&self, path: &str) -> bool {
-        self.paths.is_match(path) && !self.ignore.is_match(path)
+/// What a key says, which must be in the one form there is for it.
+fn about(key: &str) -> Result<About> {
+    let shown = visible_line(key);
+    if key == "/" {
+        return Ok(About::Folder(String::new()));
+    }
+    let path = key.strip_suffix('/').unwrap_or(key);
+    if path.split('/').any(|part| ["", ".", ".."].contains(&part)) {
+        bail!("`{shown}` is not a path from the top of the repository, like `src/` or `src/a.rs`");
+    }
+    if format!("{path}/").starts_with(".countersign/") {
+        bail!("`{shown}`: {CONFIG} and {SIGNERS} are always locked");
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let Some(at) = parts.iter().position(|part| *part == "**") else {
+        return Ok(if key.ends_with('/') {
+            About::Folder(key.to_owned())
+        } else {
+            About::File
+        });
+    };
+    let folder: String = parts[..at].iter().map(|part| format!("{part}/")).collect();
+    let [name] = parts[at + 1..] else {
+        let better = if folder.is_empty() { "/" } else { &folder };
+        bail!(
+            "`{shown}`: only the name of a file can follow `**/`. Write `{}` for a whole folder",
+            visible_line(better)
+        );
+    };
+    if key.ends_with('/') {
+        bail!("`{shown}`: only the name of a file can follow `**/`, not a folder");
+    }
+    let end = name.strip_prefix('*');
+    if end.unwrap_or(name).contains('*') || end.is_some_and(|end| !end.starts_with('.')) {
+        bail!("`{shown}`: after `**/` comes a whole name, or `*.` and how it ends");
+    }
+    Ok(About::Name {
+        folder,
+        name: end.unwrap_or(name).to_owned(),
+        is_end: end.is_some(),
+    })
+}
+
+/// Which files matter how much, and which area each belongs to.
+#[derive(Default)]
+pub struct Config {
+    /// The one that decides comes first.
+    rules: Vec<Rule>,
+    /// Each path with the name of its area, the nearest first.
+    areas: Vec<(String, About, String)>,
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Self> {
+        Self::read(text).with_context(|| format!("invalid {CONFIG}"))
+    }
+
+    fn read(text: &str) -> Result<Self> {
+        let table: toml::Table = from_toml(text)?;
+        match table.get("version").map(toml::Value::as_integer) {
+            Some(Some(VERSION)) => {}
+            Some(Some(version)) => {
+                bail!("format {version}; this countersign is too old to read it")
+            }
+            _ => bail!(
+                "it has no `version = {VERSION}`. Since 0.1.0-rc.5 it says that, and has one table \
+                 `[files]` with entries like `\"src/\" = \"locked\"` in place of `base`, `warn`, \
+                 `generated` and `[scope]`. The README shows how to write yours again"
+            ),
+        }
+        let raw: Raw = from_toml(text)?;
+        let rules = raw.files.iter();
+        let rules = rules.map(|(key, tier)| Rule::new(key, *tier));
+        let mut rules = rules.collect::<Result<Vec<_>>>()?;
+        rules.sort_by_key(|rule| std::cmp::Reverse(rule.weight()));
+        let mut areas: Vec<(String, About, String)> = Vec::new();
+        for (name, keys) in raw.areas {
+            for key in keys {
+                let about = about(&key)?;
+                let shown = visible_line(&key);
+                if matches!(about, About::Name { .. }) {
+                    bail!("`{shown}`: an area has folders and files, not names");
+                }
+                if let Some((_, _, other)) = areas.iter().find(|(had, ..)| *had == key) {
+                    let (one, two) = (visible_line(other), visible_line(&name));
+                    bail!("`{shown}` is in area `{one}` and again in area `{two}`");
+                }
+                areas.push((key, about, name.clone()));
+            }
+        }
+        // A file is longer than every folder it is in.
+        areas.sort_by_key(|(key, about, _)| {
+            std::cmp::Reverse(match about {
+                About::Folder(folder) => folder.len(),
+                _ => key.len(),
+            })
+        });
+        Ok(Self { rules, areas })
+    }
+
+    /// The entry that decides about `path`.
+    pub fn rule(&self, path: &str) -> Option<&Rule> {
+        self.rules.iter().find(|rule| rule.covers(path))
+    }
+
+    pub fn tier(&self, path: &str) -> Tier {
+        if path == CONFIG || path == SIGNERS {
+            return Tier::Locked;
+        }
+        self.rule(path).map_or(Tier::Undecided, |rule| rule.tier)
+    }
+
+    /// The name of the area that `path` belongs to: the one that lists the nearest folder.
+    pub fn area(&self, path: &str) -> Option<&str> {
+        let covers = |(key, about, _): &&(String, About, String)| match about {
+            About::Folder(folder) => path.starts_with(folder.as_str()),
+            _ => key == path,
+        };
+        let control = path.starts_with(".countersign/");
+        let found = self.areas.iter().find(covers).filter(|_| !control);
+        found.map(|(.., name)| name.as_str())
+    }
+
+    /// The entries that cover none of `paths`.
+    pub fn unused(&self, paths: &BTreeSet<&str>) -> Vec<&Rule> {
+        let unused = |rule: &&Rule| !paths.iter().any(|path| rule.covers(path));
+        let mut found: Vec<&Rule> = self.rules.iter().filter(unused).collect();
+        found.sort_by(|a, b| a.key.cmp(&b.key));
+        found
+    }
+
+    /// Who or what decides the tier of `path`, for a person.
+    pub fn decided_by(&self, path: &str) -> String {
+        if path.starts_with(".countersign/") {
+            return "locked, always".to_owned();
+        }
+        match self.rule(path) {
+            Some(rule) => format!("{} by `{}`", rule.tier, visible_line(&rule.key)),
+            None => "undecided: no entry covers it".to_owned(),
+        }
+    }
+}
+
+/// Name whole folders where every file has the same thing said about it, and other files one by one.
+///
+/// `all` is every file, in any order, and what is said about it if anything. Beside each name is how many
+/// files it stands for.
+pub fn together<L: PartialEq + Clone>(all: &[(&str, Option<L>)]) -> Vec<(String, usize, L)> {
+    let mut folders: BTreeMap<&str, (Option<&Option<L>>, usize)> = BTreeMap::new();
+    let ends = |path: &str| -> Vec<usize> {
+        let ends = path.match_indices('/').map(|(at, _)| at + 1);
+        std::iter::once(0).chain(ends).collect()
+    };
+    for (path, said) in all {
+        for end in ends(path) {
+            let (same, count) = folders.entry(&path[..end]).or_insert((Some(said), 0));
+            *count += 1;
+            *same = same.filter(|same| *same == said);
+        }
+    }
+    let mut found: BTreeMap<String, (usize, L)> = BTreeMap::new();
+    for (path, said) in all {
+        let Some(said) = said else { continue };
+        let ends = ends(path).into_iter();
+        let folder = ends
+            .map(|end| &path[..end])
+            .find(|folder| folders[folder].0.is_some());
+        let (name, count) = match folder {
+            Some("") => ("/", folders[""].1),
+            Some(folder) => (folder, folders[folder].1),
+            None => (*path, 1),
+        };
+        found.insert(name.to_owned(), (count, said.clone()));
+    }
+    let found = found.into_iter();
+    found
+        .map(|(name, (count, said))| (name, count, said))
+        .collect()
+}
+
+/// A name that `together` gave, for a person.
+pub fn shown_together(name: &str, count: usize) -> String {
+    let shown = visible_path(name);
+    match (name.ends_with('/'), count) {
+        (false, _) => shown,
+        (true, 1) => format!("{shown} (1 file)"),
+        (true, _) => format!("{shown} ({count} files)"),
     }
 }
 
@@ -234,525 +435,6 @@ pub fn from_toml<T: DeserializeOwned>(text: &str) -> Result<T> {
             _ => anyhow!(said),
         }
     })
-}
-
-fn globs(patterns: &[String]) -> Result<GlobSet> {
-    let invalid = |err: globset::Error| {
-        anyhow!(visible_line(&err.to_string())).context(format!("invalid pattern in {CONFIG}"))
-    };
-    let mut set = GlobSetBuilder::new();
-    for pattern in patterns {
-        set.add(
-            GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .build()
-                .map_err(invalid)?,
-        );
-    }
-    set.build().map_err(invalid)
-}
-
-/// The paths a change of tier can be about.
-pub struct Paths {
-    there: BTreeSet<String>,
-    /// Recorded once, and not there now.
-    gone: BTreeSet<String>,
-}
-
-impl Paths {
-    /// What git tracks or would add, and the paths in a report, each with whether it is gone.
-    pub fn new<'a>(repo: &Repo, reported: impl Iterator<Item = (&'a str, bool)>) -> Result<Self> {
-        let mut there: BTreeSet<String> = repo.files()?.into_iter().collect();
-        let mut gone = BTreeSet::new();
-        for (path, is_gone) in reported {
-            let paths = if is_gone { &mut gone } else { &mut there };
-            paths.insert(path.to_owned());
-        }
-        there.retain(|path| !path.starts_with(".countersign/"));
-        gone.retain(|path| !there.contains(path));
-        Ok(Self { there, gone })
-    }
-
-    fn all(&self) -> impl Iterator<Item = &str> {
-        self.there.iter().chain(&self.gone).map(String::as_str)
-    }
-
-    /// `path` as `plan` takes it, with a `/` at its end when it is a folder.
-    pub fn find(&self, path: &str) -> Option<String> {
-        let folder = format!("{path}/");
-        if folder.starts_with(".countersign/") {
-            // `plan` says why these cannot change.
-            return Some(folder);
-        }
-        if self.there.contains(path) {
-            Some(path.to_owned())
-        } else if self.all().any(|known| known.starts_with(&folder)) {
-            Some(folder)
-        } else {
-            self.gone.get(path).cloned()
-        }
-    }
-}
-
-/// What a line about a change is, for its color.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Row {
-    Text,
-    Heading,
-    Added,
-    Removed,
-}
-
-/// An edit of the config that gives a path another tier.
-pub struct Change {
-    old: String,
-    new: String,
-    path: String,
-    to: Tier,
-    /// Each file that gets another tier, with the one before and the one after.
-    moved: Vec<(String, Tier, Tier)>,
-    /// Each file in the folder that keeps another tier, and the pattern it has it from.
-    kept: Vec<(String, Tier, String)>,
-}
-
-impl Change {
-    /// Whether the config says so already.
-    pub fn is_empty(&self) -> bool {
-        self.old == self.new
-    }
-
-    /// The exact edit and what comes of it, with what a terminal hides spelled out.
-    pub fn rows(&self) -> Vec<(Row, String)> {
-        let path = visible_path(&self.path);
-        if self.is_empty() {
-            let mut rows = vec![(Row::Text, format!("{path} is {} already.", self.to))];
-            rows.extend(self.kept_rows());
-            return rows;
-        }
-        let mut rows = vec![
-            (Row::Text, format!("Set {path} to {}.", self.to)),
-            (Row::Text, String::new()),
-            (Row::Heading, CONFIG.to_owned()),
-        ];
-        let diff = karet_diff::diff_text(&self.old, &self.new, &karet_diff::DiffOptions::default());
-        for hunk in diff.hunks {
-            let (old, new) = (hunk.old_start, hunk.new_start);
-            let (olds, news) = (hunk.old_count, hunk.new_count);
-            rows.push((Row::Text, format!("@@ -{old},{olds} +{new},{news} @@")));
-            for line in hunk.lines {
-                let (row, sign) = match line.kind {
-                    karet_diff::LineKind::Context => (Row::Text, ' '),
-                    karet_diff::LineKind::Add => (Row::Added, '+'),
-                    karet_diff::LineKind::Remove => (Row::Removed, '-'),
-                };
-                rows.push((row, format!("{sign}{}", visible_line(&line.content))));
-                if line.no_newline {
-                    rows.push((Row::Text, "\\ No newline at end of file".to_owned()));
-                }
-            }
-        }
-        rows.push((Row::Text, String::new()));
-        let heading = match self.moved.len() {
-            0 => "No file changes tier now, but new ones here would.".to_owned(),
-            1 => "1 file changes tier:".to_owned(),
-            many => format!("{many} files change tier:"),
-        };
-        rows.push((Row::Heading, heading));
-        for (path, from, to) in &self.moved {
-            let path = visible_path(path);
-            rows.push((Row::Text, format!("  {path}  {from} -> {to}")));
-        }
-        rows.extend(self.kept_rows());
-        rows
-    }
-
-    fn kept_rows(&self) -> Vec<(Row, String)> {
-        let mut rows = Vec::new();
-        if !self.kept.is_empty() {
-            let heading = match self.kept.len() {
-                1 => "1 file here keeps another tier:".to_owned(),
-                many => format!("{many} files here keep another tier:"),
-            };
-            rows.push((Row::Heading, heading));
-        }
-        for (path, tier, holder) in &self.kept {
-            let path = visible_path(path);
-            rows.push((Row::Text, format!("  {path}  {tier}, by {holder}")));
-        }
-        rows
-    }
-
-    /// Write the edit, unless the config is no longer the one it was made for.
-    pub fn write(&self, repo: &Repo) -> Result<()> {
-        let file = repo.root.join(CONFIG);
-        let now = std::fs::read_to_string(&file);
-        if now.with_context(|| format!("could not read {CONFIG}"))? != self.old {
-            bail!("{CONFIG} changed in the meantime; nothing was written");
-        }
-        std::fs::write(&file, &self.new).with_context(|| format!("could not write {CONFIG}"))
-    }
-}
-
-/// Stands for any file a folder may get later.
-const ANY_NAME: &str = "any new file";
-
-/// The edit of the config `text` that puts `path` in the tier `to`.
-///
-/// `path` is one that `Paths::find` returned. Only patterns for exactly this path are added or taken
-/// out. An error names the pattern that stands in the way. In a folder, files that a narrower pattern
-/// is about keep their tier.
-pub fn plan(text: &str, paths: &Paths, path: &str, to: Tier) -> Result<Change> {
-    if path.starts_with(".countersign/") {
-        bail!("{CONFIG} and {SIGNERS} are always locked");
-    }
-    let shown = visible_path(path);
-    let before = Config::parse(text)?;
-    let mut edit = Edit::new(text)?;
-    let is_folder = path.ends_with('/');
-    let inside = |known: &&str| {
-        if is_folder {
-            known.starts_with(path)
-        } else {
-            *known == path
-        }
-    };
-    let files: Vec<&str> = paths.all().filter(inside).collect();
-    let later = if is_folder {
-        let near = format!("{path}{ANY_NAME}");
-        vec![format!("{near}/{ANY_NAME}"), near]
-    } else {
-        Vec::new()
-    };
-    let later: Vec<&str> = later.iter().map(String::as_str).collect();
-    edit.set(path, &[&files[..], &later].concat(), to)?;
-
-    let new = if edit.changed {
-        edit.text()
-    } else {
-        text.to_owned()
-    };
-    let after = Config::parse(&new)?;
-    let raw: Raw = from_toml(&new)?;
-    let keeps = |file: &&&str| after.tier(file) != to;
-    if let Some(file) = later.iter().find(keeps) {
-        let holder = raw.holder(file, to)?;
-        bail!("cannot set {shown} to {to}: {holder} covers it. Edit {CONFIG} by hand");
-    }
-    let kept = files.iter().filter(keeps);
-    let kept = kept.map(|file| {
-        let holder = raw.holder(file, to)?;
-        Ok(((*file).to_owned(), after.tier(file), holder))
-    });
-    let kept = kept.collect::<Result<Vec<_>>>()?;
-    if let Some((_, _, holder)) = kept.first().filter(|_| kept.len() == files.len()) {
-        bail!("cannot set {shown} to {to}: {holder} covers it. Edit {CONFIG} by hand");
-    }
-    let used = |scope: &Scope| paths.there.iter().any(|path| scope.contains(path));
-    for is in after.scopes.iter().filter(|scope| !used(scope)) {
-        let name = visible_line(&is.name);
-        match before.scopes.iter().find(|was| was.name == is.name) {
-            None => bail!(
-                "cannot set {shown} to {to}: the new scope `{name}` would match no file. \
-                 Add it to another scope in {CONFIG} by hand"
-            ),
-            Some(was) if used(was) => {
-                bail!("scope `{name}` would match no file. Take it out of {CONFIG} by hand")
-            }
-            // It matched none before either.
-            Some(_) => {}
-        }
-    }
-    let moved = paths.all().filter_map(|file| {
-        let (was, is) = (before.tier(file), after.tier(file));
-        (was != is).then(|| (file.to_owned(), was, is))
-    });
-    Ok(Change {
-        old: text.to_owned(),
-        path: path.to_owned(),
-        to,
-        moved: moved.collect(),
-        kept,
-        new,
-    })
-}
-
-impl Raw {
-    /// What keeps `file` out of the tier `to`, for a person.
-    fn holder(&self, file: &str, to: Tier) -> Result<String> {
-        let find = |patterns: &[String]| -> Result<Option<String>> {
-            for pattern in patterns {
-                if globs(std::slice::from_ref(pattern))?.is_match(file) {
-                    return Ok(Some(visible_line(pattern)));
-                }
-            }
-            Ok(None)
-        };
-        if let Some(pattern) = find(&self.generated)? {
-            return Ok(format!("`{pattern}` under `generated`"));
-        }
-        if to != Tier::Warn
-            && let Some(pattern) = find(&self.warn)?
-        {
-            return Ok(format!("`{pattern}` under `warn`"));
-        }
-        for (name, scope) in &self.scope {
-            if find(&scope.paths)?.is_some()
-                && let Some(pattern) = find(&scope.ignore)?
-            {
-                let name = visible_line(name);
-                return Ok(format!("`{pattern}` under `ignore` of scope `{name}`"));
-            }
-        }
-        bail!("{CONFIG} gives {} another tier", visible_path(file))
-    }
-}
-
-/// The config while patterns are added and taken out. Everything else in it stays as it is.
-struct Edit {
-    doc: DocumentMut,
-    crlf: bool,
-    changed: bool,
-}
-
-impl Edit {
-    fn new(text: &str) -> Result<Self> {
-        let doc = text.replace("\r\n", "\n").parse();
-        let edit = Self {
-            doc: doc.with_context(|| format!("invalid {CONFIG}"))?,
-            crlf: text.contains("\r\n"),
-            changed: false,
-        };
-        // Whatever the editor cannot keep would be a change that nobody asked for.
-        if edit.text().trim_end() != text.trim_end() {
-            bail!("{CONFIG} has a byte order mark or mixed line ends. Edit it by hand");
-        }
-        Ok(edit)
-    }
-
-    fn text(&self) -> String {
-        let text = self.doc.to_string();
-        if self.crlf {
-            text.replace('\n', "\r\n")
-        } else {
-            text
-        }
-    }
-
-    /// Put `path` in the tier `to` as far as patterns for exactly `path` can. `files` are the ones it
-    /// stands for.
-    fn set(&mut self, path: &str, files: &[&str], to: Tier) -> Result<()> {
-        // `escape` leaves a backslash as it is, which would escape what follows it.
-        let mut pattern = globset::escape(path).replace('\\', r"\\");
-        if path.ends_with('/') {
-            pattern.push_str("**");
-        }
-        let pattern = pattern.as_str();
-        if to != Tier::Generated {
-            self.remove(None, "generated", pattern);
-        }
-        if to != Tier::Warn {
-            self.remove(None, "warn", pattern);
-        }
-        let config = self.config()?;
-        let names = config.scopes.iter().map(|scope| scope.name.clone());
-        let names: Vec<String> = names.collect();
-        let any = |tier| files.iter().any(|file| config.tier(file) == tier);
-        match to {
-            Tier::Generated => {
-                if any(Tier::Locked) || any(Tier::Warn) || any(Tier::Outside) {
-                    self.add(None, "generated", pattern);
-                }
-            }
-            Tier::Warn => {
-                if any(Tier::Locked) || any(Tier::Outside) {
-                    self.add(None, "warn", pattern);
-                }
-            }
-            Tier::Locked => {
-                for name in &names {
-                    self.remove(Some(name), "ignore", pattern);
-                }
-                let config = self.config()?;
-                let outside = |file: &&str| config.tier(file) == Tier::Outside;
-                // Where a scope lists all of it, only an `ignore` can keep some of it out.
-                let listed = config
-                    .scopes
-                    .iter()
-                    .any(|scope| files.iter().all(|file| scope.paths.is_match(file)));
-                if !listed && files.iter().any(outside) {
-                    self.add(Some(scope_name(path)), "paths", pattern);
-                }
-            }
-            Tier::Outside => {
-                for name in &names {
-                    self.remove(Some(name), "paths", pattern);
-                }
-                for scope in self.config()?.scopes {
-                    if files.iter().any(|file| scope.contains(file)) {
-                        self.add(Some(&scope.name), "ignore", pattern);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn config(&self) -> Result<Config> {
-        Config::parse(&self.doc.to_string())
-    }
-
-    /// The table with the settings of `scope`, or with those outside every scope.
-    fn table(&mut self, scope: Option<&str>) -> Option<&mut dyn TableLike> {
-        match scope {
-            None => Some(self.doc.as_table_mut()),
-            Some(name) => {
-                let scopes = self.doc.get_mut("scope")?.as_table_like_mut()?;
-                scopes.get_mut(name)?.as_table_like_mut()
-            }
-        }
-    }
-
-    fn add(&mut self, scope: Option<&str>, key: &str, pattern: &str) {
-        self.changed = true;
-        if let Some(name) = scope
-            && self.table(scope).is_none()
-        {
-            self.add_scope(name);
-        }
-        let Some(table) = self.table(scope) else {
-            return;
-        };
-        match table.get_mut(key).and_then(Item::as_array_mut) {
-            Some(patterns) => push(patterns, pattern),
-            None => {
-                let mut patterns = Array::new();
-                push(&mut patterns, pattern);
-                table.insert(key, toml_edit::value(patterns));
-            }
-        }
-    }
-
-    fn add_scope(&mut self, name: &str) {
-        let mut new = Table::new();
-        // What ends the file stays above the new table, so that the edit only adds lines.
-        let end = self.doc.trailing().as_str().unwrap_or_default().to_owned();
-        let scopes = self.doc.entry("scope").or_insert_with(|| {
-            let mut scopes = Table::new();
-            scopes.set_implicit(true);
-            Item::Table(scopes)
-        });
-        if let Some(scopes) = scopes.as_table_mut() {
-            let gap = if end.is_empty() || end.ends_with('\n') {
-                "\n"
-            } else {
-                "\n\n"
-            };
-            new.decor_mut().set_prefix(end + gap);
-            scopes.insert(name, Item::Table(new));
-            self.doc.set_trailing("");
-        } else if let Some(scopes) = scopes.as_table_like_mut() {
-            let new = toml_edit::InlineTable::new();
-            scopes.insert(name, toml_edit::value(new));
-        }
-    }
-
-    fn remove(&mut self, scope: Option<&str>, key: &str, pattern: &str) {
-        let patterns = self.table(scope).and_then(|table| table.get_mut(key));
-        let Some(patterns) = patterns.and_then(Item::as_array_mut) else {
-            return;
-        };
-        let before = patterns.len();
-        for at in (0..before).rev() {
-            if patterns.get(at).and_then(Value::as_str) == Some(pattern) {
-                take(patterns, at);
-            }
-        }
-        self.changed |= patterns.len() < before;
-    }
-}
-
-/// The scope a path goes to when none lists it: the one named like its folder, or `root` for a file
-/// that is in none.
-fn scope_name(path: &str) -> &str {
-    let folder = match path.strip_suffix('/') {
-        Some(folder) => folder,
-        None => path.rsplit_once('/').map_or("root", |(folder, _)| folder),
-    };
-    folder.rsplit('/').next().unwrap_or(folder)
-}
-
-/// The space and the comments before and after a value.
-fn around(value: &Value) -> (String, String) {
-    let text = |raw: Option<&toml_edit::RawString>| {
-        let text = raw.and_then(toml_edit::RawString::as_str);
-        text.unwrap_or_default().to_owned()
-    };
-    let decor = value.decor();
-    (text(decor.prefix()), text(decor.suffix()))
-}
-
-/// Add a pattern at the end, on a line of its own when the others have one.
-fn push(patterns: &mut Array, pattern: &str) {
-    let last = patterns.len().checked_sub(1);
-    let last = last.and_then(|last| patterns.get_mut(last));
-    let (before, after) = last.as_deref().map_or_else(Default::default, around);
-    let trailing = patterns_end(patterns);
-    let lines = before.contains('\n') || after.contains('\n') || trailing.contains('\n');
-    let mut value = Value::from(pattern);
-    if lines {
-        let indent = before
-            .rsplit_once('\n')
-            .map_or("    ", |(_, indent)| indent);
-        // A comment after the last pattern belongs to that one, so it stays beside it.
-        let comments = [after.trim_end(), trailing.trim_end()].concat();
-        value
-            .decor_mut()
-            .set_prefix(format!("{comments}\n{indent}"));
-        if let Some(last) = patterns.iter_mut().last() {
-            last.decor_mut().set_suffix("");
-        }
-        patterns.set_trailing("\n");
-        patterns.set_trailing_comma(true);
-    } else if !patterns.is_empty() {
-        value.decor_mut().set_prefix(" ");
-    }
-    patterns.push_formatted(value);
-}
-
-fn patterns_end(patterns: &Array) -> String {
-    patterns.trailing().as_str().unwrap_or_default().to_owned()
-}
-
-/// Take out the pattern at `at`, but leave the comments around it.
-fn take(patterns: &mut Array, at: usize) {
-    let (before, after) = around(&patterns.remove(at));
-    let left = format!("{before}{after}");
-    let next = patterns.get(at).map(around);
-    let old = match &next {
-        Some((before, _)) => before.clone(),
-        None => patterns_end(patterns),
-    };
-    let new = if left.contains('#') {
-        // A comment goes on to the end of its line.
-        let gap = if old.trim_start_matches([' ', '\t']).starts_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        format!("{}{gap}{old}", left.trim_end())
-    } else if at == 0 && next.is_some() && !old.contains('\n') {
-        // The next one is the first now, without the space after a comma.
-        left
-    } else if next.is_none() && !patterns.is_empty() && old.is_empty() {
-        // Without a comma at the end, what is before the `]` came with the last pattern.
-        after
-    } else {
-        return;
-    };
-    match patterns.get_mut(at) {
-        Some(next) => next.decor_mut().set_prefix(new),
-        None => patterns.set_trailing(new),
-    }
 }
 
 /// Key fingerprint to the name beside it.
@@ -778,281 +460,209 @@ pub fn parse_signers(text: &str) -> Result<Signers> {
 mod tests {
     use super::*;
 
-    const FILES: &[&str] = &[
-        "a/Cargo.toml",
-        "a/one.rs",
-        "a/sub/two.rs",
-        "b/one.rs",
-        r"b/w\z.rs",
-        "b/{x}*.rs",
-        "top.rs",
-    ];
-
-    fn change(text: &str, path: &str, to: Tier) -> Result<Change> {
-        let paths = Paths {
-            there: FILES.iter().map(|path| (*path).to_owned()).collect(),
-            gone: BTreeSet::from(["a/gone.rs".to_owned()]),
-        };
-        plan(text, &paths, path, to)
+    fn config(files: &str) -> Config {
+        Config::parse(&format!("version = 1\n[files]\n{files}")).unwrap()
     }
 
-    fn changed(text: &str, path: &str, to: Tier) -> String {
-        change(text, path, to).unwrap().new
-    }
-
-    fn refused(text: &str, path: &str, to: Tier) -> String {
-        change(text, path, to).err().unwrap().to_string()
+    fn refused(text: &str) -> String {
+        let err = Config::parse(text).err().unwrap();
+        format!("{err:#}")
     }
 
     #[test]
-    fn every_tier_is_reached_from_every_other() {
-        let tiers = [Tier::Locked, Tier::Warn, Tier::Generated, Tier::Outside];
-        // The other path keeps the scope from running empty.
-        let start = "[scope.a]\npaths = ['a/**']\n[scope.b]\npaths = ['b/one.rs']\n";
-        let paths = [
-            "a/one.rs",
-            "a/sub/",
-            "b/",
-            r"b/w\z.rs",
-            "b/{x}*.rs",
-            "top.rs",
-        ];
-        for path in paths {
-            for from in tiers {
-                for to in tiers {
-                    // `b/` outside would leave its scope empty.
-                    if path == "b/" && (from == Tier::Outside || to == Tier::Outside) {
-                        continue;
-                    }
-                    if path == "top.rs" && from == Tier::Locked && to == Tier::Outside {
-                        continue;
-                    }
-                    let text = changed(start, path, from);
-                    let result = change(&text, path, to).unwrap();
-                    let config = Config::parse(&result.new).unwrap();
-                    let inside = |file: &&&str| {
-                        **file == path || path.ends_with('/') && file.starts_with(path)
-                    };
-                    for file in FILES.iter().filter(inside) {
-                        assert_eq!(config.tier(file), to, "{path} {from} {to}: {}", result.new);
-                    }
-                    assert_eq!(result.is_empty(), from == to, "{path}: {}", result.new);
-                    assert!(result.kept.is_empty());
-                    // Nothing else moves.
-                    let others = result.moved.iter().map(|(file, ..)| file.as_str());
-                    assert_eq!(others.filter(|file| !inside(&file)).count(), 0);
+    fn the_nearest_entry_decides() {
+        let config = config(
+            r#"
+"/" = "open"
+"a/" = "locked"
+"a/gen/" = "generated"
+"a/gen/keep.rs" = "locked"
+"**/Cargo.toml" = "warn"
+"a/**/Cargo.toml" = "locked"
+"**/*.rs" = "warn"
+"**/*.pb.rs" = "generated"
+"x*.md" = "locked"
+"#,
+        );
+        for (path, tier) in [
+            ("top.txt", Tier::Open),
+            ("a/one.txt", Tier::Locked),
+            ("ab/one.txt", Tier::Open),
+            ("a/gen/two.txt", Tier::Generated),
+            ("a/gen/keep.rs", Tier::Locked),
+            ("Cargo.toml", Tier::Warn),
+            ("b/Cargo.toml", Tier::Warn),
+            ("a/gen/Cargo.toml", Tier::Locked),
+            ("notCargo.toml", Tier::Open),
+            ("a/one.rs", Tier::Warn),
+            ("a/one.pb.rs", Tier::Generated),
+            // Anywhere else a star is only a star.
+            ("xy.md", Tier::Open),
+            ("x*.md", Tier::Locked),
+            (CONFIG, Tier::Locked),
+            (SIGNERS, Tier::Locked),
+        ] {
+            assert_eq!(config.tier(path), tier, "{path}");
+        }
+    }
+
+    #[test]
+    fn what_no_entry_covers_is_undecided() {
+        let config = config("'a/' = 'open'");
+        assert_eq!(config.tier("a/x"), Tier::Open);
+        assert_eq!(config.tier("b/x"), Tier::Undecided);
+        assert_eq!(config.tier("a"), Tier::Undecided);
+        assert_eq!(config.decided_by("a/x"), "open by `a/`");
+        // It is not a word for the config.
+        assert!(refused("version = 1\n[files]\n'a/' = 'undecided'").contains("unknown variant"));
+    }
+
+    #[test]
+    fn exactly_one_entry_decides_in_any_order() {
+        // Always the same numbers, so that a failure can be looked at again.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |end: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % end as u64) as usize
+        };
+        let folders = ["", "a/", "a/b/", "b/", "a/b/a/"];
+        let names = ["a", "b", "a.x", "b.y.x", ".x", "*.x", "*.y.x"];
+        let tiers = [Tier::Locked, Tier::Warn, Tier::Generated, Tier::Open];
+        for _ in 0..3000 {
+            let mut entries: BTreeMap<String, Tier> = BTreeMap::new();
+            for _ in 0..1 + below(8) {
+                let (folder, name) = (folders[below(5)], names[below(7)]);
+                let key = match below(3) {
+                    0 if folder.is_empty() => "/".to_owned(),
+                    0 => folder.to_owned(),
+                    1 => format!("{folder}{name}"),
+                    _ => format!("{folder}**/{name}"),
+                };
+                entries.insert(key, tiers[below(4)]);
+            }
+            let line = |(key, tier): (&String, &Tier)| format!("'{key}' = '{tier}'\n");
+            let forward: String = entries.iter().map(line).collect();
+            let backward: String = entries.iter().rev().map(line).collect();
+            let (one, two) = (config(&forward), config(&backward));
+            for folder in folders {
+                for name in &names[..5] {
+                    let path = format!("{folder}{name}");
+                    assert_eq!(one.rule(&path), two.rule(&path), "{path}\n{forward}");
+                    let covering = one.rules.iter().filter(|rule| rule.covers(&path));
+                    let mut weights: Vec<_> = covering.map(Rule::weight).collect();
+                    let all = weights.len();
+                    weights.dedup();
+                    assert_eq!(weights.len(), all, "{path}\n{forward}");
                 }
             }
         }
     }
 
     #[test]
-    fn an_edit_keeps_comments_and_layout() {
-        let text = "\
-# Top.
-warn = [
-    # why one
-    'a/one.rs', # about one
-    \"b/one.rs\"   # about b
-]
-generated = []  # none
-
-[scope.a] # the core
-paths   = [ 'a/**' ]
-# the end
-";
-        let edited = changed(text, "top.rs", Tier::Warn);
-        let expected = text.replace(
-            "\"b/one.rs\"   # about b\n",
-            "\"b/one.rs\",   # about b\n    \"top.rs\",\n",
-        );
-        assert_eq!(edited, expected);
-        // Going back leaves the comments, and the comma that was added.
-        let back = changed(&edited, "top.rs", Tier::Outside);
-        assert_eq!(back, expected.replace("    \"top.rs\",\n", ""));
-
-        let moved = changed(text, "a/one.rs", Tier::Generated);
-        for comment in [
-            "# why one\n",
-            "# about one\n",
-            "# about b\n",
-            "[scope.a] # the core\n",
+    fn an_entry_with_no_clear_meaning_is_refused() {
+        for (key, why) in [
+            ("", "not a path"),
+            ("/a/", "not a path"),
+            ("./a", "not a path"),
+            ("a/../b", "not a path"),
+            ("a//b", "not a path"),
+            ("a/**", "Write `a/`"),
+            ("**", "Write `/`"),
+            ("a/**/b/c", "Write `a/`"),
+            ("a/**/b/", "not a folder"),
+            ("**/a*b", "a whole name"),
+            ("**/*", "a whole name"),
+            ("**/*x", "a whole name"),
+            (".countersign/", "always locked"),
+            (SIGNERS, "always locked"),
         ] {
-            assert!(moved.contains(comment), "{moved}");
+            let said = refused(&format!("version = 1\n[files]\n'{key}' = 'open'"));
+            assert!(said.contains(why), "{key}: {said}");
         }
-        assert!(
-            moved.contains("generated = [\"a/one.rs\"]  # none\n"),
-            "{moved}"
-        );
-        assert!(!moved.contains("'a/one.rs'"), "{moved}");
-
-        let locked = changed(text, "b/", Tier::Locked);
-        assert_eq!(locked, format!("{text}\n[scope.b]\npaths = [\"b/**\"]\n"));
-
-        let crlf = text.replace('\n', "\r\n");
-        let edited = changed(&crlf, "b/", Tier::Locked);
-        assert_eq!(edited, locked.replace('\n', "\r\n"));
-        assert!(
-            refused(
-                &format!("{text}\r\n[scope.x]\r\npaths = []"),
-                "b/",
-                Tier::Warn
-            )
-            .contains("line ends")
-        );
+        assert!(refused("version = 1\n[file]\n").contains("unknown field"));
+        assert!(refused("version = 2\n").contains("too old"));
+        // What 0.1.0-rc.4 wrote.
+        let said = refused("base = 'origin/master'\nwarn = []\n[scope.a]\npaths = ['a/**']\n");
+        assert!(said.contains(r#"`"src/" = "locked"`"#), "{said}");
     }
 
     #[test]
-    fn patterns_on_one_line_stay_on_it() {
-        let text = "warn = ['a/one.rs', 'b/one.rs']\n";
+    fn a_file_belongs_to_the_nearest_area() {
+        let text = "version = 1\n[areas]\nall = ['/']\nnet = ['a/net/', 'b/one.rs']\ndeep = ['a/net/x/']\n";
+        let config = Config::parse(text).unwrap();
+        assert_eq!(config.area("top"), Some("all"));
+        assert_eq!(config.area("a/net/one.rs"), Some("net"));
+        assert_eq!(config.area("a/net/x/one.rs"), Some("deep"));
+        assert_eq!(config.area("b/one.rs"), Some("net"));
+        assert_eq!(config.area(CONFIG), None);
+        let said = refused("version = 1\n[areas]\na = ['x/']\nb = ['x/']\n");
+        assert!(said.contains("in area `a` and again in area `b`"), "{said}");
+        let said = refused("version = 1\n[areas]\na = ['**/x']\n");
+        assert!(said.contains("not names"), "{said}");
+    }
+
+    #[test]
+    fn a_folder_stands_for_its_files_when_they_are_all_the_same() {
+        let all = [
+            ("a/b/1", Some('x')),
+            ("a/b/2", Some('x')),
+            ("a/c", Some('y')),
+            ("d/e", None),
+            ("f/g/1", Some('x')),
+        ];
+        let found = together(&all);
+        let found: Vec<_> = found.iter().map(|(n, c, l)| (&n[..], *c, *l)).collect();
+        assert_eq!(found, [("a/b/", 2, 'x'), ("a/c", 1, 'y'), ("f/", 1, 'x')]);
         assert_eq!(
-            changed(text, "a/one.rs", Tier::Outside),
-            "warn = ['b/one.rs']\n"
-        );
-        assert_eq!(
-            changed(text, "b/one.rs", Tier::Outside),
-            "warn = ['a/one.rs']\n"
-        );
-        assert_eq!(
-            changed(text, "top.rs", Tier::Warn),
-            "warn = ['a/one.rs', 'b/one.rs', \"top.rs\"]\n"
-        );
-        // Without a comma at the end, the bracket keeps its own line.
-        let text = "warn = [\n    'a/one.rs',\n    'b/one.rs'\n]\n";
-        let edited = changed(text, "b/one.rs", Tier::Outside);
-        assert_eq!(
-            edited,
-            "warn = [\n    'a/one.rs',\n]\n".replace(",\n]", "\n]")
+            together(&[("a", Some(1)), ("b/c", Some(1))]),
+            [("/".to_owned(), 2, 1)]
         );
     }
 
     #[test]
-    fn scopes_can_be_written_in_any_way() {
-        for text in [
-            "scope = { a = { paths = ['a/**'] } }\n",
-            "scope.a.paths = ['a/**']\n",
-            "[scope]\na = { paths = ['a/**'] }\n",
-            "[scope.a]\npaths = ['a/**']",
-        ] {
-            let edited = changed(text, "a/one.rs", Tier::Outside);
-            let config = Config::parse(&edited).unwrap();
-            assert_eq!(config.tier("a/one.rs"), Tier::Outside, "{edited}");
-            let edited = changed(&edited, "b/one.rs", Tier::Locked);
-            let config = Config::parse(&edited).unwrap();
-            assert_eq!(config.tier("b/one.rs"), Tier::Locked, "{edited}");
-            assert_eq!(config.tier("a/sub/two.rs"), Tier::Locked, "{edited}");
-        }
-    }
-
-    #[test]
-    fn a_pattern_somebody_wrote_is_named_and_not_changed() {
-        let text = "warn = ['a/*.rs']\ngenerated = ['**/two.rs']\n[scope.a]\npaths = ['a/**']\nignore = ['a/*.toml']";
-        let said = refused(text, "a/one.rs", Tier::Locked);
-        assert!(said.contains("`a/*.rs` under `warn`"), "{said}");
-        let said = refused(text, "a/one.rs", Tier::Outside);
-        assert!(said.contains("`a/*.rs` under `warn`"), "{said}");
-        let said = refused(text, "a/sub/two.rs", Tier::Warn);
-        assert!(said.contains("`**/two.rs` under `generated`"), "{said}");
-        // The only file in the folder is held.
-        assert!(change(text, "a/sub/", Tier::Warn).is_err());
-        let said = refused(text, "a/Cargo.toml", Tier::Locked);
-        assert!(
-            said.contains("`a/*.toml` under `ignore` of scope `a`"),
-            "{said}"
-        );
-        // One that covers all of a folder stands in the way of any new file there.
-        let said = refused("warn = ['a/**/*']", "a/", Tier::Locked);
-        assert!(said.contains("`a/**/*` under `warn`"), "{said}");
-    }
-
-    #[test]
-    fn a_folder_leaves_narrower_patterns_alone_and_says_so() {
-        let change = change("warn = ['**/Cargo.toml']", "a/", Tier::Locked).unwrap();
-        let moved: Vec<&str> = change
-            .moved
-            .iter()
-            .map(|(file, ..)| file.as_str())
-            .collect();
-        assert_eq!(moved, ["a/one.rs", "a/sub/two.rs", "a/gone.rs"]);
-        let holder = "`**/Cargo.toml` under `warn`".to_owned();
-        assert_eq!(
-            change.kept,
-            [("a/Cargo.toml".to_owned(), Tier::Warn, holder)]
-        );
-        let rows: Vec<String> = change.rows().into_iter().map(|(_, row)| row).collect();
-        let rows = rows.join("\n");
-        assert!(rows.contains("+paths = [\"a/**\"]"), "{rows}");
-        assert!(rows.contains("  a/one.rs  outside -> locked"), "{rows}");
-    }
-
-    #[test]
-    fn a_scope_is_not_left_without_a_file() {
-        let text = "[scope.a]\npaths = ['a/one.rs']";
-        let said = refused(text, "a/one.rs", Tier::Outside);
-        assert!(said.contains("scope `a` would match no file"), "{said}");
-        // Nor is one made for a file that is gone.
-        let text = "warn = ['a/gone.rs']";
-        let said = refused(text, "a/gone.rs", Tier::Locked);
-        assert!(said.contains("new scope `a` would match no file"), "{said}");
-        // One that has other files can take it.
-        let text = format!("{text}\n[scope.a]\npaths = ['a/one.rs']");
-        let edited = changed(&text, "a/gone.rs", Tier::Locked);
-        assert!(edited.contains("['a/one.rs', \"a/gone.rs\"]"), "{edited}");
-        // The same scope without a file before is not this edit's doing.
-        let text = "[scope.x]\npaths = ['x/**']";
-        assert!(change(text, "b/one.rs", Tier::Warn).is_ok());
-        assert!(refused(text, CONFIG, Tier::Warn).contains("always locked"));
-    }
-
-    #[test]
-    fn tiers() {
-        let config = Config::parse(
-            "warn = ['**/Cargo.*', '.countersign/*']\ngenerated = ['**/*.lock', '.countersign/*']\n[scope.a]\npaths = ['a/**']\nignore = ['a/*.md']",
-        )
-        .unwrap();
-        assert_eq!(config.tier("a/src/new.rs"), Tier::Locked);
-        assert_eq!(config.tier("a/README.md"), Tier::Outside);
-        assert_eq!(config.tier("a/docs/README.md"), Tier::Locked);
-        assert_eq!(config.tier("a/Cargo.toml"), Tier::Warn);
-        assert_eq!(config.tier("a/Cargo.lock"), Tier::Generated);
-        assert_eq!(config.tier("b/src/lib.rs"), Tier::Outside);
-        assert_eq!(config.tier(SIGNERS), Tier::Locked);
-    }
-
-    #[test]
-    fn starter_parses_and_typos_do_not() {
-        assert!(Config::parse(&starter(&[])).is_ok());
-        assert!(Config::parse("[scope.a]\npath = ['a/**']").is_err());
-    }
-
-    #[test]
-    fn starter_lists_only_what_is_present() {
-        let none = starter(&["src/lib.rs".to_owned(), "notCargo.lock".to_owned()]);
-        assert!(none.contains("\nwarn = []\n") && none.contains("\ngenerated = []\n"));
-
-        let paths = ["go.mod", "go.sum", "web/package.json", "web/pnpm-lock.yaml"];
+    fn starter_opens_what_is_there_and_lists_what_it_knows() {
+        let paths = [
+            "go.mod",
+            "go.sum",
+            "web/package.json",
+            "web/index.js",
+            "main.go",
+            "odd\"name",
+            "**/x",
+            ".countersign/config.toml",
+        ];
         let text = starter(&paths.map(str::to_owned));
-        assert!(!text.contains("Cargo"), "{text}");
         let config = Config::parse(&text).unwrap();
-        assert_eq!(config.tier("go.mod"), Tier::Warn);
-        assert_eq!(config.tier("go.sum"), Tier::Generated);
-        assert_eq!(config.tier("web/package.json"), Tier::Warn);
-        assert_eq!(config.tier("other/pnpm-lock.yaml"), Tier::Generated);
-        assert_eq!(config.tier("web/index.js"), Tier::Outside);
+        for (path, tier) in [
+            ("go.mod", Tier::Warn),
+            ("go.sum", Tier::Generated),
+            ("web/package.json", Tier::Warn),
+            ("web/index.js", Tier::Open),
+            ("main.go", Tier::Open),
+            ("odd\"name", Tier::Open),
+            ("new.go", Tier::Undecided),
+            ("other/x", Tier::Undecided),
+        ] {
+            assert_eq!(config.tier(path), tier, "{path}\n{text}");
+        }
+        assert!(!text.contains("Cargo"), "{text}");
+        assert!(Config::parse(&starter(&[])).is_ok());
     }
 
     #[test]
     fn manifests_that_are_programs_are_not_listed() {
-        let programs = [
+        for name in [
             "Gemfile",
             "MODULE.bazel",
             "Package.swift",
-            "Podfile",
             "build.gradle",
-            "mix.exs",
             "setup.py",
-        ];
-        assert_eq!(starter(&programs.map(str::to_owned)), starter(&[]));
+        ] {
+            let config = Config::parse(&starter(&[format!("a/{name}")])).unwrap();
+            assert_eq!(config.tier(&format!("b/{name}")), Tier::Undecided);
+        }
     }
 
     #[test]

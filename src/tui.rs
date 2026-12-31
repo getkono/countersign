@@ -22,11 +22,11 @@ use ratatui::widgets::{
 use crate::audit::{self, File, Report, State};
 use crate::code::Name;
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
-use crate::git::{Checkout, Repo, SUBMODULE};
+use crate::git::{Behind, Checkout, Repo, SUBMODULE};
 use crate::history::History;
 use crate::list::List;
 use crate::notes::{self, Note};
-use crate::preview::{Preview, compared, visible_line, visible_path, wrap};
+use crate::preview::{Preview, compared, config_effects, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind, Pin};
 use crate::text::Text;
 use crate::version;
@@ -65,6 +65,7 @@ g G            first, last
 E C            open, close all folders
 .              choose any file, or pass over them again
 t              change the tier of a file or folder
+T              the tier of all that no nearer entry covers
 H              who audited it when, and compare versions
 r              read the checkout again
 e              edit the file, then read it again
@@ -117,7 +118,8 @@ s  Sign what you marked. Until then nothing
 ⊘ withdrawn      ✗ removed
 ! needs review, but never blocks a release
 ≡ generated, for other tools to review
-· outside every scope";
+· open, nobody has to read it
+? undecided, blocks until you press t";
 
 const WAIVING: &str = "\
 Lets this exact version ship although nobody audited it. Your reason
@@ -287,13 +289,12 @@ impl App {
         app
     }
 
-    /// Review what is checked out, which audits are meant to land on `base` from.
-    pub fn on(mut self, checkout: Checkout, base: &str) -> Self {
-        let base = visible_line(base);
+    /// Review what is checked out.
+    pub fn on(mut self, checkout: Checkout) -> Self {
         self.behind = match checkout.behind {
-            Some(0) => None,
-            Some(count) => Some(format!("{count} behind {base}")),
-            None => Some(format!("cannot compare with {base}")),
+            Behind::No => None,
+            Behind::By(count, base) => Some(format!("{count} behind {}", visible_line(&base))),
+            Behind::Unknown(why) => Some(visible_line(&why)),
         };
         self.uncommitted = checkout.uncommitted;
         self.is_checkout = true;
@@ -414,7 +415,8 @@ impl App {
         let len = self.nodes.len();
         let waiting = |index: &usize| {
             self.nodes[*index].file.is_some_and(|file| {
-                self.report.files[file].needs_review() && !self.marks.contains_key(&file)
+                let is = &self.report.files[file];
+                (is.needs_review() || is.blocks()) && !self.marks.contains_key(&file)
             })
         };
         let first = usize::from(!include_current);
@@ -469,7 +471,12 @@ impl App {
     fn markable(&mut self, kind: Kind) -> Option<usize> {
         let problem = match self.current() {
             None => "Select a file. Folders cannot be marked, because their files would go unread.",
-            Some((_, file)) if file.tier == Tier::Outside => "This file is outside every scope.",
+            Some((_, file)) if file.tier == Tier::Open => {
+                "This file is open, so nobody has to sign it. Press t to lock it."
+            }
+            Some((_, file)) if file.tier == Tier::Undecided => {
+                "Nobody decided about this file yet. Press t to lock or open it."
+            }
             Some((_, file)) if file.tier == Tier::Generated => {
                 "Generated files are not signed. Review the dependencies they pin instead."
             }
@@ -500,7 +507,12 @@ impl App {
     fn withdrawable(&mut self) -> Option<usize> {
         let problem = match self.current() {
             None => "Select a file to withdraw its last audit.",
-            Some((_, file)) if file.tier == Tier::Outside => "This file is outside every scope.",
+            Some((_, file)) if file.tier == Tier::Open => {
+                "This file is open, so nobody has to sign it. Press t to lock it."
+            }
+            Some((_, file)) if file.tier == Tier::Undecided => {
+                "Nobody decided about this file yet. Press t to lock or open it."
+            }
             Some((_, file)) if file.tier == Tier::Generated => {
                 "Generated files are not signed. Review the dependencies they pin instead."
             }
@@ -677,7 +689,8 @@ impl App {
                 self.message = Some((AMBER, text));
             }
             KeyCode::Char('s') => return Flow::Sign,
-            KeyCode::Char('t') => self.choose_tier(),
+            KeyCode::Char('t') => self.choose_tier(false),
+            KeyCode::Char('T') => self.choose_tier(true),
             KeyCode::Char('H') => self.open_history(),
             KeyCode::Char('.') => {
                 self.every = !self.every;
@@ -854,9 +867,9 @@ impl App {
             Mode::Browse | Mode::Pick(_) | Mode::History(_) => {}
             Mode::Tier(choice) => {
                 let picked = (by == 0).then(|| choice.at(at)).flatten();
-                if let Some(to) = picked {
+                if let Some((path, to)) = picked {
                     self.mode = Mode::Browse;
-                    self.confirm_tier(to);
+                    self.confirm_tier(&path, to);
                 }
                 return Flow::Stay;
             }
@@ -1039,6 +1052,12 @@ impl App {
             0 => "nothing to review".fg(GREEN),
             _ => format!("● {waiting} to review").fg(AMBER),
         });
+        let undecided = self.report.files.iter();
+        let undecided = undecided.filter(|file| file.tier == Tier::Undecided);
+        match undecided.count() {
+            0 => {}
+            count => spans.push(format!("  ? {count} undecided").fg(RED)),
+        }
         if !self.uncommitted.is_empty() {
             let count = self.uncommitted.len();
             spans.push(format!("  ✎ {count} not committed").fg(AMBER));
@@ -1101,7 +1120,8 @@ impl App {
         let file_state = &self.report.files[file];
         let (glyph, color) = match (&file_state.state, file_state.tier) {
             (_, Tier::Generated) => ("≡", MUTED),
-            (State::Outside, _) => ("·", MUTED),
+            (_, Tier::Undecided) => ("?", RED),
+            (State::Unreviewed, _) => ("·", MUTED),
             (State::Audited { .. }, _) => ("✓", GREEN),
             (State::Waived { .. }, _) => ("~", PEACH),
             (_, Tier::Warn) => ("!", PEACH),
@@ -1111,7 +1131,7 @@ impl App {
             (State::New, _) => ("◆", ACCENT),
         };
         let name = Span::raw(format!(" {}", visible_path(&node.name)));
-        let name = if !file_state.tier.reviewed() {
+        let name = if !file_state.tier.reviewed() && !file_state.blocks() {
             name.fg(MUTED)
         } else if file_state.gone {
             name.crossed_out()
@@ -1153,14 +1173,22 @@ impl App {
                 None => {
                     let node = &self.nodes[self.selected];
                     let note = match (node.locked, node.waiting) {
-                        (0, _) => "Nothing in this folder is in a scope.".to_owned(),
-                        (all, 0) => format!("All {all} files in scope are settled."),
+                        (0, _) => "Nobody has to read anything in this folder.".to_owned(),
+                        (all, 0) => format!("All {all} files to read are settled."),
                         (all, waiting) => format!("{waiting} of {all} files need review."),
                     };
                     Preview::note(visible_path(&node.path), note)
                 }
             };
             let mut preview = preview;
+            if let Some((_, file)) = self.current().filter(|(_, file)| file.entry.path == CONFIG)
+                && file.needs_review()
+                && let Ok(Some(new)) = self.repo.on_disk(CONFIG)
+            {
+                let old = file.base().and_then(|base| self.repo.blob(base).ok());
+                let paths = self.report.paths().map(|(path, _)| path);
+                preview.say_first(config_effects(old.as_deref(), &new, paths));
+            }
             if let Some(text) = preview.text().filter(|_| self.folded) {
                 text.fold(true);
             }
@@ -1228,13 +1256,25 @@ impl App {
                 format!("withdrawn {}", why(by, on, reason))
             }
             Some((State::New, false)) => "never audited".to_owned(),
-            Some((State::Outside, _)) if self.current_tier() == Some(Tier::Generated) => {
-                "generated, not signed here".to_owned()
+            Some((State::Unreviewed, _)) if self.current_tier() == Some(Tier::Generated) => {
+                "not signed here".to_owned()
             }
-            Some((State::Outside, _)) => "outside every scope".to_owned(),
-            None => String::new(),
+            Some((State::Unreviewed, _)) if self.current_tier() == Some(Tier::Undecided) => {
+                "press t to lock or open it".to_owned()
+            }
+            Some((State::Unreviewed, _)) => "nobody has to read it".to_owned(),
+            None => return Line::default(),
         };
-        format!(" {about}").fg(MUTED).into()
+        let decided = self.current().map(|(_, file)| {
+            let area = file.area.as_ref();
+            let area = area.map_or(String::new(), |area| {
+                format!(" in area {}", visible_line(area))
+            });
+            format!("{}{area}", file.decided)
+        });
+        format!(" {about}, {}", decided.unwrap_or_default())
+            .fg(MUTED)
+            .into()
     }
 
     /// The keys that do something now. They can be clicked too.
@@ -1558,8 +1598,9 @@ fn tree(files: &[File]) -> Vec<Node> {
             walk(inner, &path, Some(index), files, nodes);
             let (mut locked, mut waiting, mut open) = (0, 0, false);
             for file in nodes[index..].iter().filter_map(|node| node.file) {
-                open |= files[file].tier.reviewed();
-                locked += usize::from(files[file].tier == Tier::Locked);
+                let is = &files[file];
+                open |= is.tier.reviewed() || is.blocks();
+                locked += usize::from(is.blocks() || is.tier == Tier::Locked);
                 waiting += usize::from(files[file].blocks());
             }
             let node = &mut nodes[index];
@@ -1576,7 +1617,7 @@ fn tree(files: &[File]) -> Vec<Node> {
                 open: false,
                 locked: 0,
                 waiting: 0,
-                reviewed: files[file].tier.reviewed(),
+                reviewed: files[file].tier.reviewed() || files[file].blocks(),
             });
         }
     }
@@ -1604,11 +1645,11 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
         let report = audit::report(&repo, &config, rev.unwrap_or("HEAD"))?;
         let checkout = match rev {
             Some(_) => None,
-            None => Some(repo.checkout(&config.base)?),
+            None => Some(repo.checkout()?),
         };
         let app = App::new(repo, report, rev.unwrap_or("HEAD"));
         Ok(match checkout {
-            Some(checkout) => app.on(checkout, &config.base),
+            Some(checkout) => app.on(checkout),
             None => app,
         })
     };
