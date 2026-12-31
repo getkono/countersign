@@ -1,10 +1,12 @@
 //! Signed records: one TOML file per review, with an SSH signature beside it.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -291,6 +293,7 @@ pub fn sign(
 }
 
 /// A public key, by its fingerprint.
+#[derive(Clone)]
 pub struct Key {
     /// As OpenSSH names it, like `ED25519`.
     pub algorithm: String,
@@ -299,9 +302,30 @@ pub struct Key {
 
 /// The key that signed `bytes`, or `None` when the signature is missing or wrong.
 fn verify(bytes: &[u8], sig: &Path) -> Result<Option<Key>> {
+    /// Good signatures by the SHA-256 of what was signed and of the signature. The review reads the same
+    /// records over and over.
+    static GOOD: Mutex<BTreeMap<[String; 2], Key>> = Mutex::new(BTreeMap::new());
+    let good = || GOOD.lock().unwrap_or_else(PoisonError::into_inner);
+
     if !sig.is_file() {
         return Ok(None);
     }
+    let read = || fs::read(sig).with_context(|| format!("could not read {}", sig.display()));
+    let checked = [sha256(bytes), sha256(&read()?)];
+    if let Some(key) = good().get(&checked) {
+        return Ok(Some(key.clone()));
+    }
+    let found = run_verify(bytes, sig)?;
+    // ssh-keygen reads the file itself, so it may have seen another one.
+    if let Some(key) = &found
+        && sha256(&read()?) == checked[1]
+    {
+        good().insert(checked, key.clone());
+    }
+    Ok(found)
+}
+
+fn run_verify(bytes: &[u8], sig: &Path) -> Result<Option<Key>> {
     let mut child = Command::new("ssh-keygen")
         .args(["-Y", "check-novalidate", "-n", NAMESPACE, "-s"])
         .arg(sig)

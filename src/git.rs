@@ -160,7 +160,17 @@ impl Repo {
     ///
     /// The control files are left out: they are always read from the working tree.
     pub fn checkout(&self) -> Result<Checkout> {
-        let out = self.run(&[
+        let files = uncommitted(&self.status()?);
+        let is_control = |path: &String| path.starts_with(".countersign/");
+        Ok(Checkout {
+            uncommitted: files.into_iter().filter(|path| !is_control(path)).collect(),
+            behind: self.behind(),
+        })
+    }
+
+    /// What git says about each path that is not as in `HEAD`.
+    pub fn status(&self) -> Result<Vec<u8>> {
+        self.run(&[
             // Refreshing the index would lock it, and an agent may be committing.
             "--no-optional-locks",
             "status",
@@ -169,19 +179,7 @@ impl Repo {
             "--no-renames",
             "--untracked-files=all",
             "--ignore-submodules=dirty",
-        ])?;
-        // A path that is not UTF-8 cannot be one of the reviewed files. It still counts.
-        let out = String::from_utf8_lossy(&out);
-        let uncommitted = out
-            .split_terminator('\0')
-            .filter_map(|line| line.get(3..))
-            .filter(|path| !path.starts_with(".countersign/"))
-            .map(str::to_owned)
-            .collect();
-        Ok(Checkout {
-            uncommitted,
-            behind: self.behind(),
-        })
+        ])
     }
 
     fn behind(&self) -> Behind {
@@ -322,6 +320,17 @@ impl Repo {
         }
         self.run(&["cat-file", "blob", id]).with_context(missing)
     }
+}
+
+/// The paths in what `Repo::status` gives.
+pub fn uncommitted(status: &[u8]) -> BTreeSet<String> {
+    // A path that is not UTF-8 cannot be one of the reviewed files. It still counts.
+    let status = String::from_utf8_lossy(status);
+    let lines = status.split_terminator('\0');
+    lines
+        .filter_map(|line| line.get(3..))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whether `id` can be a blob ID. A record may hold anything there.

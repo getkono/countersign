@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use countersign::audit::{self, Report, State};
 use countersign::config::{CONFIG, Config, RECORDS, SIGNERS};
@@ -4965,4 +4966,193 @@ fn the_mouse_opens_a_version_in_the_history() {
     click(&mut app, "a/two.rs");
     let said = screen(&mut app);
     assert!(said.contains("Both are the same."), "{said}");
+}
+
+/// What the review does once it noticed a change.
+fn update(repo: &Fixture, app: &mut App) {
+    let checkout = repo.repo().checkout().unwrap();
+    app.update(App::new(repo.repo(), repo.report(), "HEAD").on(checkout));
+}
+
+#[test]
+fn a_look_differs_after_everything_a_review_shows() {
+    let repo = shared();
+    let look = || countersign::watch::look(&repo.repo(), "HEAD").unwrap();
+    let mut before = look();
+    assert_eq!(look(), before);
+    let mut differs = |what: &str| {
+        let now = look();
+        assert_ne!(now, before, "{what}");
+        assert_eq!(look(), now, "{what}");
+        before = now;
+    };
+    let one = repo.root().join("a/one.rs");
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    differs("an edit");
+    repo.write("a/one.rs", "fn one() { 22 }\n");
+    differs("another edit of a file that was edited");
+    // As editors save: a new file with the size and time of the old one takes its place.
+    let time = fs::metadata(&one).unwrap().modified().unwrap();
+    let new = repo.root().join("a/.new");
+    fs::write(&new, "fn one() { 33 }\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&new)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    fs::rename(&new, &one).unwrap();
+    differs("a file put in its place");
+    repo.commit("edit");
+    differs("a commit");
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    differs("a record");
+    repo.commit("audit");
+    differs("a commit of a record");
+    repo.git(&["branch", "main"]);
+    repo.git(&["config", "countersign.base", "main"]);
+    differs("another main branch");
+    repo.git(&["checkout", "-q", "-b", "other", "HEAD~1"]);
+    differs("another branch");
+    repo.write(CONFIG, "nonsense");
+    differs("a config that cannot be read");
+    repo.git(&["checkout", "-q", "."]);
+    differs("a config put back");
+
+    // Nothing is read while git writes, unless it left the lock behind.
+    let lock = repo.root().join(".git/index.lock");
+    fs::write(&lock, "").unwrap();
+    assert_eq!(countersign::watch::look(&repo.repo(), "HEAD"), None);
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(&lock)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    assert_eq!(look(), before);
+    fs::remove_file(lock).unwrap();
+    // What cannot be looked at is something to see too.
+    let nowhere = countersign::watch::look(&repo.repo(), "nowhere").unwrap();
+    assert!(nowhere.contains("rev-parse"), "{nowhere}");
+}
+
+#[test]
+fn a_review_keeps_the_place_when_files_change_by_themselves() {
+    let repo = Fixture::audited("sha256");
+    let long = |last: &str| {
+        let lines: String = (1..=80).map(|n| format!("// line {n}\n")).collect();
+        format!("{lines}{last}")
+    };
+    repo.write("a/one.rs", &long(""));
+    repo.write("a/two.rs", "fn two() { 2 }\n");
+    repo.commit("edit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+    // Mark two, and read one.
+    press(&mut app, "na");
+    assert!(screen(&mut app).contains("╮╭ a/two.rs"));
+    press(&mut app, "Nl");
+    screen(&mut app);
+    press(&mut app, &"j".repeat(50));
+    let before = screen(&mut app);
+    assert!(
+        before.contains("line 51") && !before.contains("line 1 "),
+        "{before}"
+    );
+
+    // A file that comes in elsewhere changes nothing here.
+    repo.write("a/aa.rs", "fn new() {}\n");
+    update(&repo, &mut app);
+    let after = screen(&mut app);
+    assert!(after.contains("line 51"), "{after}");
+    assert_eq!(app.bodies()[0].files.len(), 1);
+    press(&mut app, "a");
+    assert_eq!(app.bodies()[0].files.len(), 2);
+    press(&mut app, "a");
+
+    // One that is not committed yet is shown as it is.
+    repo.write("a/one.rs", &long("fn evil() {}\n"));
+    update(&repo, &mut app);
+    assert!(screen(&mut app).contains("line 51"));
+    press(&mut app, "G");
+    assert!(screen(&mut app).contains("fn evil()"));
+}
+
+#[test]
+fn nothing_is_marked_that_came_in_a_moment_ago() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.write("a/two.rs", "fn two() { 2 }\n");
+    repo.commit("edit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "a");
+    assert_eq!(app.bodies().len(), 1);
+    for (keys, text) in [("a", "3"), ("w", "4"), ("x", "5")] {
+        repo.write("a/one.rs", &format!("fn one() {{ {text} }}\n"));
+        repo.commit("edit");
+        update(&repo, &mut app);
+        assert_eq!(app.bodies().len(), 0, "{keys}");
+        press(&mut app, keys);
+        assert!(screen(&mut app).contains("This changed a moment ago"));
+        assert!(app.is_idle() && app.bodies().is_empty(), "{keys}");
+    }
+    // Once it was said, or another file is chosen, the keys work again.
+    press(&mut app, "a");
+    assert_eq!(app.bodies().len(), 1);
+
+    // The other file, when this one is gone.
+    repo.git(&["checkout", "-q", "HEAD~4"]);
+    repo.write("a/three.rs", "");
+    repo.commit("another");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, ".G");
+    click(&mut app, "three.rs");
+    repo.git(&["checkout", "-q", "HEAD~1"]);
+    update(&repo, &mut app);
+    let said = screen(&mut app);
+    assert!(
+        said.contains("a/three.rs is gone, so this is another file."),
+        "{said}"
+    );
+    press(&mut app, "a");
+    assert!(app.bodies().is_empty());
+}
+
+#[test]
+fn a_change_waits_for_an_open_dialog_and_a_failed_read_is_said_once() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    for keys in ["w", "?", "t", "S", "H", "V"] {
+        press(&mut app, keys);
+        assert!(!app.is_idle(), "{keys}");
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.is_idle(), "{keys}");
+    }
+    press(&mut app, "a");
+    repo.write(CONFIG, "nonsense");
+    app.keep(&repo.try_report().err().unwrap());
+    let said = screen(&mut app);
+    assert!(
+        said.contains("not up to date") && said.contains("invalid"),
+        "{said}"
+    );
+    press(&mut app, "j");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("not up to date") && !said.contains("invalid"),
+        "{said}"
+    );
+    assert_eq!(app.bodies().len(), 1);
+    app.keep(&repo.try_report().err().unwrap());
+    repo.write(CONFIG, FILES);
+    update(&repo, &mut app);
+    let said = screen(&mut app);
+    assert!(
+        !said.contains("not up to date") && !said.contains("invalid"),
+        "{said}"
+    );
+    assert_eq!(app.bodies().len(), 1);
 }

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use karet_filetype::{IconStyle, chevron};
@@ -30,6 +31,7 @@ use crate::preview::{Preview, compared, config_effects, visible_line, visible_pa
 use crate::record::{self, Body, Kind, Pin};
 use crate::text::Text;
 use crate::version;
+use crate::watch::{self, Watch};
 
 mod editor;
 mod history;
@@ -69,7 +71,8 @@ E C            open, close all folders
 t              change the tier of a file or folder
 T              the tier of all that no nearer entry covers
 H              who audited it when, and compare versions
-r              read the checkout again
+r              read the checkout again now. It happens by
+               itself soon after something changes
 e              edit the file, then read it again
 M              all notes
 S              who may sign, and for what
@@ -143,6 +146,9 @@ A tool writes this file, so nobody signs it here.
 
 A change in it can still change what you ship. Review the dependencies it pins instead, with a tool \
 made for that, before you release.";
+
+const CHANGED: &str =
+    "This changed a moment ago. Look at it as it is now, then press the key again.";
 
 struct Node {
     name: String,
@@ -239,6 +245,10 @@ pub struct App {
     every: bool,
     mode: Mode,
     message: Option<(Color, String)>,
+    /// Whether the selected file became another one by itself, so that nobody has seen this one yet.
+    unseen: bool,
+    /// Whether the repository changed since, and could not be read again.
+    is_stale: bool,
     /// Where things were drawn last, for the mouse.
     tree_area: Rect,
     preview_area: Rect,
@@ -283,6 +293,8 @@ impl App {
             every: false,
             mode: Mode::Browse,
             message: None,
+            unseen: false,
+            is_stale: false,
             tree_area: Rect::default(),
             preview_area: Rect::default(),
             outline_area: Rect::default(),
@@ -323,6 +335,9 @@ impl App {
     pub fn resume(&mut self, mut old: Self) -> usize {
         let marked = old.marked();
         let place = old.place();
+        // The selected row stays where it is on the screen, whatever comes or goes above it.
+        let row_of = |app: &Self| app.rows().iter().position(|row| *row == app.selected);
+        let above = row_of(&old).and_then(|row| row.checked_sub(old.top));
         (self.folded, self.every) = (old.folded, old.every);
         self.left = std::mem::take(&mut old.left);
         self.keep_names(&mut old);
@@ -336,6 +351,7 @@ impl App {
             if from == old.selected {
                 self.selected = to;
                 self.reading = old.reading;
+                self.unseen = old.unseen;
             }
             // A file is shown as before only when it still is, and is compared with the same.
             let (Some(from_file), Some(to_file)) = (node.file, self.nodes[to].file) else {
@@ -373,7 +389,13 @@ impl App {
                 self.whole.insert(to);
             }
         }
-        (self.top, self.follow) = (old.top, false);
+        let row = row_of(self).zip(above);
+        let top = row.map_or(old.top, |(row, above)| row.saturating_sub(above));
+        (self.top, self.follow) = (top, false);
+        if self.previews.contains_key(&self.selected) {
+            self.outlining = old.outlining;
+            self.outline_list = std::mem::take(&mut old.outline_list);
+        }
         // A file that changed is read again, from about where the reader was.
         if !self.previews.contains_key(&self.selected)
             && self.nodes[self.selected].path == old.nodes[old.selected].path
@@ -382,6 +404,44 @@ impl App {
             self.go_to(number, Some(above));
         }
         marked.saturating_sub(self.marked())
+    }
+
+    /// Whether nobody is in the middle of something, so the files may change under them.
+    pub fn is_idle(&self) -> bool {
+        matches!(self.mode, Mode::Browse)
+    }
+
+    /// Show `fresh` instead, which was read because something changed and not because anybody asked.
+    pub fn update(&mut self, fresh: Self) {
+        let shown = |app: &Self| {
+            let file = app.current().map(|(_, file)| {
+                let base = file.base().map(str::to_owned);
+                (file.entry.clone(), file.gone, base)
+            });
+            (app.nodes[app.selected].path.clone(), file)
+        };
+        let before = shown(self);
+        let mut old = std::mem::replace(self, fresh);
+        // What went wrong before is over.
+        let message = old.message.take().filter(|_| !old.is_stale);
+        let lost = self.resume(old);
+        let after = shown(self);
+        self.unseen |= before != after;
+        self.message = if before.0 != after.0 {
+            let gone = visible_path(&before.0);
+            Some((AMBER, format!("{gone} is gone, so this is another file.")))
+        } else if lost > 0 {
+            let lost = count(lost, "file");
+            Some((AMBER, format!("{lost} changed and lost the mark.")))
+        } else {
+            message.or(self.message.take())
+        };
+    }
+
+    /// Say why the repository, which changed, could not be read again.
+    pub fn keep(&mut self, err: &anyhow::Error) {
+        self.is_stale = true;
+        self.message = Some((RED, format!("{err:#}")));
     }
 
     fn rows(&self) -> Vec<usize> {
@@ -403,6 +463,7 @@ impl App {
 
     fn select(&mut self, index: usize) {
         self.selected = index;
+        self.unseen = false;
         self.follow = true;
         self.outlining = false;
     }
@@ -482,7 +543,9 @@ impl App {
 
     /// The file a mark would apply to, or a message saying why there is none.
     fn markable(&mut self, kind: Kind) -> Option<usize> {
+        let unseen = std::mem::take(&mut self.unseen);
         let problem = match self.current() {
+            Some(_) if unseen => CHANGED,
             None => "Select a file. Folders cannot be marked, because their files would go unread.",
             Some((_, file)) if file.tier == Tier::Open => {
                 "This file is open, so nobody has to sign it. Press t to lock it."
@@ -494,7 +557,7 @@ impl App {
                 "Generated files are not signed. Review the dependencies they pin instead."
             }
             Some((_, file)) if self.is_uncommitted(file) => {
-                "Not committed yet, so there is nothing to sign. Commit or undo it, then press r."
+                "Not committed yet, so there is nothing to sign. Commit or undo it."
             }
             Some((_, file))
                 if matches!(file.state, State::Audited { .. })
@@ -518,7 +581,9 @@ impl App {
 
     /// Whether the selected file has an audit to withdraw, or a message saying why not.
     fn withdrawable(&mut self) -> Option<usize> {
+        let unseen = std::mem::take(&mut self.unseen);
         let problem = match self.current() {
+            Some(_) if unseen => CHANGED,
             None => "Select a file to withdraw its last audit.",
             Some((_, file)) if file.tier == Tier::Open => {
                 "This file is open, so nobody has to sign it. Press t to lock it."
@@ -1115,6 +1180,9 @@ impl App {
         if !self.uncommitted.is_empty() {
             let count = self.uncommitted.len();
             spans.push(format!("  ✎ {count} not committed").fg(AMBER));
+        }
+        if self.is_stale {
+            spans.push("  ! not up to date".fg(RED));
         }
         if let Some(behind) = &self.behind {
             spans.push(format!("  ↓ {behind}").fg(AMBER));
@@ -1720,23 +1788,53 @@ fn tree(files: &[File]) -> Vec<Node> {
 }
 
 /// Open the review of what is checked out, or of `rev`.
+/// How long a change that was noticed may wait to be shown.
+const TICK: Duration = Duration::from_millis(200);
+
+/// Everything a review shows. The second part is for a review of what is checked out.
+type Read = (Report, Option<Checkout>);
+
+fn read(repo: &Repo, rev: Option<&str>) -> Result<Read> {
+    let config = Config::parse(&audit::read(repo, CONFIG)?)?;
+    let report = audit::report(repo, &config, rev.unwrap_or("HEAD"))?;
+    let checkout = match rev {
+        Some(_) => None,
+        None => Some(repo.checkout()?),
+    };
+    Ok((report, checkout))
+}
+
 pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
-    let open = |repo: Repo| -> Result<App> {
-        let config = Config::parse(&audit::read(&repo, CONFIG)?)?;
-        let report = audit::report(&repo, &config, rev.unwrap_or("HEAD"))?;
-        let checkout = match rev {
-            Some(_) => None,
-            None => Some(repo.checkout()?),
-        };
-        let app = App::new(repo, report, rev.unwrap_or("HEAD"));
-        Ok(match checkout {
+    let root = repo.root.clone();
+    let show = |(report, checkout): Read| {
+        let app = App::new(Repo { root: root.clone() }, report, rev.unwrap_or("HEAD"));
+        match checkout {
             Some(checkout) => app.on(checkout),
             None => app,
-        })
+        }
     };
-    let root = repo.root.clone();
-    let reload = |app: &mut App| match open(Repo { root: root.clone() }) {
+    let open = || read(&Repo { root: root.clone() }, rev).map(show);
+    let mut app = open()?;
+    app.read_names();
+    let watch = {
+        let (one, two) = (root.clone(), root.clone());
+        let revs = [rev.map(str::to_owned), rev.map(str::to_owned)];
+        let [first, second] = revs;
+        Watch::start(
+            watch::PAUSE,
+            move || {
+                watch::look(
+                    &Repo { root: one.clone() },
+                    first.as_deref().unwrap_or("HEAD"),
+                )
+            },
+            move || read(&Repo { root: two.clone() }, second.as_deref()),
+        )?
+    };
+    let mut is_watching = true;
+    let reload = |app: &mut App| match open() {
         Ok(fresh) => {
+            watch.was_read();
             let old = std::mem::replace(app, fresh);
             match app.resume(old) {
                 0 => (GREEN, "Read the checkout again.".to_owned()),
@@ -1751,8 +1849,6 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
         // Go on with what was read before, marks included.
         Err(err) => (RED, format!("{err:#}")),
     };
-    let mut app = open(repo)?;
-    app.read_names();
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = execute!(std::io::stdout(), DisableMouseCapture);
@@ -1764,6 +1860,28 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
             break Err(err.into());
         }
         let flow = loop {
+            if app.is_idle()
+                && let Some(new) = watch.take()
+            {
+                match new {
+                    Ok(new) => app.update(show(new)),
+                    Err(err) => app.keep(&err),
+                }
+                break Ok(Flow::Stay);
+            }
+            if is_watching && watch.has_ended() {
+                is_watching = false;
+                // What it said when it broke is on the screen.
+                terminal = start();
+                let text = "This no longer notices changes. Press r to read the checkout again.";
+                app.message = Some((RED, text.to_owned()));
+                break Ok(Flow::Stay);
+            }
+            match event::poll(TICK) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => break Err(err),
+            }
             match event::read() {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => break Ok(app.key(key)),
                 // Every move of the mouse is an event too, and none of them changes the screen.
@@ -1807,8 +1925,9 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                 stop();
                 let signed = sign(&app, key.as_deref());
                 let message = match signed {
-                    Ok(count) => match open(Repo { root: root.clone() }) {
+                    Ok(count) => match open() {
                         Ok(fresh) => {
+                            watch.was_read();
                             let old = std::mem::replace(&mut app, fresh);
                             app.resume(old);
                             let files = if count == 1 { "file" } else { "files" };

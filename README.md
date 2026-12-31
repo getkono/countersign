@@ -44,8 +44,13 @@ it. Press `n` for the next file waiting, `enter` to open it, `a` once you have r
 sign everything you marked, and `?` for the rest. The mouse works too. Then commit `.countersign/`.
 
 What you sign is what `HEAD` has. A file with changes that are not committed is shown as it is on disk, and
-cannot be signed until you commit it and press `r`. The header warns when `HEAD` is behind the main
+cannot be signed until you commit it. The header warns when `HEAD` is behind the main
 branch, as far as your last fetch can tell. `--rev` reviews another revision.
+
+The review keeps itself up to date. It looks for changes about once a second, less often in a very large
+repository, and reads the checkout again once they are complete. Your place, your notes and the marks that still
+fit stay. A file that changed loses its mark, and the first `a` on one that changed while it was open only says
+so, so you cannot vouch for something that came in as you pressed the key.
 
 ### Reading a file
 
