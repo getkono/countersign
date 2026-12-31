@@ -52,7 +52,10 @@ enum Command {
     /// Show what changed in a file between two versions that records name
     ///
     /// By default from the last audited content to what `check` looks at now. `countersign log PATH`
-    /// lists the records. Exits 0 when both are the same, 1 when they differ, 2 when that is unknown.
+    /// lists the records. Name one by its ID or the start of it, also when it was deleted or altered
+    /// since. COMMIT:ID is the one that this commit brought, for when an altered one has the same ID.
+    ///
+    /// Exits 0 when both are the same, 1 when they differ, 2 when that is unknown.
     Diff {
         /// A file in the repository, or one that was there
         path: PathBuf,
@@ -169,13 +172,13 @@ fn diff(repo: &Repo, path: &Path, from: Option<&str>, to: Option<&str>) -> Resul
         if found.iter().any(|version| version.id == id) {
             found.retain(|version| version.id == id);
         }
-        let id = visible_path(id);
         match found[..] {
-            [] => bail!(
-                "no record {id} about {shown}; `countersign log {shown}` lists the ones there are"
-            ),
+            [] => side_from_history(repo, &path, id),
             [version] => Side::signed(repo, version.label(), version.pin.as_ref()),
-            _ => bail!("{id} is the start of more than one record about {shown}"),
+            _ => bail!(
+                "{} is the start of more than one record about {shown}",
+                visible_path(id)
+            ),
         }
     };
     let old = match from {
@@ -197,6 +200,34 @@ fn diff(repo: &Repo, path: &Path, from: Option<&str>, to: Option<&str>) -> Resul
         println!("{row}");
     }
     Ok(!old.differs(&new))
+}
+
+/// What the record `named`, an ID or COMMIT:ID, said about `path` when the checkout has no such record.
+fn side_from_history(repo: &Repo, path: &str, named: &str) -> Result<Side> {
+    let (name, shown) = (visible_path(named), visible_path(path));
+    let history = History::load(repo);
+    let history =
+        history.with_context(|| format!("no record {name} about {shown} in the checkout"))?;
+    let (commit, id) = match named.split_once(':') {
+        Some((commit, id)) => (Some(commit), id),
+        None => (None, named),
+    };
+    let mut found = history.versions(path, id, commit);
+    if found.iter().any(|version| version.id == id) {
+        found.retain(|version| version.id == id);
+    }
+    match &found[..] {
+        [] => {
+            bail!(
+                "no record {name} about {shown}; `countersign log {shown}` lists the ones there are"
+            )
+        }
+        [version] => Side::signed(repo, version.label.clone(), version.pin),
+        _ => bail!(
+            "{name} is more than one version of {shown} in the history; name the commit that brought \
+             the one you mean, as COMMIT:ID"
+        ),
+    }
 }
 
 /// Says whether the config has `path` in the tier `to` now.

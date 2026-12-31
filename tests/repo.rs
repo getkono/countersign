@@ -3606,6 +3606,66 @@ fn diff_compares_the_last_audit_with_now_and_any_two_records() {
 }
 
 #[test]
+fn diff_finds_records_that_are_gone_or_altered() {
+    let (repo, first, second) = audited_twice();
+    let from_first = "-fn one() { first() }\n+fn one() { second() }";
+    delete(&repo, &first);
+    for _ in 0..2 {
+        // Not committed at first, and then it is.
+        let (code, said) = repo.cli(&["diff", "a/one.rs", &first]);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains(from_first), "{said}");
+        let label = format!("by alice, record {first}, from the history");
+        assert!(said.contains(&label), "{said}");
+        repo.commit("tamper");
+    }
+
+    // Altered, and not valid any more.
+    let [record, sig] = record_files(&repo, &second);
+    let [good, good_sig] = [&record, &sig].map(|file| fs::read_to_string(file).unwrap());
+    fs::write(&record, format!("{good}# more\n")).unwrap();
+    repo.commit("alter");
+    let (code, said) = repo.cli(&["diff", "a/one.rs", &first, &second]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains(from_first), "{said}");
+
+    // Altered so that it is valid and names something else.
+    let brought = commit_of(&repo, "HEAD~3");
+    fs::write(&sig, good_sig).unwrap();
+    let content = countersign::git::sha256(b"fn one() { third() }\n");
+    repo.write("a/one.rs", "fn one() { third() }\n");
+    repo.commit("edit");
+    let blob = blob_of(&repo, "a/one.rs");
+    let changed = good.lines().map(|line| match line.split(" = ").next() {
+        Some("blob") => format!("blob = \"{blob}\"\n"),
+        Some("sha256") => format!("sha256 = \"{content}\"\n"),
+        _ => format!("{line}\n"),
+    });
+    repo.write_record("alice", &record, &changed.collect::<String>());
+    repo.commit("alter again");
+    assert_eq!(repo.cli(&["diff", "a/one.rs", &second]).0, 0);
+    let named = format!("{}:{second}", &brought[..9]);
+    let (code, said) = repo.cli(&["diff", "a/one.rs", &named]);
+    assert_eq!(code, 1, "{said}");
+    let from_second = "-fn one() { second() }\n+fn one() { third() }";
+    assert!(said.contains(from_second), "{said}");
+
+    // Without either, only the commit tells them apart.
+    delete(&repo, &second);
+    let (code, said) = repo.cli(&["diff", "a/one.rs", &second]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("as COMMIT:ID"), "{said}");
+    let (code, said) = repo.cli(&["diff", "a/one.rs", &named]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains(from_second), "{said}");
+}
+
+fn commit_of(repo: &Fixture, rev: &str) -> String {
+    let out = run(&repo.root(), "git", &["rev-parse", rev]).stdout;
+    String::from_utf8(out).unwrap().trim().to_owned()
+}
+
+#[test]
 fn diff_that_cannot_tell_exits_2() {
     let repo = Fixture::audited("sha1");
     for (args, why) in [

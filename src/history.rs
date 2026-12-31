@@ -69,6 +69,22 @@ struct Signed {
     about: Vec<(String, Option<Pin>)>,
 }
 
+impl Signed {
+    /// What was done, when and by whom, in words for the screen.
+    fn says(&self) -> String {
+        format!("{} {} by {}", self.kind, self.on, visible_line(&self.by))
+    }
+}
+
+/// A version of a file that a record in the history names.
+pub struct Named<'a> {
+    pub id: &'a str,
+    /// What it is, in words for the screen.
+    pub label: String,
+    /// What was there, or `None` when it was gone.
+    pub pin: Option<&'a Pin>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Repair {
     /// Nobody has put it right.
@@ -309,6 +325,38 @@ impl History {
                     *path == entry.path && makes_up(loss, signed.kind, was.as_ref(), now.as_ref())
                 })
             })
+    }
+
+    /// What records whose ID starts with `id` said about `path`, also when they are gone or altered now,
+    /// each with the ID. With a `commit`, or the start of one, only what that commit brought.
+    pub fn versions(&self, path: &str, id: &str, commit: Option<&str>) -> Vec<Named<'_>> {
+        let mut found: Vec<Named> = Vec::new();
+        for at in &self.commits {
+            let here = |start| at.id.as_ref().is_some_and(|id| id.starts_with(start));
+            if !commit.is_none_or(here) {
+                continue;
+            }
+            let events = at.events.iter().filter(|event| event.id.starts_with(id));
+            for event in events.filter(|event| commit.is_none() || !event.is_loss()) {
+                let Some(signed) = &event.signed else {
+                    continue;
+                };
+                for (_, pin) in signed.about.iter().filter(|(named, _)| named == path) {
+                    if !found
+                        .iter()
+                        .any(|had| had.id == event.id && had.pin == pin.as_ref())
+                    {
+                        let shown = visible_path(&event.id);
+                        found.push(Named {
+                            id: &event.id,
+                            label: format!("{}, record {shown}, from the history", signed.says()),
+                            pin: pin.as_ref(),
+                        });
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// Whether the history can be believed, in a sentence.
@@ -914,11 +962,7 @@ impl Event {
             version: None,
         };
         let id = visible_path(&self.id);
-        let who = |signed: &Signed| {
-            let by = visible_line(&signed.by);
-            format!("{} {} by {by}", signed.kind, signed.on)
-        };
-        let said = self.signed.as_ref().map(who).unwrap_or_default();
+        let said = self.signed.as_ref().map(Signed::says).unwrap_or_default();
         let (mut tone, text) = match &self.what {
             What::Changed(file) => (Tone::Muted, format!("changed {file}")),
             What::Removed(file) => (Tone::Muted, format!("removed {file}")),
