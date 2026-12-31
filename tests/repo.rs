@@ -1356,6 +1356,61 @@ fn two_changes_that_drop_each_others_key_are_an_error() {
 }
 
 #[test]
+fn changes_that_drop_each_others_keys_never_bring_back_the_list_before_them() {
+    let repo = Fixture::new("sha256");
+    let args = [
+        "-q", "-t", "ed25519", "-N", "", "-C", "carol", "-f", "carol",
+    ];
+    run(repo.dir.path(), "ssh-keygen", &args);
+    let all = ["alice", "bob", "carol"].map(|key| repo.signer(key));
+    let [alice, bob, carol] = &all;
+    repo.write(SIGNERS, &all.concat());
+    repo.sign_all("alice");
+    repo.commit("audit");
+    let before = blob_of(&repo, SIGNERS);
+    let later = |hours| Timestamp::now() + SignedDuration::from_hours(hours);
+    // Carol changes the list, and then alice drops bob.
+    let noted = all.concat() + "# noted\n";
+    sign_signers(&repo, "carol", &before, &noted, later(3));
+    let base = repo.repo().worktree_entry(SIGNERS).unwrap().unwrap().blob;
+    let dropped = format!("{alice}{carol}");
+    sign_signers(&repo, "alice", &base, &dropped, later(4));
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    let good = repo.records();
+    // Bob drops carol from the list before both.
+    for hours in [2, 5] {
+        let mine = format!("{alice}{bob}");
+        sign_signers(&repo, "bob", &before, &mine, later(hours));
+        repo.write(SIGNERS, &all.concat());
+        repo.write("a/one.rs", "fn one() { evil() }\n");
+        repo.commit("edit");
+        let entry = |entry: &countersign::git::Entry| entry.path == "a/one.rs";
+        let entry = repo.repo().entries("HEAD").unwrap().into_iter().find(entry);
+        let entry = entry.unwrap();
+        let pin = Pin {
+            path: entry.path,
+            mode: entry.mode,
+            blob: entry.blob,
+            sha256: Some(countersign::git::sha256(b"fn one() { evil() }\n")),
+            base: None,
+        };
+        let body = Body::new(Kind::Audit, None, vec![pin], Vec::new());
+        record::sign(&repo.repo(), &repo.key("bob"), &body, |_| true).unwrap();
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("remove the one you did not make"), "{said}");
+        log(&repo, 2, &["cannot tell who may sign"]);
+        for path in repo.records() {
+            if !good.contains(&path) {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        repo.write(SIGNERS, &dropped);
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+    }
+}
+
+#[test]
 fn signers_added_apart_keep_the_earlier_change() {
     let repo = shared();
     repo.commit("audit");

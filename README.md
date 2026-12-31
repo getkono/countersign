@@ -188,8 +188,9 @@ conflict.
 - `config.toml` and `signers` are always locked.
 - A change to `signers` counts only when signed by a key that was on the list before it. The first
   signature is trusted as it is. A date proves nothing here: when two changes start from the same list and
-  one drops the key that signed the other, the one that drops it wins. When each drops the other's key,
-  `check` cannot tell, and exits 2 until you remove the one you did not make.
+  one of them, or a change that follows it, drops the key that signed the other, that one wins. Otherwise the
+  earlier one does. When both sides drop a key that the other one rests on, `check` cannot tell, and exits 2
+  until you remove the one you did not make.
 - Removing a key drops every audit it signed, removals included. A file that only a dropped key recorded
   still counts as removed once it is gone. What a key saw stays true after it is dropped: a file it
   recorded ends any earlier removal, and a removal it recorded ends any earlier audit. A different

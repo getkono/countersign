@@ -1,6 +1,5 @@
 //! Decides what each file's state is. Commits are never consulted, only content.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
@@ -194,26 +193,13 @@ pub(crate) enum Followed<'a> {
 
 /// Follow the list of signers from its first signature on. `records` are oldest first.
 ///
-/// Each change must be signed by a key from the list before it. The first is trusted.
-///
-/// The date in a record is only what its signer says. So where two changes start from the same list,
-/// the earlier one counts only if the other, with all that follows from it, keeps the key that signed
-/// it. Otherwise a key that was dropped could still date a change from before that.
+/// Each change must be signed by a key from the list before it. The first is trusted. Where several
+/// start from the same list, `Changes::settle` says which one counts.
 pub(crate) fn follow<'a>(
     records: &[&'a Record],
     list: impl Fn(&Pin) -> Result<Signers>,
 ) -> Result<Followed<'a>> {
-    let known = RefCell::new(BTreeMap::new());
-    let list = |pin: &Pin| -> Result<Signers> {
-        let id = (pin.blob.clone(), pin.sha256.clone());
-        if let Some(signers) = known.borrow().get(&id) {
-            return Ok(Signers::clone(signers));
-        }
-        let signers = list(pin)?;
-        known.borrow_mut().insert(id, signers.clone());
-        Ok(signers)
-    };
-    let changes: Vec<(&Record, &Pin)> = records
+    let mut changes: Vec<(&Record, &Pin)> = records
         .iter()
         .filter(|record| record.body.kind == Kind::Audit)
         .flat_map(|record| record.body.files.iter().map(move |pin| (*record, pin)))
@@ -235,76 +221,134 @@ pub(crate) fn follow<'a>(
             )));
         }
     };
+    let first = changes.remove(first);
+    changes.insert(0, first);
 
-    let mut lost = BTreeSet::new();
-    loop {
-        let mut steps = vec![first];
-        let mut signers = list(changes[first].1)?;
-        for (index, (record, pin)) in changes.iter().enumerate() {
-            let from = changes[steps[steps.len() - 1]].1;
-            if !lost.contains(&index)
-                && pin.base.as_ref() == Some(&from.blob)
-                && signers.contains_key(&record.key)
-            {
-                steps.push(index);
-                signers = list(pin)?;
-            }
+    let changes = Changes::new(changes, list)?;
+    Ok(match changes.settle() {
+        Ok(steps) => {
+            let last = steps.last().and_then(|step| changes.lists[*step].clone());
+            let steps = steps.into_iter().map(|step| changes.all[step]).collect();
+            Followed::Changes(steps, last.unwrap_or_default())
         }
-        let mut dropped = None;
-        for pair in steps.windows(2) {
-            let key = &changes[pair[1]].0.key;
-            if let Some(rival) = rival(&changes, &steps, pair[0], key, &list)? {
-                dropped = Some((pair[1], rival));
-                break;
-            }
+        Err((one, other)) => {
+            let id = |index: usize| visible_path(&changes.all[index].0.id);
+            Followed::Unclear(format!(
+                "{SIGNERS} was changed in two ways, and the records {} and {} do not settle which one \
+                 counts; remove the one you did not make",
+                id(one),
+                id(other)
+            ))
         }
-        match dropped {
-            None => {
-                let steps = steps.into_iter().map(|index| changes[index]).collect();
-                return Ok(Followed::Changes(steps, signers));
-            }
-            Some((step, rival)) if lost.contains(&rival) => {
-                let id = |index: usize| visible_path(&changes[index].0.id);
-                return Ok(Followed::Unclear(format!(
-                    "{SIGNERS} was changed in two ways that drop each other's key, in the records {} \
-                     and {}; remove the one you did not make",
-                    id(step),
-                    id(rival)
-                )));
-            }
-            Some((step, _)) => {
-                lost.insert(step);
-            }
-        }
-    }
+    })
 }
 
-/// A change that is none of `steps` and drops `key`, by itself or after others like it, starting from
-/// the list that the step `from` approved.
-fn rival(
-    changes: &[(&Record, &Pin)],
-    steps: &[usize],
-    from: usize,
-    key: &str,
-    list: &impl Fn(&Pin) -> Result<Signers>,
-) -> Result<Option<usize>> {
-    let mut seen: BTreeSet<usize> = steps.iter().copied().collect();
-    let mut open = vec![from];
-    while let Some(from) = open.pop() {
-        let signers = list(changes[from].1)?;
-        for (index, (record, pin)) in changes.iter().enumerate() {
-            if pin.base.as_ref() == Some(&changes[from].1.blob)
-                && signers.contains_key(&record.key)
-                && seen.insert(index)
-            {
-                if !list(pin)?.contains_key(key) {
-                    return Ok(Some(index));
+/// Every change of the list of signers, the first signature and then the oldest first.
+struct Changes<'a> {
+    all: Vec<(&'a Record, &'a Pin)>,
+    /// The list that each of them approved, if a key from a list before it signed it.
+    lists: Vec<Option<Signers>>,
+}
+
+impl<'a> Changes<'a> {
+    fn new(
+        all: Vec<(&'a Record, &'a Pin)>,
+        list: impl Fn(&Pin) -> Result<Signers>,
+    ) -> Result<Self> {
+        let lists = vec![Some(list(all[0].1)?)];
+        let mut new = Self { all, lists };
+        for index in 1..new.all.len() {
+            let follows = (0..index).any(|from| new.follows(index, from));
+            let approved = follows.then(|| list(new.all[index].1)).transpose()?;
+            new.lists.push(approved);
+        }
+        Ok(new)
+    }
+
+    fn key(&self, change: usize) -> &'a str {
+        &self.all[change].0.key
+    }
+
+    fn has(&self, change: usize, key: &str) -> bool {
+        let list = self.lists[change].as_ref();
+        list.is_some_and(|list| list.contains_key(key))
+    }
+
+    /// Whether `change` starts from the list that `from` approved, signed by a key on it.
+    fn follows(&self, change: usize, from: usize) -> bool {
+        from < change
+            && self.all[change].1.base.as_ref() == Some(&self.all[from].1.blob)
+            && self.has(from, self.key(change))
+    }
+
+    /// The changes that count, from the first to the last, or two that nothing settles.
+    fn settle(&self) -> std::result::Result<Vec<usize>, (usize, usize)> {
+        // What counts after each change, if that one does. Whatever follows a change is after it.
+        let mut after: Vec<std::result::Result<Vec<usize>, (usize, usize)>> =
+            vec![Ok(Vec::new()); self.all.len()];
+        for from in (0..self.all.len()).rev() {
+            let next = (from + 1..self.all.len()).filter(|change| self.follows(*change, from));
+            let next: Vec<usize> = next.collect();
+            let mut unsettled = None;
+            for change in &next {
+                let line = after[*change].as_deref().unwrap_or_default();
+                let line = [&[*change], line].concat();
+                let others = next.iter().filter(|other| *other != change);
+                match others
+                    .map(|other| self.holds(&line, *other))
+                    .find_map(Result::err)
+                {
+                    None => {
+                        after[from] = after[*change].clone().map(|_| line);
+                        unsettled = None;
+                        break;
+                    }
+                    Some(against) => unsettled = unsettled.or(Some((*change, against))),
                 }
-                open.push(index);
+            }
+            if let Some(pair) = unsettled {
+                after[from] = Err(pair);
             }
         }
+        let line = after.swap_remove(0)?;
+        Ok([&[0], &line[..]].concat())
     }
-    Ok(None)
+
+    /// Whether `line`, a change and those that count after it, holds against `other`, which starts from
+    /// the same list as its first. If not, this is a change that speaks against it.
+    ///
+    /// The date in a record is only what its signer says, so a key that was dropped can still date a
+    /// change from before that. The earlier change therefore counts only when nothing that follows from
+    /// the other one drops the key that signed it. The later one counts only when it, or what follows,
+    /// drops the key that signed the earlier one, and nobody there drops a key that led to that.
+    fn holds(&self, line: &[usize], other: usize) -> std::result::Result<(), usize> {
+        // The same list is back later in this line, and `other` was held against what follows there.
+        if line.iter().any(|change| self.follows(other, *change)) {
+            return Ok(());
+        }
+        let led = if line[0] < other {
+            1
+        } else {
+            let key = self.key(other);
+            let drops = line.iter().position(|change| !self.has(*change, key));
+            drops.ok_or(other)? + 1
+        };
+        let against = |change: &usize| self.dropping(self.key(*change), other, line);
+        line[..led].iter().find_map(against).map_or(Ok(()), Err)
+    }
+
+    /// The change that drops `key`, of `from` and all that follows it but is not in `line`.
+    fn dropping(&self, key: &str, from: usize, line: &[usize]) -> Option<usize> {
+        let (mut open, mut seen) = (vec![from], BTreeSet::from([from]));
+        while let Some(at) = open.pop() {
+            if !self.has(at, key) {
+                return Some(at);
+            }
+            let next = (at + 1..self.all.len()).filter(|change| self.follows(*change, at));
+            open.extend(next.filter(|change| !line.contains(change) && seen.insert(*change)));
+        }
+        None
+    }
 }
 
 /// The list of signers that `pin` names, as this clone has it.
@@ -827,4 +871,110 @@ pub fn touched(repo: &Repo, config: &Config) -> Result<Vec<String>> {
 
 pub fn read(repo: &Repo, path: &str) -> Result<String> {
     std::fs::read_to_string(repo.root.join(path)).with_context(|| format!("could not read {path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Always the same numbers, so that a failure can be looked at again.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % end as u64) as usize
+        }
+    }
+
+    /// The signers in a blob, whose ID is their keys, a letter each, and a digit.
+    fn keys(blob: &str) -> Signers {
+        let keys = blob.chars().filter(char::is_ascii_alphabetic);
+        keys.map(|key| (key.to_string(), String::new())).collect()
+    }
+
+    fn change(key: &str, base: Option<&str>, to: &str, second: i64) -> Record {
+        let pin = Pin {
+            path: SIGNERS.to_owned(),
+            mode: "100644".to_owned(),
+            blob: to.to_owned(),
+            sha256: Some(to.to_owned()),
+            base: base.map(str::to_owned),
+        };
+        let mut body = Body::new(Kind::Audit, None, vec![pin], Vec::new());
+        body.created = jiff::Timestamp::from_second(second).unwrap();
+        Record {
+            id: format!("{second}-{key}-{to}"),
+            key: key.to_owned(),
+            body,
+        }
+    }
+
+    /// The last list that counts, or `None` when nothing settles that.
+    fn settled(records: &[Record]) -> Option<String> {
+        let mut records: Vec<&Record> = records.iter().collect();
+        records.sort_by_cached_key(|record| record::order(record));
+        match follow(&records, |pin| Ok(keys(&pin.blob))).unwrap() {
+            Followed::Changes(steps, _) => Some(steps[steps.len() - 1].1.blob.clone()),
+            Followed::Unclear(_) => None,
+            Followed::Nothing => panic!("there is a first signature"),
+        }
+    }
+
+    #[test]
+    fn a_key_off_the_list_never_changes_who_may_sign() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let some_list = |random: &mut Random| {
+            let mut keys: String = "abcd".chars().filter(|_| random.below(3) > 0).collect();
+            if keys.is_empty() {
+                keys.push('a');
+            }
+            keys + ["0", "1"][random.below(2)]
+        };
+        let (mut kept, mut unclear) = (0, 0);
+        for _ in 0..20_000 {
+            // Changes in good faith, some of them made apart.
+            let mut records = vec![change("a", None, "abcd0", 100)];
+            for step in 1..=1 + random.below(4) {
+                let from = records[random.below(records.len())].body.files[0]
+                    .blob
+                    .clone();
+                let key = from[..random.below(from.len() - 1) + 1].chars().last();
+                let to = some_list(&mut random);
+                let second = 100 + 100 * step as i64;
+                records.push(change(&key.unwrap().to_string(), Some(&from), &to, second));
+            }
+            let Some(before) = settled(&records) else {
+                continue;
+            };
+            // Then whoever is not on the list signs anything, with any date.
+            let off: Vec<&str> = ["a", "b", "c", "d"]
+                .into_iter()
+                .filter(|key| !before.contains(key))
+                .collect();
+            if off.is_empty() {
+                continue;
+            }
+            for _ in 0..=random.below(3) {
+                let key = off[random.below(off.len())];
+                let from = records[random.below(records.len())].body.files[0]
+                    .blob
+                    .clone();
+                let to = some_list(&mut random);
+                let second = 50 + random.below(700) as i64;
+                records.push(change(key, Some(&from), &to, second));
+            }
+            match settled(&records) {
+                Some(after) => {
+                    let ids: Vec<&String> = records.iter().map(|record| &record.id).collect();
+                    assert_eq!(keys(&after), keys(&before), "{ids:?}");
+                    kept += 1;
+                }
+                None => unclear += 1,
+            }
+        }
+        assert!(kept > 1000 && unclear > 100, "{kept} {unclear}");
+    }
 }
