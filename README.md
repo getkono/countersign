@@ -68,6 +68,26 @@ and a name from a dependency has no definition here.
 Notes are for the small fixes you come across. They stay in your clone, under `.git/countersign/`, and are
 never signed. `M` lists them, and `countersign notes` prints them for an agent to work through.
 
+### Choosing what is reviewed
+
+Every file is in one of four tiers: `locked`, `warn`, `generated` or `outside` every scope. In the tree, press
+`t` on a file or folder and choose one, or say it on the command line:
+
+```sh
+countersign tier crates/core locked   # asks first; --yes does not
+```
+
+Either way you see the exact edit of `config.toml` and every file that changes tier before anything is
+written, and nothing is signed for you: the new config needs an audit like any other change to it. The arrows
+pass over files that nobody reviews. Press `.` to make them stop there too.
+
+- The edit adds or takes out a pattern for exactly that file or folder. Your other patterns, comments and
+  layout stay. When one of your patterns stands in the way, nothing is written and you are told which one it is.
+- In a folder, files that a narrower pattern is about keep their tier, and are listed. Locking
+  `crates/core` leaves its `Cargo.toml` under `**/Cargo.toml` in `warn`.
+- A path that no scope lists goes into the scope named like its folder, which is made when there is none. A
+  file at the top of the repository goes into the scope `root`. Renaming or removing scopes, and changing `base`, is done by hand.
+
 ### When you cannot sign
 
 No time to audit something that must ship? Press `w` to **waive** it: you sign that this exact version may

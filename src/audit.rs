@@ -77,6 +77,9 @@ pub struct Report {
     pub commit: String,
     /// Every file in the revision, and every one gone from it without an audit of the removal.
     pub files: Vec<File>,
+    /// Paths gone like those in `files`, but in a tier that nobody reviews. In another tier they would
+    /// wait for a review.
+    pub gone_unreviewed: Vec<String>,
     /// Reasons to block that belong to no file.
     pub problems: Vec<String>,
     /// Records that do not count, because their key may not sign or they lack a SHA-256.
@@ -92,6 +95,13 @@ pub struct Report {
 impl Report {
     pub fn blocked(&self) -> bool {
         !self.problems.is_empty() || self.files.iter().any(File::blocks)
+    }
+
+    /// Every path this knows of, each with whether it is gone.
+    pub fn paths(&self) -> impl Iterator<Item = (&str, bool)> {
+        let files = self.files.iter();
+        let files = files.map(|file| (file.entry.path.as_str(), file.gone));
+        files.chain(self.gone_unreviewed.iter().map(|path| (&**path, true)))
     }
 
     /// A record of `kind` about `files`, whether they are there or gone.
@@ -297,11 +307,12 @@ fn judge(
     }
 
     let paths: BTreeSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
-    let gone: Vec<File> = history
+    let (gone, gone_unreviewed): (Vec<File>, Vec<File>) = history
         .iter()
         .filter(|(path, _)| !paths.contains(*path) && !path.starts_with(".countersign/"))
         .filter_map(|(path, known)| gone(known, config.tier(path), &trust))
-        .collect();
+        .partition(|file| file.tier.reviewed());
+    let gone_unreviewed = gone_unreviewed.into_iter().map(|file| file.entry.path);
 
     // What a broken record names cannot be believed, so a removed file may be hidden in it.
     let mut problems = broken.clone();
@@ -392,6 +403,7 @@ fn judge(
     Ok(Report {
         commit,
         files,
+        gone_unreviewed: gone_unreviewed.collect(),
         problems,
         refused,
         signers: trust.signers,
@@ -541,13 +553,13 @@ fn last_there<'a>(all: &[Said<'a>]) -> Option<&'a Pin> {
     last(&all[removed.map_or(0, |index| index + 1)..]).or_else(|| last(all))
 }
 
-/// A path with no file where something was once recorded, or `None` when nobody has to know about
-/// it any more.
+/// A path with no file where something was once recorded, or `None` when a person audited that it is
+/// gone.
 fn gone(known: &Known, tier: Tier, trust: &Trust) -> Option<File> {
     let all = &known.said[..];
     let pin = last_there(all)?;
     let state = state(None, standing(all, true), all, trust, &Digests::new());
-    if !tier.reviewed() || matches!(state, State::Audited { .. }) {
+    if matches!(state, State::Audited { .. }) {
         return None;
     }
     Some(File {

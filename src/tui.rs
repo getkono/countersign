@@ -34,9 +34,11 @@ mod editor;
 mod names;
 mod note;
 mod outline;
+mod tier;
 
 use names::{Left, Names, Pick};
 use note::Draft;
+use tier::{Choice, Confirm};
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
 pub const GREEN: Color = Color::Rgb(166, 209, 137);
@@ -58,6 +60,8 @@ const KEYS: &str = "\
 n N            next, previous file to review
 g G            first, last
 E C            open, close all folders
+.              choose any file, or pass over them again
+t              change the tier of a file or folder
 r              read the checkout again
 e              edit the file, then read it again
 M              all notes
@@ -86,6 +90,7 @@ ctrl-o         back to before the jump
 o              the outline: choose, enter to go there
 m              write a note on this line
 e              open your editor at this line
+t              change the tier of this file
 V              the version, and how it was built
 ← h  esc       back to the files";
 
@@ -157,6 +162,10 @@ enum Mode {
     /// Places to go to.
     Pick(Pick),
     Note(Draft),
+    /// Which tier the selected file or folder gets.
+    Tier(Choice),
+    /// Whether to write the edit that does it.
+    Confirm(Confirm),
     Leave,
 }
 
@@ -167,6 +176,8 @@ pub enum Flow {
     Sign,
     /// Read the repository again.
     Reload,
+    /// The config was edited. Read the repository again, and say so.
+    Configured,
     /// Open the selected file in an editor, then read the repository again.
     Edit,
 }
@@ -207,6 +218,8 @@ pub struct App {
     outline_list: List,
     /// Whether the tree has to show the selected row. The wheel may leave it behind.
     follow: bool,
+    /// Whether the arrows also stop at what nobody reviews.
+    every: bool,
     mode: Mode,
     message: Option<(Color, String)>,
     /// Where things were drawn last, for the mouse.
@@ -249,6 +262,7 @@ impl App {
             outlining: false,
             outline_list: List::default(),
             follow: true,
+            every: false,
             mode: Mode::Browse,
             message: None,
             tree_area: Rect::default(),
@@ -286,7 +300,7 @@ impl App {
     pub fn resume(&mut self, mut old: Self) -> usize {
         let marked = old.marked();
         let place = old.place();
-        self.folded = old.folded;
+        (self.folded, self.every) = (old.folded, old.every);
         self.left = std::mem::take(&mut old.left);
         self.keep_names(&mut old);
         let nodes = self.nodes.iter().enumerate();
@@ -309,6 +323,8 @@ impl App {
                 && was.entry.mode == is.entry.mode
                 && was.gone == is.gone
                 && was.base() == is.base()
+                // A generated file is described and not shown.
+                && (was.tier == Tier::Generated) == (is.tier == Tier::Generated)
                 && !old.is_uncommitted(was)
                 && !self.is_uncommitted(is);
             // What is signed has another state now, and what it withdrew is no longer audited.
@@ -319,6 +335,7 @@ impl App {
                 self.marks.insert(to_file, mark);
             }
             if was.audited == is.audited
+                && is.tier.reviewed()
                 && let Some(reason) = old.withdrawals.remove(&from_file)
             {
                 self.withdrawals.insert(to_file, reason);
@@ -365,10 +382,10 @@ impl App {
         self.outlining = false;
     }
 
-    /// Move past the rows nobody has to review.
+    /// Move past the rows nobody has to review, unless `every` one counts.
     fn step(&mut self, by: isize) {
         let mut rows = self.rows();
-        rows.retain(|row| self.nodes[*row].reviewed || *row == self.selected);
+        rows.retain(|row| self.every || self.nodes[*row].reviewed || *row == self.selected);
         let at = rows
             .iter()
             .position(|row| *row == self.selected)
@@ -509,6 +526,11 @@ impl App {
                 self.note_key(draft, key.code, ctrl);
                 return Flow::Stay;
             }
+            Mode::Tier(choice) => {
+                self.tier_key(choice, key.code);
+                return Flow::Stay;
+            }
+            Mode::Confirm(confirm) => return self.confirm_key(confirm, key.code),
             Mode::Leave => {
                 return if key.code == KeyCode::Char('y') {
                     Flow::Quit
@@ -631,6 +653,16 @@ impl App {
                 self.message = Some((AMBER, text));
             }
             KeyCode::Char('s') => return Flow::Sign,
+            KeyCode::Char('t') => self.choose_tier(),
+            KeyCode::Char('.') => {
+                self.every = !self.every;
+                let text = if self.every {
+                    "The arrows stop at every file and folder now."
+                } else {
+                    "The arrows pass over what is not reviewed."
+                };
+                self.message = Some((MUTED, text.to_owned()));
+            }
             KeyCode::Char('r') => return Flow::Reload,
             KeyCode::Char('e') if self.editing().is_some() => return Flow::Edit,
             _ => {}
@@ -788,6 +820,18 @@ impl App {
         }
         match &mut self.mode {
             Mode::Browse | Mode::Pick(_) => {}
+            Mode::Tier(choice) => {
+                let picked = (by == 0).then(|| choice.at(at)).flatten();
+                if let Some(to) = picked {
+                    self.mode = Mode::Browse;
+                    self.confirm_tier(to);
+                }
+                return Flow::Stay;
+            }
+            Mode::Confirm(confirm) => {
+                confirm.scroll(by);
+                return Flow::Stay;
+            }
             Mode::Help(top) if by != 0 => {
                 *top = top.saturating_add_signed(by as i16);
                 return Flow::Stay;
@@ -900,6 +944,8 @@ impl App {
             Mode::Reason(kind, reason) => draw_reason(frame, *kind, reason),
             Mode::Pick(_) => self.draw_pick(frame),
             Mode::Note(draft) => Self::draw_note(frame, draft),
+            Mode::Tier(_) => self.draw_tiers(frame),
+            Mode::Confirm(_) => self.draw_confirm(frame),
             Mode::Browse | Mode::Leave => {}
         }
     }
@@ -1215,6 +1261,14 @@ impl App {
                 frame.render_widget(" enter to go there, esc to stay".fg(MUTED), area);
                 return;
             }
+            Mode::Tier(_) => {
+                frame.render_widget(" enter to choose, esc to cancel".fg(MUTED), area);
+                return;
+            }
+            Mode::Confirm(_) => {
+                frame.render_widget(" y to write it, esc to cancel".fg(MUTED), area);
+                return;
+            }
             Mode::Leave => return,
             Mode::Browse | Mode::Help(_) | Mode::Version => {}
         }
@@ -1286,6 +1340,8 @@ impl App {
             let does = format!("sign {} marked", self.marked());
             button(KeyCode::Char('s'), "s", &does, GREEN);
         }
+        // Last, because it is the one to miss least on a narrow screen.
+        button(KeyCode::Char('t'), "t", "tier", MUTED);
         self.buttons = buttons;
         frame.render_widget(Line::from(spans), area);
     }
@@ -1542,6 +1598,11 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
             Flow::Stay => {}
             Flow::Quit => break Ok(()),
             Flow::Reload => app.message = Some(reload(&mut app)),
+            Flow::Configured => {
+                let (color, read) = reload(&mut app);
+                let text = format!("Wrote {CONFIG}. Review and sign it before a release. {read}");
+                app.message = Some((color, text));
+            }
             Flow::Edit => {
                 let Some((file, line)) = app.editing() else {
                     continue;
