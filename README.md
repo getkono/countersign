@@ -35,8 +35,9 @@ countersign check                                          # the release gate
 ```
 
 `init` writes a config that lists the lock files it finds under `generated` and the dependency manifests
-under `warn`, for the common package managers. Look the lists over before you sign them: neither kind blocks a
-release. A config you already have is left alone.
+under `warn`, for the common package managers. A manifest that is itself a program, like `Gemfile` or
+`setup.py`, is left out. Look the lists over before you sign them: neither kind blocks a release. A config you
+already have is left alone.
 
 `countersign` opens the files of your checkout in a tree, with what changed since your last audit beside
 it. Press `n` for the next file waiting, `enter` to open it, `a` once you have read it, `s` to

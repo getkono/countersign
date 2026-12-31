@@ -13,23 +13,19 @@ pub const CONFIG: &str = ".countersign/config.toml";
 pub const SIGNERS: &str = ".countersign/signers";
 pub const RECORDS: &str = ".countersign/records";
 
-/// Names of files in which people declare dependencies. A build script or a name with other common
-/// uses is left out: what is not listed here stays locked inside a scope.
+/// Names of data files in which people declare dependencies. One written in a programming language,
+/// like `setup.py` or `Gemfile`, is code its tool runs, so it is left out, as is a name with other
+/// common uses: what is not listed here stays locked inside a scope.
 const MANIFESTS: &[&str] = &[
     "Cargo.toml",
     "Chart.yaml",
-    "Gemfile",
-    "MODULE.bazel",
-    "Package.swift",
     "Pipfile",
-    "Podfile",
     "build.zig.zon",
     "composer.json",
     "deno.json",
     "deno.jsonc",
     "go.mod",
     "go.work",
-    "mix.exs",
     "package.json",
     "pnpm-workspace.yaml",
     "pom.xml",
@@ -296,6 +292,20 @@ mod tests {
         assert_eq!(config.tier("web/package.json"), Tier::Warn);
         assert_eq!(config.tier("other/pnpm-lock.yaml"), Tier::Generated);
         assert_eq!(config.tier("web/index.js"), Tier::Outside);
+    }
+
+    #[test]
+    fn manifests_that_are_programs_are_not_listed() {
+        let programs = [
+            "Gemfile",
+            "MODULE.bazel",
+            "Package.swift",
+            "Podfile",
+            "build.gradle",
+            "mix.exs",
+            "setup.py",
+        ];
+        assert_eq!(starter(&programs.map(str::to_owned)), starter(&[]));
     }
 
     #[test]
