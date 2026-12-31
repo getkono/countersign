@@ -85,8 +85,8 @@ pass over files that nobody reviews. Press `.` to make them stop there too.
   layout stay. When one of your patterns stands in the way, nothing is written and you are told which one it is.
 - In a folder, files that a narrower pattern is about keep their tier, and are listed. Locking
   `crates/core` leaves its `Cargo.toml` under `**/Cargo.toml` in `warn`.
-- A path that no scope lists goes into the scope named like its folder, which is made when there is none.
-  Renaming or removing scopes, and changing `base`, is done by hand.
+- A path that no scope lists goes into the scope named like its folder, which is made when there is none. A
+  file at the top of the repository goes into the scope `root`. Renaming or removing scopes, and changing `base`, is done by hand.
 
 ### When you cannot sign
 

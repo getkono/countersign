@@ -671,7 +671,8 @@ impl Edit {
     }
 }
 
-/// The scope a path goes to when none lists it: the one named like its folder.
+/// The scope a path goes to when none lists it: the one named like its folder, or `root` for a file
+/// that is in none.
 fn scope_name(path: &str) -> &str {
     let folder = match path.strip_suffix('/') {
         Some(folder) => folder,
