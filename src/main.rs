@@ -111,9 +111,7 @@ fn config_text(repo: &Repo) -> Result<String> {
 fn set_tier(repo: &Repo, path: &Path, to: Tier, yes: bool) -> Result<bool> {
     let text = config_text(repo)?;
     let report = audit::report(repo, &Config::parse(&text)?, "HEAD")?;
-    let reported = report.files.iter();
-    let reported = reported.map(|file| (file.entry.path.as_str(), file.gone));
-    let paths = Paths::new(repo, reported)?;
+    let paths = Paths::new(repo, report.paths())?;
     let path = in_repo(repo, path)?;
     let Some(found) = paths.find(&path) else {
         bail!(

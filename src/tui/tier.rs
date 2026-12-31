@@ -73,9 +73,7 @@ impl App {
     /// Show the edit that puts the selected file or folder in a tier, or say why there is none.
     pub(super) fn confirm_tier(&mut self, to: Tier) {
         let path = &self.nodes[self.selected].path;
-        let files = self.report.files.iter();
-        let files = files.map(|file| (file.entry.path.as_str(), file.gone));
-        let change = Paths::new(&self.repo, files)
+        let change = Paths::new(&self.repo, self.report.paths())
             .and_then(|paths| plan(&audit::read(&self.repo, CONFIG)?, &paths, path, to));
         match change {
             Ok(change) => {

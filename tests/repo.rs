@@ -3216,6 +3216,30 @@ fn taking_a_removed_file_out_of_its_tier_says_so() {
 }
 
 #[test]
+fn a_removed_file_that_nobody_reviewed_is_shown_when_it_is_locked_again() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/two.rs", "");
+    let (code, said) = tier(&repo, ".", &["a", "generated", "--yes"], "");
+    assert_eq!(code, 0, "{said}");
+    fs::remove_file(repo.root().join("a/one.rs")).unwrap();
+    repo.commit("remove");
+    // Nobody reviews it, so the report does not list it.
+    assert!(repo.report().files.iter().all(|file| !file.gone));
+
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+    // From `b/`, the last, to `a/`.
+    press(&mut app, ".Gktl");
+    let said = screen(&mut app);
+    assert!(said.contains("a/one.rs  generated -> locked"), "{said}");
+
+    let (code, said) = tier(&repo, ".", &["a", "locked", "--yes"], "");
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("  a/one.rs  generated -> locked"), "{said}");
+    assert!(repo.waiting().contains(&"a/one.rs".to_owned()));
+}
+
+#[test]
 fn a_removed_file_gets_no_scope_of_its_own() {
     let repo = Fixture::new("sha256");
     let config = SCOPE.replace("a/Cargo.toml", "b/other.rs");
