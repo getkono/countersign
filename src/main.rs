@@ -4,10 +4,12 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use countersign::audit::{self, Report, State, read};
+use countersign::audit::{self, Report, State, Version, read};
 use countersign::config::{CONFIG, Config, Paths, SIGNERS, Tier, plan, starter};
 use countersign::git::Repo;
-use countersign::preview::{visible_line, visible_path};
+use countersign::history::History;
+use countersign::preview::{Side, difference, visible_line, visible_path};
+use countersign::record::Kind;
 use countersign::{notes, record, tui, version};
 
 /// Signed human audits of source files. With no command, opens the review.
@@ -38,6 +40,30 @@ enum Command {
     Notice,
     /// Print the notes written on lines in the review, each with its place, for an agent to work through
     Notes,
+    /// Show who audited what, and when, as a graph of the commits that changed `.countersign/`
+    ///
+    /// Whatever is wrong with the records is always shown: one that was altered or deleted, that has no
+    /// valid signature, or whose key might not sign. Exits 0 when nothing is or all of it is repaired, 1
+    /// when not, 2 when that is unknown.
+    Log {
+        /// Only show records that name this file, or one in this folder
+        path: Option<PathBuf>,
+    },
+    /// Show what changed in a file between two versions that records name
+    ///
+    /// By default from the last audited content to what `check` looks at now. `countersign log PATH`
+    /// lists the records. Name one by its ID or the start of it, also when it was deleted or altered
+    /// since. COMMIT:ID is the one that this commit brought, for when an altered one has the same ID.
+    ///
+    /// Exits 0 when both are the same, 1 when they differ, 2 when that is unknown.
+    Diff {
+        /// A file in the repository, or one that was there
+        path: PathBuf,
+        /// Start from what this record names, instead of the last audited content
+        from: Option<String>,
+        /// Compare with what this record names, instead of what is there now
+        to: Option<String>,
+    },
     /// Change what the config says about a file or folder, after showing the edit and what comes of it
     ///
     /// Exits 0 when the config says so in the end, 1 when you decline, 2 when it cannot be done.
@@ -91,6 +117,10 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Some(Command::Notice) => notice(&repo).map(|()| true),
         Some(Command::Notes) => notes::print(&repo).map(|()| true),
+        Some(Command::Log { path }) => log(&repo, path.as_deref()),
+        Some(Command::Diff { path, from, to }) => {
+            diff(&repo, &path, from.as_deref(), to.as_deref())
+        }
         Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier, yes),
         Some(Command::Init { key, user }) => init(&repo, &key, &user).map(|()| true),
     }
@@ -107,12 +137,108 @@ fn config_text(repo: &Repo) -> Result<String> {
     read(repo, CONFIG)
 }
 
+/// Says whether nothing is wrong with the records, or no longer.
+fn log(repo: &Repo, path: Option<&Path>) -> Result<bool> {
+    let path = path.map_or_else(|| Ok(String::new()), |path| in_repo(repo, path))?;
+    let history = History::load(repo)?;
+    let rows = history.rows(&path);
+    for row in &rows {
+        println!("{}", format!("{} {}", row.lanes, row.text).trim_end());
+    }
+    if !rows.iter().any(|row| row.version.is_some()) {
+        let about = match path.as_str() {
+            "" => "anything".to_owned(),
+            path => visible_path(path),
+        };
+        println!("No record is about {about}.");
+    }
+    if history.unclear.is_some() {
+        bail!("{}", history.verdict());
+    }
+    println!("countersign: {}", history.verdict());
+    Ok(history.open() == 0)
+}
+
+/// Says whether both versions are the same.
+fn diff(repo: &Repo, path: &Path, from: Option<&str>, to: Option<&str>) -> Result<bool> {
+    let path = in_repo(repo, path)?;
+    let shown = visible_path(&path);
+    let versions = audit::versions(repo, &path)?;
+    let named = |id: &str| -> Result<Side> {
+        let mut found: Vec<&Version> = versions
+            .iter()
+            .filter(|version| version.id.starts_with(id))
+            .collect();
+        if found.iter().any(|version| version.id == id) {
+            found.retain(|version| version.id == id);
+        }
+        match found[..] {
+            [] => side_from_history(repo, &path, id),
+            [version] => Side::signed(repo, version.label(), version.pin.as_ref()),
+            _ => bail!(
+                "{} is the start of more than one record about {shown}",
+                visible_path(id)
+            ),
+        }
+    };
+    let old = match from {
+        Some(id) => named(id)?,
+        None => {
+            let audits = |version: &&Version| version.counts && version.kind == Kind::Audit;
+            let mut contents = versions.iter().rev().filter(audits);
+            let Some(last) = contents.find(|version| version.pin.is_some()) else {
+                bail!("no audit of {shown} counts, so there is nothing to compare with");
+            };
+            Side::signed(repo, last.label(), last.pin.as_ref())?
+        }
+    };
+    let new = match to {
+        Some(id) => named(id)?,
+        None => Side::now(repo, &repo.commit("HEAD")?, &path)?,
+    };
+    for row in difference(&path, &old, &new) {
+        println!("{row}");
+    }
+    Ok(!old.differs(&new))
+}
+
+/// What the record `named`, an ID or COMMIT:ID, said about `path` when the checkout has no such record.
+fn side_from_history(repo: &Repo, path: &str, named: &str) -> Result<Side> {
+    let (name, shown) = (visible_path(named), visible_path(path));
+    let history = History::load(repo);
+    let history =
+        history.with_context(|| format!("no record {name} about {shown} in the checkout"))?;
+    let (commit, id) = match named.split_once(':') {
+        Some((commit, id)) => (Some(commit), id),
+        None => (None, named),
+    };
+    let mut found = history.versions(path, id, commit);
+    if found.iter().any(|version| version.id == id) {
+        found.retain(|version| version.id == id);
+    }
+    match &found[..] {
+        [] => {
+            bail!(
+                "no record {name} about {shown}; `countersign log {shown}` lists the ones there are"
+            )
+        }
+        [version] => Side::signed(repo, version.label.clone(), version.pin),
+        _ => bail!(
+            "{name} is more than one version of {shown} in the history; name the commit that brought \
+             the one you mean, as COMMIT:ID"
+        ),
+    }
+}
+
 /// Says whether the config has `path` in the tier `to` now.
 fn set_tier(repo: &Repo, path: &Path, to: Tier, yes: bool) -> Result<bool> {
     let text = config_text(repo)?;
     let report = audit::report(repo, &Config::parse(&text)?, "HEAD")?;
     let paths = Paths::new(repo, report.paths())?;
     let path = in_repo(repo, path)?;
+    if path.is_empty() {
+        bail!("name a file or a folder; edit {CONFIG} by hand to cover the whole repository");
+    }
     let Some(found) = paths.find(&path) else {
         bail!(
             "no file or folder `{}` in this repository",
@@ -158,9 +284,6 @@ fn in_repo(repo: &Repo, path: &Path) -> Result<String> {
     let inside = full.strip_prefix(repo.root.canonicalize()?);
     let inside = inside.with_context(|| format!("{shown} is outside this repository"))?;
     let inside = inside.to_str().context("the path is not UTF-8")?;
-    if inside.is_empty() {
-        bail!("name a file or a folder; edit {CONFIG} by hand to cover the whole repository");
-    }
     Ok(inside.to_owned())
 }
 

@@ -4,6 +4,7 @@ pub mod audit;
 pub mod code;
 pub mod config;
 pub mod git;
+pub mod history;
 pub mod index;
 pub mod list;
 pub mod notes;
