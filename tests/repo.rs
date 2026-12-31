@@ -98,11 +98,13 @@ impl Fixture {
         self.dir.path().join(name)
     }
 
+    /// The lines about one signer who may sign everything.
     fn signer(&self, name: &str) -> String {
-        format!(
-            "{}  {name}\n",
-            record::fingerprint(&self.key(name)).unwrap()
-        )
+        format!("[{name}]\nkeys = ['{}']\n", self.fingerprint(name))
+    }
+
+    fn fingerprint(&self, name: &str) -> String {
+        record::fingerprint(&self.key(name)).unwrap().key
     }
 
     fn git(&self, args: &[&str]) {
@@ -408,7 +410,7 @@ fn an_approved_list_of_signers_with_other_content_is_not_a_pass() {
     let (code, said) = repo.cli(&["check"]);
     assert_eq!(code, 2, "{said}");
     assert!(
-        said.contains("is not the .countersign/signers that was signed"),
+        said.contains("is not the .countersign/signers.toml that was signed"),
         "{said}"
     );
 }
@@ -1190,6 +1192,210 @@ fn a_key_off_the_list_does_not_count() {
     assert!(repo.report().refused[0].contains("may not sign"));
 }
 
+/// Alice signs for everything and bob only for `a/two.rs`, with everything audited by alice.
+fn limited() -> Fixture {
+    let repo = Fixture::new("sha256");
+    let areas = "[areas]\ntwo = ['a/two.rs']\n";
+    repo.write(CONFIG, &format!("{FILES}{areas}"));
+    let bob = repo.signer("bob") + "only = ['two']\n";
+    repo.write(SIGNERS, &(repo.signer("alice") + &bob));
+    repo.sign_all("alice");
+    repo.commit("audit");
+    assert_eq!(repo.waiting(), [""; 0]);
+    repo
+}
+
+#[test]
+fn a_limited_signer_signs_for_their_area_and_nothing_else() {
+    let repo = limited();
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.write("a/two.rs", "fn two() { 2 }\n");
+    repo.commit("edit");
+    for kind in [Kind::Audit, Kind::Waive] {
+        repo.sign("bob", kind, &["a/one.rs", "a/two.rs"]);
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+    }
+    let said = repo.cli(&["check"]).1;
+    assert!(said.contains(": bob may not sign for a/one.rs\n"), "{said}");
+    // Nor that one is gone.
+    repo.git(&["rm", "-q", "a/one.rs"]);
+    repo.commit("delete");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    // But anybody may ask for another look.
+    repo.sign("bob", Kind::Withdraw, &["a/two.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs", "a/two.rs"]);
+}
+
+#[test]
+fn a_limited_signer_cannot_lift_the_limit() {
+    let repo = limited();
+    // By the list, by the area, or by opening what is locked.
+    let all = repo.signer("alice") + &repo.signer("bob");
+    let config = config_of(&repo);
+    for (path, text) in [
+        (SIGNERS, all),
+        (CONFIG, config.replace("a/two.rs", "/")),
+        (CONFIG, config.replace("'locked'", "'open'")),
+    ] {
+        let old = fs::read_to_string(repo.root().join(path)).unwrap();
+        repo.write(path, &text);
+        repo.sign("bob", Kind::Audit, &[path]);
+        repo.sign("bob", Kind::Waive, &[path]);
+        assert!(repo.waiting().contains(&path.to_owned()), "{text}");
+        assert_eq!(repo.cli(&["check"]).0, 1);
+        repo.write(path, &old);
+        repo.sign_all("alice");
+        assert_eq!(repo.waiting(), [""; 0]);
+    }
+}
+
+#[test]
+fn an_area_that_nobody_defined_blocks() {
+    let repo = limited();
+    repo.write(CONFIG, FILES);
+    repo.sign_all("alice");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.contains("bob may sign for area `two`, which"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_tui_says_who_may_sign_instead_of_signing_for_nothing() {
+    let repo = limited();
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.write("a/two.rs", "fn two() { 2 }\n");
+    repo.commit("edit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let bob = repo.fingerprint("bob");
+    press(&mut app, "a");
+    let said = app.may_sign(&bob, &app.bodies()).unwrap_err().to_string();
+    assert_eq!(
+        said,
+        "bob may not sign for a/one.rs, only alice. Nothing was signed"
+    );
+    press(&mut app, "ana");
+    app.may_sign(&bob, &app.bodies()).unwrap();
+    let said = app.may_sign("SHA256:x", &app.bodies()).unwrap_err();
+    assert!(said.to_string().contains("is not in"));
+    let (_, said) = repo.cli(&["why", "a/two.rs"]);
+    assert!(
+        said.ends_with("area: two\nmay sign: alice, bob\n"),
+        "{said}"
+    );
+}
+
+#[test]
+fn only_strong_keys_count() {
+    let repo = Fixture::new("sha256");
+    for (name, args) in [("carol", ["rsa", "3072"]), ("dave", ["ecdsa", "256"])] {
+        let args = ["-q", "-N", "", "-f", name, "-t", args[0], "-b", args[1]];
+        run(repo.dir.path(), "ssh-keygen", &args);
+        let key = repo.key(name);
+        let (code, said) = repo.cli(&["init", "--key", key.to_str().unwrap(), "--user", name]);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("not accepted"), "{said}");
+    }
+    // Not as the first signature either, nor when the list has it.
+    repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("carol")));
+    repo.sign_all("carol");
+    assert_eq!(repo.waiting(), [CONFIG, SIGNERS, "a/one.rs", "a/two.rs"]);
+    repo.sign_all("alice");
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    repo.sign("carol", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    let said = repo.cli(&["check"]).1;
+    assert!(
+        said.contains("signed with RSA, which is not accepted"),
+        "{said}"
+    );
+}
+
+/// Bob audited `a/one.rs` with a key that alice retired later.
+fn retired() -> Fixture {
+    let repo = shared();
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    repo.commit("audit");
+    repo.write(SIGNERS, &with_bob_retired(&repo));
+    assert_eq!(repo.waiting(), [SIGNERS]);
+    repo
+}
+
+fn with_bob_retired(repo: &Fixture) -> String {
+    let bob = repo.signer("bob").replace("keys", "retired");
+    repo.signer("alice") + &bob
+}
+
+#[test]
+fn a_retired_key_keeps_what_it_signed_and_signs_nothing_new() {
+    let repo = retired();
+    let list = with_bob_retired(&repo);
+    // The review says what will still count.
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let said = screen_at(&mut app, 180);
+    assert!(
+        said.contains("of bob is retired. This record of it"),
+        "{said}"
+    );
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.commit("retire bob");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+
+    // Whatever date it gives.
+    for (text, created) in [("2", hours_ago(-1)), ("3", hours_ago(1000))] {
+        repo.write("a/one.rs", &format!("fn one() {{ {text} }}\n"));
+        repo.commit("edit");
+        let report = repo.report();
+        let file = report.files.iter().find(|f| f.entry.path == "a/one.rs");
+        let mut body = report.body(Kind::Audit, None, &[file.unwrap()]);
+        body.created = created;
+        record::sign(&repo.repo(), &repo.key("bob"), &body, |_| true).unwrap();
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+    }
+    let said = repo.cli(&["check"]).1;
+    assert!(
+        said.contains("is retired, and this was not there when it was"),
+        "{said}"
+    );
+    // Nor does it change the list, or say itself what counts.
+    repo.write(SIGNERS, &(list.clone() + "# back\n"));
+    repo.sign("bob", Kind::Audit, &[SIGNERS]);
+    assert_eq!(repo.waiting(), [SIGNERS, "a/one.rs"]);
+
+    // Another change of the list does not let more in.
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("undo");
+    assert_eq!(repo.waiting(), [""; 0]);
+    log(&repo, 1, &["bob"]);
+}
+
+#[test]
+fn a_retired_key_without_a_word_about_its_records_has_none() {
+    let repo = retired();
+    let report = repo.report();
+    let file = report.files.iter().find(|f| f.entry.path == SIGNERS);
+    let mut body = report.body(Kind::Audit, None, &[file.unwrap()]);
+    assert_eq!(body.frozen.len(), 1);
+    body.frozen.clear();
+    record::sign(&repo.repo(), &repo.key("alice"), &body, |_| true).unwrap();
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+
+    // Only an audit of the list can say it.
+    let path = repo.root().join(RECORDS).join("odd.toml");
+    let text = "version = 1\nkind = 'audit'\ncreated = '2026-01-01T00:00:00Z'\n\
+                [[frozen]]\nkey = 'SHA256:x'\nrecords = []\n";
+    repo.write_record("alice", &path, text);
+    check_shows(&repo, 1, "problem  record odd: only an audit of");
+}
+
 #[test]
 fn a_signature_made_for_something_else_does_not_count() {
     let repo = Fixture::new("sha256");
@@ -1578,11 +1784,14 @@ fn why_names_the_entry_that_decides() {
     let repo = Fixture::new("sha256");
     repo.write(CONFIG, &format!("{FILES}[areas]\nnet = ['a/']\n"));
     let why = |path| repo.cli(&["why", path]);
-    let said = "a/one.rs: locked by `a/`\narea: net\n";
+    let said = "a/one.rs: locked by `a/`\narea: net\nmay sign: alice\n";
     assert_eq!(why("a/one.rs"), (0, said.to_owned()));
     let said = "c/new.rs: undecided: no entry covers it\n";
     assert_eq!(why("c/new.rs"), (0, said.to_owned()));
-    assert_eq!(why(CONFIG), (0, format!("{CONFIG}: locked, always\n")));
+    assert_eq!(
+        why(CONFIG),
+        (0, format!("{CONFIG}: locked, always\nmay sign: alice\n"))
+    );
     assert_eq!(why("a").0, 2);
 }
 
@@ -1870,11 +2079,11 @@ fn check_shows(repo: &Fixture, code: i32, text: &str) {
 
 #[test]
 fn a_reason_and_a_signer_are_spelled_out() {
-    // A signer's name is on one line, so it cannot have a line break.
     let name = "ali\rce\u{1b}[2K\u{202e}";
     let by = "ali⟨U+000D⟩ce⟨U+001B⟩[2K⟨U+202E⟩";
     let repo = Fixture::new("sha256");
-    repo.write(SIGNERS, &repo.signer("alice").replace("alice", name));
+    let table = r#""ali\rce\u001b[2K\u202e""#;
+    repo.write(SIGNERS, &repo.signer("alice").replace("alice", table));
     repo.sign_all("alice");
     let sign = |kind| {
         let report = repo.report();
@@ -1960,9 +2169,8 @@ fn an_error_spells_out_what_it_quotes() {
     check_shows(&repo, 2, &error);
 
     let repo = Fixture::new("sha256");
-    repo.write(SIGNERS, "x\r  ready\u{1b}[2K\u{202e}\n");
-    let error = "found `x⟨U+000D⟩  ready⟨U+001B⟩[2K⟨U+202E⟩`";
-    check_shows(&repo, 2, error);
+    repo.write(SIGNERS, &format!("[a]\nkeys = [{hidden}]\n"));
+    check_shows(&repo, 2, &format!("found `{SHOWN}`"));
 }
 
 #[test]
@@ -1984,7 +2192,8 @@ fn init_lists_the_key_and_keeps_an_existing_config() {
     let (code, said) = repo.cli(&["init", "--key", key.to_str().unwrap(), "--user", "bob"]);
     assert_eq!(code, 0, "{said}");
     let signers = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
-    assert!(signers.contains(repo.signer("bob").trim()));
+    let list = format!("[\"bob\"]\nkeys = [\"{}\"]\n", repo.fingerprint("bob"));
+    assert!(signers.ends_with(&list), "{signers}");
     assert_eq!(fs::read_to_string(repo.root().join(CONFIG)).unwrap(), FILES);
 }
 
@@ -2712,10 +2921,10 @@ fn waiving_says_what_it_means_before_it_asks_why() {
 
 #[test]
 fn the_status_line_spells_out_a_reason_and_a_signer() {
-    let name = "ali\rce\u{1b}[2K\u{202e}";
     let by = "by ali⟨U+000D⟩ce⟨U+001B⟩[2K⟨U+202E⟩ on ";
     let repo = Fixture::new("sha256");
-    repo.write(SIGNERS, &repo.signer("alice").replace("alice", name));
+    let table = r#""ali\rce\u001b[2K\u202e""#;
+    repo.write(SIGNERS, &repo.signer("alice").replace("alice", table));
     repo.sign_all("alice");
     let sign = |kind| {
         let report = repo.report();

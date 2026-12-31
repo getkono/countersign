@@ -191,10 +191,49 @@ Configs of 0.1.0-rc.4 and older are refused. `paths` of a scope become `locked` 
 about the rest. `base` is gone: the review compares with the main branch of `origin`, or with the one in
 `git config countersign.base`.
 
+```toml
+# signers.toml
+[octocat]                    # signs for everything, this list and the config included
+keys    = ["SHA256:jYl7…"]
+retired = ["SHA256:p0Qa…"]   # signs nothing new
+
+[hubot]
+keys = ["SHA256:Zk3b…"]
+only = ["net"]               # an area of config.toml
 ```
-# signers
-SHA256:jYl7…  octocat
+
+### Who may sign for what
+
+Everybody on the list may sign for every file, unless `only` limits them to areas. An area is a part of the
+repository with a name, in `config.toml`:
+
+```toml
+[areas]
+net = ["crates/net/", "web/net/"]
+tls = ["crates/net/tls/"]
 ```
+
+A file belongs to the area that lists the nearest folder, so whoever has `net` cannot sign for `crates/net/tls/`.
+One signature is enough. `countersign why PATH` names everybody who may give it.
+
+- `config.toml` and `signers.toml` always need somebody without `only`, because both decide what has to be read
+  and by whom. The list is refused when nobody is left who could change it.
+- What a limited signer says about any other file approves nothing, and `check` lists it as refused.
+- Limits hold for what was signed before too. Take a folder out of an area, or an area from a signer, and what
+  they signed there needs review again.
+
+### Keys
+
+Only Ed25519 keys and keys on a security key (`ed25519-sk`, `ecdsa-sk`) count. Records are kept for years, so
+there is no reason to take an older kind. A security key that wants a touch for each signature is the best
+protection from programs that run as you, but `countersign` does not check that it asked for one.
+
+To change to a new key, add the new one to `keys` and move the old one to `retired`. The old one signs nothing
+new, and what it signed before still counts. A date could be made up, so the record that approves this change
+names each of those records, and the review lists them before you sign. A record that comes in later, from a
+branch for example, does not count: audit those files again.
+
+Take a key out altogether when somebody else may have used it. That drops every audit it signed.
 
 `records/` holds one signed file per review. Records are only ever added, so parallel reviews do not
 conflict.
@@ -209,7 +248,7 @@ conflict.
   therefore rests on the SSH key and on SHA-256, in every repository, and not on SHA-1.
 - A submodule is covered by its commit ID alone, because its files are in another repository.
 - Records signed by 0.1.0-rc.2 and older have no SHA-256, so they no longer approve any file, and `check`
-  lists those that name one. Look at `signers`, then sign what is waiting. Once `signers` is signed
+  lists those that name one. Look at `signers.toml`, then sign what is waiting. Once that is signed
   again, what they say about a submodule still counts: a new record would say the same.
 - A new file in a locked folder needs review. So does a moved one.
 - Removing a file needs a signature or a waiver too, and so does the old path of a moved one. It covers
@@ -226,17 +265,18 @@ conflict.
   reads one line by line, yet a change can swap a dependency. Review the dependency graph it pins
   instead, with a tool made for that, such as `cargo vet`, `cargo deny` or `osv-scanner`, and run that
   tool where your release is decided. `check` says how many files it left to you.
-- `config.toml` and `signers` are always locked.
-- A change to `signers` counts only when signed by a key that was on the list before it. The first
+- `config.toml` and `signers.toml` are always locked.
+- A change to `signers.toml` counts only when signed by a key that could change the list before it: not retired,
+  and without `only`. The first
   signature is trusted as it is. A date proves nothing here: when two changes start from the same list and
-  one of them, or a change that follows it, drops the key that signed the other, that one wins. Otherwise the
+  one of them, or a change that follows it, drops, limits or retires the key that signed the other, that one wins. Otherwise the
   earlier one does. When both sides drop a key that the other one rests on, `check` cannot tell, and exits 2
   until you remove the one you did not make.
 - Removing a key drops every audit it signed, removals included. A file that only a dropped key recorded
   still counts as removed once it is gone. What a key saw stays true after it is dropped: a file it
   recorded ends any earlier removal, and a removal it recorded ends any earlier audit. A different
   `config.toml` it recorded ends every earlier approval of that file, so going back to an older one still
-  needs a signature. What it withdrew stays withdrawn. To rotate a key you still trust, leave its line in place.
+  needs a signature. What it withdrew stays withdrawn.
 - A record that cannot be read, or whose signature is missing or wrong, blocks until it is restored or
   deleted: there is no telling which files it named.
 
@@ -262,7 +302,7 @@ they have the right to submit their work. With `countersign`, a reviewer states 
 | | DCO | `countersign` |
 | --- | --- | --- |
 | Says | I may contribute this under the project's license | I read exactly this content |
-| Said by | Whoever contributes the change | Someone whose key is listed in `signers` |
+| Said by | Whoever contributes the change | Someone whose key is listed in `signers.toml` |
 | Covers | A commit | The path, mode and content of a file |
 | Kept as | A `Signed-off-by` line in the commit message, which is plain text | A record in `.countersign/`, signed with an SSH key |
 | Usually checked | Before a merge | Before a release |

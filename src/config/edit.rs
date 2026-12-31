@@ -369,7 +369,7 @@ impl Edit {
 }
 
 /// `key` as TOML has it, always with quotes, so that all entries look alike.
-pub(super) fn quoted(key: &str) -> String {
+pub(crate) fn quoted(key: &str) -> String {
     let key = toml_edit::Key::new(key).display_repr().into_owned();
     if key.starts_with(['"', '\'']) {
         key

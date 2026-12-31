@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use karet_filetype::{IconStyle, chevron};
 use ratatui::Frame;
 use ratatui::crossterm::event::{
@@ -964,6 +964,34 @@ impl App {
         bodies
     }
 
+    /// An error when `key` may not sign for something in `bodies`. Such a record would not count.
+    pub fn may_sign(&self, key: &str, bodies: &[Body]) -> Result<()> {
+        let signers = &self.report.signers;
+        if signers.is_retired(key) {
+            bail!("{key} is retired, so it signs nothing new");
+        }
+        let Some(name) = signers.name(key) else {
+            bail!("{key} is not in {SIGNERS}");
+        };
+        for body in bodies {
+            let removed = body.removed.iter().map(|removal| &removal.path);
+            for path in body.files.iter().map(|pin| &pin.path).chain(removed) {
+                let file = self.report.files.iter();
+                let file = file.clone().find(|file| file.entry.path == *path);
+                let area = file.and_then(|file| file.area.as_deref());
+                if !signers.reaches(key, path, area) {
+                    bail!(
+                        "{} may not sign for {}, only {}. Nothing was signed",
+                        visible_line(name),
+                        visible_path(path),
+                        visible_line(&signers.who(path, area).join(", "))
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn draw(&mut self, frame: &mut Frame) {
         let mut status = wrap(&self.status(), 1, frame.area().width);
         // The header and the keys take a row each. Rows of text start with a space, so none of them
@@ -1203,6 +1231,12 @@ impl App {
                 let old = file.base().and_then(|base| self.repo.blob(base).ok());
                 let paths = self.report.paths().map(|(path, _)| path);
                 preview.say_first(config_effects(old.as_deref(), &new, paths));
+            }
+            if self
+                .current()
+                .is_some_and(|(_, file)| file.entry.path == SIGNERS)
+            {
+                preview.say_first(self.report.frozen_rows());
             }
             if let Some(text) = preview.text().filter(|_| self.folded) {
                 text.fold(true);
@@ -1809,10 +1843,12 @@ fn sign(app: &App, key: Option<&Path>) -> Result<usize> {
             .ok()
             .context("no signing key; pass --key or run `git config countersign.key <path>`")?,
     };
+    let bodies = app.bodies();
+    app.may_sign(&record::signing_key(&key)?, &bodies)?;
     println!("Signing {} files with {}", app.marked(), key.display());
-    for body in app.bodies() {
+    for body in bodies {
         record::sign(&app.repo, &key, &body, |key| {
-            app.report.signers.contains_key(key)
+            app.report.signers.is_active(key)
         })?;
     }
     Ok(app.marked())

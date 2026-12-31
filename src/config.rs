@@ -1,4 +1,4 @@
-//! `.countersign/config.toml` and `.countersign/signers`.
+//! `.countersign/config.toml`: which files matter how much.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -12,10 +12,11 @@ use crate::preview::{visible_line, visible_path};
 
 mod edit;
 
+pub(crate) use edit::quoted;
 pub use edit::{Change, Paths, Row, effects, plan};
 
 pub const CONFIG: &str = ".countersign/config.toml";
-pub const SIGNERS: &str = ".countersign/signers";
+pub const SIGNERS: &str = ".countersign/signers.toml";
 pub const RECORDS: &str = ".countersign/records";
 
 /// The config format read and written here.
@@ -357,6 +358,10 @@ impl Config {
         found.map(|(.., name)| name.as_str())
     }
 
+    pub fn has_area(&self, name: &str) -> bool {
+        self.areas.iter().any(|(.., area)| area == name)
+    }
+
     /// The entries that cover none of `paths`.
     pub fn unused(&self, paths: &BTreeSet<&str>) -> Vec<&Rule> {
         let unused = |rule: &&Rule| !paths.iter().any(|path| rule.covers(path));
@@ -435,25 +440,6 @@ pub fn from_toml<T: DeserializeOwned>(text: &str) -> Result<T> {
             _ => anyhow!(said),
         }
     })
-}
-
-/// Key fingerprint to the name beside it.
-pub type Signers = BTreeMap<String, String>;
-
-pub fn parse_signers(text: &str) -> Result<Signers> {
-    let mut signers = Signers::new();
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (key, name) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        if !key.starts_with("SHA256:") {
-            let line = visible_line(line);
-            bail!("{SIGNERS}: expected `SHA256:<fingerprint>  <name>`, found `{line}`");
-        }
-        signers.insert(key.to_owned(), name.trim().to_owned());
-    }
-    Ok(signers)
 }
 
 #[cfg(test)]
@@ -676,12 +662,5 @@ mod tests {
         for name in LOCK_FILES {
             assert_eq!(config.tier(name), Tier::Generated, "{name}");
         }
-    }
-
-    #[test]
-    fn signers_ignore_comments_and_refuse_whole_keys() {
-        let signers = parse_signers("# who\nSHA256:abc  octocat\n\n").unwrap();
-        assert_eq!(signers["SHA256:abc"], "octocat");
-        assert!(parse_signers("ssh-ed25519 AAAA octocat").is_err());
     }
 }

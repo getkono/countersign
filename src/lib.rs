@@ -11,6 +11,7 @@ pub mod notes;
 pub mod parallel;
 pub mod preview;
 pub mod record;
+pub mod signers;
 pub mod text;
 pub mod tui;
 pub mod version;

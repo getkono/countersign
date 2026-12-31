@@ -9,8 +9,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{RECORDS, from_toml};
-use crate::git::{Entry, Repo, SUBMODULE};
+use crate::config::{RECORDS, SIGNERS, from_toml};
+use crate::git::{Entry, Repo, SUBMODULE, sha256};
 use crate::parallel;
 use crate::preview::visible_path;
 
@@ -76,6 +76,15 @@ pub struct Removal {
     pub base: String,
 }
 
+/// The records of a key that still count after the list of signers retired it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frozen {
+    pub key: String,
+    /// The SHA-256 of each.
+    pub records: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Body {
@@ -88,6 +97,9 @@ pub struct Body {
     pub files: Vec<Pin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<Removal>,
+    /// Only where the list of signers is approved, for each key it retires.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frozen: Vec<Frozen>,
 }
 
 impl Body {
@@ -99,6 +111,7 @@ impl Body {
             reason,
             files,
             removed,
+            frozen: Vec::new(),
         }
     }
 
@@ -118,7 +131,22 @@ impl Body {
 pub struct Record {
     pub id: String,
     pub key: String,
+    /// The kind of the key, as OpenSSH names it.
+    pub algorithm: String,
+    /// The SHA-256 of what was signed.
+    pub digest: String,
     pub body: Body,
+}
+
+/// The kinds of key whose signatures count. These records are kept for years, so there is no reason to take
+/// an older kind. The ones with `-SK` are held by a security key.
+const ALGORITHMS: [&str; 3] = ["ED25519", "ED25519-SK", "ECDSA-SK"];
+
+impl Record {
+    /// Whether its key is of a kind that counts here.
+    pub fn is_strong(&self) -> bool {
+        ALGORITHMS.contains(&&*self.algorithm)
+    }
 }
 
 /// Every validly signed record, oldest first, and a line for each one that cannot be read or believed.
@@ -167,13 +195,15 @@ pub(crate) fn judge(
     sig: &Path,
 ) -> Result<std::result::Result<Record, String>> {
     let shown = visible_path(id);
-    let Some(key) = verify(bytes, sig)? else {
+    let Some(Key { algorithm, key }) = verify(bytes, sig)? else {
         return Ok(Err(format!("record {shown}: missing or invalid signature")));
     };
     match parse(bytes) {
         Ok(Parsed::Body(body)) => Ok(Ok(Record {
             id: id.to_owned(),
             key,
+            algorithm,
+            digest: sha256(bytes),
             body,
         })),
         Ok(Parsed::Newer(version)) => {
@@ -210,6 +240,11 @@ fn parse(bytes: &[u8]) -> Result<Parsed> {
             bail!("a withdrawal must name the content it takes back, and only that, with a reason");
         }
     }
+    let is_about_signers =
+        body.kind == Kind::Audit && body.files.iter().any(|pin| pin.path == SIGNERS);
+    if !body.frozen.is_empty() && !is_about_signers {
+        bail!("only an audit of {SIGNERS} can say what still counts of a retired key");
+    }
     Ok(Parsed::Body(body))
 }
 
@@ -242,8 +277,8 @@ pub fn sign(
                 bail!("ssh-keygen did not sign the record");
             }
             match verify(text.as_bytes(), &sig)? {
-                Some(key) if allowed(&key) => Ok(()),
-                Some(key) => bail!("{key} is not in {}", crate::config::SIGNERS),
+                Some(Key { key, .. }) if allowed(&key) => Ok(()),
+                Some(Key { key, .. }) => bail!("{key} may not sign this, by {SIGNERS}"),
                 None => bail!("ssh-keygen wrote a signature that does not verify"),
             }
         });
@@ -255,8 +290,15 @@ pub fn sign(
     Ok(id)
 }
 
-/// The fingerprint that signed `bytes`, or `None` when the signature is missing or wrong.
-fn verify(bytes: &[u8], sig: &Path) -> Result<Option<String>> {
+/// A public key, by its fingerprint.
+pub struct Key {
+    /// As OpenSSH names it, like `ED25519`.
+    pub algorithm: String,
+    pub key: String,
+}
+
+/// The key that signed `bytes`, or `None` when the signature is missing or wrong.
+fn verify(bytes: &[u8], sig: &Path) -> Result<Option<Key>> {
     if !sig.is_file() {
         return Ok(None);
     }
@@ -275,25 +317,49 @@ fn verify(bytes: &[u8], sig: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     let said = String::from_utf8_lossy(&out.stdout);
-    let key = said
-        .trim()
-        .rsplit(' ')
-        .next()
-        .filter(|key| said.starts_with("Good ") && key.starts_with("SHA256:"))
-        .with_context(|| format!("unexpected ssh-keygen output: {}", said.trim()))?;
-    Ok(Some(key.to_owned()))
+    // Good "countersign" signature with ED25519 key SHA256:…
+    let mut words = said.trim().rsplit(' ');
+    let (key, is_key, algorithm) = (words.next(), words.next(), words.next());
+    let found = key.zip(algorithm).filter(|(key, _)| {
+        said.starts_with("Good ") && is_key == Some("key") && key.starts_with("SHA256:")
+    });
+    let (key, algorithm) =
+        found.with_context(|| format!("unexpected ssh-keygen output: {}", said.trim()))?;
+    Ok(Some(Key {
+        algorithm: algorithm.to_owned(),
+        key: key.to_owned(),
+    }))
+}
+
+/// The fingerprint of a key file, public or private, which must be of a kind that counts here.
+pub fn signing_key(file: &Path) -> Result<String> {
+    let Key { algorithm, key } = fingerprint(file)?;
+    if !ALGORITHMS.contains(&&*algorithm) {
+        bail!(
+            "{} is of the kind {algorithm}, which is not accepted. Make another with `ssh-keygen -t ed25519`, \
+             or `-t ed25519-sk` on a security key",
+            file.display()
+        );
+    }
+    Ok(key)
 }
 
 /// The fingerprint of a key file, public or private.
-pub fn fingerprint(key: &Path) -> Result<String> {
+pub fn fingerprint(key: &Path) -> Result<Key> {
     let out = Command::new("ssh-keygen")
         .args(["-l", "-E", "sha256", "-f"])
         .arg(key)
         .output()
         .context("could not run ssh-keygen")?;
     let said = String::from_utf8_lossy(&out.stdout);
-    match said.split(' ').nth(1) {
-        Some(key) if out.status.success() && key.starts_with("SHA256:") => Ok(key.to_owned()),
+    // 256 SHA256:… a comment (ED25519)
+    let algorithm = said.trim().rsplit(' ').next();
+    let algorithm = algorithm.and_then(|word| word.strip_prefix('(')?.strip_suffix(')'));
+    match said.split(' ').nth(1).zip(algorithm) {
+        Some((key, algorithm)) if out.status.success() && key.starts_with("SHA256:") => Ok(Key {
+            algorithm: algorithm.to_owned(),
+            key: key.to_owned(),
+        }),
         _ => bail!(
             "{} is not an SSH key: {}",
             key.display(),

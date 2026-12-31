@@ -10,6 +10,7 @@ use countersign::git::Repo;
 use countersign::history::History;
 use countersign::preview::{Side, difference, visible_line, visible_path};
 use countersign::record::Kind;
+use countersign::signers::Signers;
 use countersign::{notes, record, tui, version};
 
 /// Signed human audits of source files. With no command, opens the review.
@@ -88,7 +89,7 @@ enum Command {
         /// The key you will sign with, public or private half
         #[arg(long)]
         key: PathBuf,
-        /// Your GitHub username
+        /// Your GitHub username, or another name to be known by
         #[arg(long)]
         user: String,
     },
@@ -228,6 +229,11 @@ fn why(repo: &Repo, path: &Path) -> Result<()> {
     println!("{}: {}", visible_path(&path), config.decided_by(&path));
     if let Some(area) = config.area(&path) {
         println!("area: {}", visible_line(area));
+    }
+    if config.tier(&path).reviewed() {
+        let signers = Signers::parse(&read(repo, SIGNERS)?)?;
+        let who = signers.who(&path, config.area(&path)).join(", ");
+        println!("may sign: {}", visible_line(&who));
     }
     Ok(())
 }
@@ -440,7 +446,7 @@ fn notice(repo: &Repo) -> Result<()> {
 }
 
 fn init(repo: &Repo, key: &Path, user: &str) -> Result<()> {
-    let fingerprint = record::fingerprint(key)?;
+    let fingerprint = record::signing_key(key)?;
     let write = |path: &str, text: &str| -> Result<()> {
         let file = repo.root.join(path);
         if file.exists() {
@@ -453,12 +459,7 @@ fn init(repo: &Repo, key: &Path, user: &str) -> Result<()> {
         Ok(())
     };
     write(CONFIG, &starter(&repo.files()?))?;
-    write(
-        SIGNERS,
-        &format!(
-            "# Keys that may sign audits: fingerprint, then GitHub username.\n{fingerprint}  {user}\n"
-        ),
-    )?;
+    write(SIGNERS, &Signers::starter(user, &fingerprint))?;
     let key = std::path::absolute(key)?;
     let key = key.to_str().context("the key's path is not UTF-8")?;
     repo.run(&["config", "countersign.key", key])?;

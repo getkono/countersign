@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{CONFIG, Config, SIGNERS, Signers, Tier, parse_signers, together};
+use crate::config::{CONFIG, Config, Row, SIGNERS, Tier, together};
 use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
 use crate::preview::{visible_line, visible_path};
-use crate::record::{self, Body, Kind, Pin, Record, Removal};
+use crate::record::{self, Body, Frozen, Kind, Pin, Record, Removal};
+use crate::signers::{Roll, Signers};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -96,6 +97,10 @@ pub struct Report {
     pub added: std::result::Result<Added, String>,
     /// Who may sign the next record.
     pub signers: Signers,
+    /// What a record that approves the list of signers as written has to say about the keys it retires.
+    pub frozen: Vec<Frozen>,
+    /// The ID of each record in `frozen`, by its SHA-256.
+    ids: BTreeMap<String, String>,
     /// The signers blob the next change of signers must be compared with.
     pub signers_base: Option<String>,
     /// When the newest record was made. The next one must be later to count as newer.
@@ -141,17 +146,40 @@ impl Report {
             return Body::new(kind, reason, pins.collect(), Vec::new()).after(self.newest);
         }
         let (gone, there): (Vec<&File>, Vec<&File>) = files.iter().partition(|file| file.gone);
+        let about_signers = there.iter().any(|file| file.entry.path == SIGNERS);
         let removal = |file: &File| Removal {
             path: file.entry.path.clone(),
             base: file.entry.blob.clone(),
         };
-        Body::new(
+        let mut body = Body::new(
             kind,
             reason,
             there.into_iter().map(|file| self.pin(file)).collect(),
             gone.into_iter().map(removal).collect(),
-        )
-        .after(self.newest)
+        );
+        if kind == Kind::Audit && about_signers {
+            body.frozen = self.frozen.clone();
+        }
+        body.after(self.newest)
+    }
+
+    /// What comes of signing the list of signers for each key it retires.
+    pub fn frozen_rows(&self) -> Vec<(Row, String)> {
+        let mut rows = Vec::new();
+        for Frozen { key, records } in &self.frozen {
+            let name = visible_line(&name(&self.signers, key));
+            let text = match records.len() {
+                0 => format!("{key} of {name} is retired. Nothing it signed counts."),
+                1 => format!("{key} of {name} is retired. This record of it still counts:"),
+                many => format!("{key} of {name} is retired. These {many} records still count:"),
+            };
+            rows.push((Row::Heading, text));
+            for digest in records {
+                let id = self.ids.get(digest).map_or(digest, |id| id);
+                rows.push((Row::Text, format!("  {}", visible_path(id))));
+            }
+        }
+        rows
     }
 
     /// What a record says about `file`, which must be there.
@@ -178,8 +206,8 @@ struct Trust {
     /// The records whose change of the list counts, oldest first.
     changes: Vec<String>,
     /// The list the first of them approved.
-    first: Signers,
-    signers: Signers,
+    first: Roll,
+    roll: Roll,
 }
 
 struct Approval {
@@ -199,10 +227,7 @@ impl Approval {
 }
 
 pub(crate) fn name(signers: &Signers, key: &str) -> String {
-    match signers.get(key) {
-        Some(name) if !name.is_empty() => name.clone(),
-        _ => key.to_owned(),
-    }
+    signers.name(key).unwrap_or(key).to_owned()
 }
 
 pub(crate) fn day(record: &Record) -> String {
@@ -215,13 +240,20 @@ pub(crate) enum Followed<'a> {
     Nothing,
     /// The records contradict each other. This says how to settle it.
     Unclear(String),
-    /// Every change that counts, from the first signature on, and the list that the last one approved.
-    Changes(Vec<(&'a Record, &'a Pin)>, Signers),
+    /// Every change that counts, from the first signature on.
+    Changes(Vec<Step<'a>>),
+}
+
+/// A change of the signers that counts, and what counts after it.
+pub(crate) struct Step<'a> {
+    pub record: &'a Record,
+    pub pin: &'a Pin,
+    pub roll: Roll,
 }
 
 /// Follow the list of signers from its first signature on. `records` are oldest first.
 ///
-/// Each change must be signed by a key from the list before it. The first is trusted. Where several
+/// Each change must be signed by a key that governs the list before it. The first is trusted. Where several
 /// start from the same list, `Changes::settle` says which one counts.
 pub(crate) fn follow<'a>(
     records: &[&'a Record],
@@ -229,14 +261,14 @@ pub(crate) fn follow<'a>(
 ) -> Result<Followed<'a>> {
     let mut changes: Vec<(&Record, &Pin)> = records
         .iter()
-        .filter(|record| record.body.kind == Kind::Audit)
+        .filter(|record| record.body.kind == Kind::Audit && record.is_strong())
         .flat_map(|record| record.body.files.iter().map(move |pin| (*record, pin)))
         .filter(|(_, pin)| pin.path == SIGNERS && pin.sha256.is_some())
         .collect();
 
     let mut firsts = Vec::new();
     for (index, (record, pin)) in changes.iter().enumerate() {
-        if pin.base.is_none() && list(pin)?.contains_key(&record.key) {
+        if pin.base.is_none() && list(pin)?.governs(&record.key) {
             firsts.push(index);
         }
     }
@@ -255,9 +287,15 @@ pub(crate) fn follow<'a>(
     let changes = Changes::new(changes, list)?;
     Ok(match changes.settle() {
         Ok(steps) => {
-            let last = steps.last().and_then(|step| changes.lists[*step].clone());
-            let steps = steps.into_iter().map(|step| changes.all[step]).collect();
-            Followed::Changes(steps, last.unwrap_or_default())
+            let mut roll = Roll::default();
+            let steps = steps.into_iter().map(|step| {
+                let (record, pin) = changes.all[step];
+                let list = changes.lists[step].clone().unwrap_or_default();
+                roll = roll.then(list, &record.body.frozen);
+                let roll = roll.clone();
+                Step { record, pin, roll }
+            });
+            Followed::Changes(steps.collect())
         }
         Err((one, other)) => {
             let id = |index: usize| visible_path(&changes.all[index].0.id);
@@ -297,9 +335,11 @@ impl<'a> Changes<'a> {
         &self.all[change].0.key
     }
 
+    /// Whether `key` may change the list that `change` approved. One that was limited or retired is as good as
+    /// dropped here.
     fn has(&self, change: usize, key: &str) -> bool {
         let list = self.lists[change].as_ref();
-        list.is_some_and(|list| list.contains_key(key))
+        list.is_some_and(|list| list.governs(key))
     }
 
     /// Whether `change` starts from the list that `from` approved, signed by a key on it.
@@ -385,11 +425,11 @@ pub(crate) fn signed_list(repo: &Repo, pin: &Pin) -> Result<Signers> {
     if pin.sha256 != Some(sha256(&bytes)) {
         bail!("blob {} is not the {SIGNERS} that was signed", pin.blob);
     }
-    parse_signers(&text(bytes)?)
+    Signers::parse(&text(bytes)?)
 }
 
 fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Trust> {
-    let written = || parse_signers(&read(repo, SIGNERS)?);
+    let written = || Signers::parse(&read(repo, SIGNERS)?);
     let list = |pin: &Pin| match current {
         Some(entry) if pin.holds(entry) => written(),
         _ => signed_list(repo, pin),
@@ -401,24 +441,21 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
         Followed::Nothing => Ok(Trust {
             approved: None,
             changes: Vec::new(),
-            first: Signers::new(),
-            signers: current.map_or_else(|| Ok(Signers::new()), |_| written())?,
+            first: Roll::default(),
+            roll: match current {
+                Some(_) => Roll::new(written()?, &[]),
+                None => Roll::default(),
+            },
         }),
-        Followed::Changes(changes, signers) => {
-            let (record, pin) = changes[changes.len() - 1];
+        Followed::Changes(steps) => {
+            let Step { record, pin, roll } = &steps[steps.len() - 1];
             // Whoever signed it was on the list before, and may have left it with this change.
-            let before = match changes.len() {
-                1 => list(pin)?,
-                len => list(changes[len - 2].1)?,
-            };
+            let before = &steps[steps.len().saturating_sub(2)].roll.signers;
             Ok(Trust {
-                approved: Some(Approval::new(record, pin, &before)),
-                changes: changes
-                    .iter()
-                    .map(|(record, _)| record.id.clone())
-                    .collect(),
-                first: list(changes[0].1)?,
-                signers,
+                approved: Some(Approval::new(record, pin, before)),
+                changes: steps.iter().map(|step| step.record.id.clone()).collect(),
+                first: steps[0].roll.clone(),
+                roll: roll.clone(),
             })
         }
     }
@@ -427,12 +464,9 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
 /// The first list of signers that `records`, oldest first, approve, and the one that counts now.
 ///
 /// `None` when nobody has signed one. Unlike a report, this does not fall back on the list as written.
-pub(crate) fn approved_lists(
-    repo: &Repo,
-    records: &[Record],
-) -> Result<Option<(Signers, Signers)>> {
+pub(crate) fn approved_lists(repo: &Repo, records: &[Record]) -> Result<Option<(Roll, Roll)>> {
     let trust = trust(repo, records, repo.worktree_entry(SIGNERS)?.as_ref())?;
-    Ok(trust.approved.map(|_| (trust.first, trust.signers)))
+    Ok(trust.approved.map(|_| (trust.first, trust.roll)))
 }
 
 /// What a record says about one path.
@@ -461,17 +495,21 @@ impl Version {
 pub fn versions(repo: &Repo, path: &str) -> Result<Vec<Version>> {
     let (records, _) = record::load(repo)?;
     let trust = trust(repo, &records, repo.worktree_entry(SIGNERS)?.as_ref())?;
+    // With a config that cannot be read, nobody with a limit reaches anything.
+    let config = read(repo, CONFIG).and_then(|text| Config::parse(&text));
+    let config = config.unwrap_or_default();
+    let area = config.area(path);
     let mut versions = Vec::new();
     for record in &records {
         let body = &record.body;
         let files = body.files.iter().map(|pin| (&pin.path, Some(pin)));
         let removed = body.removed.iter().map(|removal| (&removal.path, None));
         for (_, pin) in files.chain(removed).filter(|(named, _)| *named == path) {
-            let may_sign = trust.approved.is_some() && trust.signers.contains_key(&record.key);
+            let may_sign = trust.approved.is_some() && trust.roll.approves(record, path, area);
             versions.push(Version {
                 id: record.id.clone(),
                 kind: body.kind,
-                by: name(&trust.signers, &record.key),
+                by: name(&trust.roll.signers, &record.key),
                 on: day(record),
                 counts: match path {
                     // A change of signers counts by the list it started from.
@@ -532,7 +570,12 @@ fn judge(
     // signed. So every record stays in the history, and only some of them can approve.
     let mut history: BTreeMap<&str, Known> = BTreeMap::new();
     for record in records {
-        let counts = trust.approved.is_some() && trust.signers.contains_key(&record.key);
+        let refusal = trust.roll.refusal(record);
+        let counts = trust.approved.is_some() && refusal.is_none();
+        let reaches = |path: &str| {
+            let signers = &trust.roll.signers;
+            signers.reaches(&record.key, path, config.area(path))
+        };
         let partial = record.body.files.iter().filter(|pin| !pin.is_whole());
         let partial = match record.body.kind {
             // It holds without one, because that can only ask for more reviews.
@@ -545,8 +588,26 @@ fn judge(
                 "record {id}: does not cover {partial} of its {} files, for lack of a SHA-256",
                 record.body.files.len()
             ));
+        } else if let Some(why) = refusal {
+            refused.push(format!("record {id}: {why}"));
         } else if !counts {
-            refused.push(format!("record {id}: {} may not sign", record.key));
+            refused.push(format!("record {id}: {SIGNERS} is not signed yet"));
+        } else if record.body.kind != Kind::Withdraw {
+            let removed = record.body.removed.iter().map(|removal| &removal.path);
+            let paths = record.body.files.iter().map(|pin| &pin.path);
+            // A change of the signers counts by the list it started from.
+            let mut beyond = paths
+                .chain(removed)
+                .filter(|path| *path != SIGNERS && !reaches(path));
+            if let Some(first) = beyond.next() {
+                let more = match beyond.count() {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let who = visible_line(&name(&trust.roll.signers, &record.key));
+                let first = visible_path(first);
+                refused.push(format!("record {id}: {who} may not sign for {first}{more}"));
+            }
         }
         if record.body.kind == Kind::Withdraw {
             for pin in &record.body.files {
@@ -564,10 +625,14 @@ fn judge(
             });
         };
         for pin in &record.body.files {
-            say(&pin.path, Some(pin), counts && pin.is_whole());
+            say(
+                &pin.path,
+                Some(pin),
+                counts && pin.is_whole() && reaches(&pin.path),
+            );
         }
         for removal in &record.body.removed {
-            say(&removal.path, None, counts);
+            say(&removal.path, None, counts && reaches(&removal.path));
         }
     }
 
@@ -582,8 +647,27 @@ fn judge(
     // What a broken record names cannot be believed, so a removed file may be hidden in it.
     let mut problems = broken.clone();
     if signers_entry.is_none() {
-        problems.push(format!("{SIGNERS} is missing; run `countersign init`"));
+        let old = if repo.root.join(".countersign/signers").exists() {
+            ". `.countersign/signers` is of 0.1.0-rc.4 or older and no longer read"
+        } else {
+            ""
+        };
+        problems.push(format!("{SIGNERS} is missing; run `countersign init`{old}"));
     }
+    // The list as written, which may wait for its own signature.
+    let written = match &signers_entry {
+        Some(_) => Some(Signers::parse(&read(repo, SIGNERS)?)?),
+        None => None,
+    };
+    for (who, area) in written.iter().flat_map(Signers::areas) {
+        if !config.has_area(area) {
+            let (who, area) = (visible_line(who), visible_line(area));
+            problems.push(format!(
+                "{who} may sign for area `{area}`, which {CONFIG} does not have"
+            ));
+        }
+    }
+    let frozen = written.map_or(Vec::new(), |written| trust.roll.freeze(&written, records));
     let mut unused = Vec::new();
     for rule in config.unused(&paths) {
         let key = visible_line(&rule.key);
@@ -610,7 +694,7 @@ fn judge(
                     _ => last_audited(all).map(|(_, pin)| pin),
                 };
                 State::Withdrawn {
-                    by: name(&trust.signers, &record.key),
+                    by: name(&trust.roll.signers, &record.key),
                     on: day(record),
                     reason: record.body.reason.clone().unwrap_or_default(),
                     base: base
@@ -688,7 +772,13 @@ fn judge(
         unused,
         refused,
         added: Err("nobody asked".to_owned()),
-        signers: trust.signers,
+        signers: trust.roll.signers,
+        ids: records
+            .iter()
+            .filter(|record| frozen.iter().any(|f| f.records.contains(&record.digest)))
+            .map(|record| (record.digest.clone(), record.id.clone()))
+            .collect(),
+        frozen,
         signers_base: trust.approved.map(|ok| ok.pin.blob),
         newest: records.last().map(|record| record.body.created),
     })
@@ -883,13 +973,13 @@ fn state(
     };
     if let Some(record) = covering(Kind::Audit) {
         return State::Audited {
-            by: name(&trust.signers, &record.key),
+            by: name(&trust.roll.signers, &record.key),
             on: day(record),
         };
     }
     if let Some(record) = covering(Kind::Waive) {
         return State::Waived {
-            by: name(&trust.signers, &record.key),
+            by: name(&trust.roll.signers, &record.key),
             on: day(record),
             reason: record.body.reason.clone().unwrap_or_default(),
         };
@@ -1005,6 +1095,7 @@ pub fn read(repo: &Repo, path: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signers::Signer;
 
     /// Always the same numbers, so that a failure can be looked at again.
     struct Random(u64);
@@ -1018,10 +1109,28 @@ mod tests {
         }
     }
 
-    /// The signers in a blob, whose ID is their keys, a letter each, and a digit.
+    /// The signers in a blob, whose ID is their keys, a letter each, and a digit. One with a capital letter
+    /// may not change the list.
     fn keys(blob: &str) -> Signers {
         let keys = blob.chars().filter(char::is_ascii_alphabetic);
-        keys.map(|key| (key.to_string(), String::new())).collect()
+        let signer = |key: char| {
+            let name = key.to_ascii_lowercase().to_string();
+            let fingerprint = vec![format!("SHA256:{name}")];
+            let (keys, retired, only) = match key {
+                'A' | 'B' => (Vec::new(), fingerprint, None),
+                'C' | 'D' => (fingerprint, Vec::new(), Some(vec!["net".to_owned()])),
+                _ => (fingerprint, Vec::new(), None),
+            };
+            (
+                name,
+                Signer {
+                    keys,
+                    retired,
+                    only,
+                },
+            )
+        };
+        Signers::new(keys.map(signer).collect()).unwrap()
     }
 
     fn change(key: &str, base: Option<&str>, to: &str, second: i64) -> Record {
@@ -1036,7 +1145,9 @@ mod tests {
         body.created = jiff::Timestamp::from_second(second).unwrap();
         Record {
             id: format!("{second}-{key}-{to}"),
-            key: key.to_owned(),
+            key: format!("SHA256:{key}"),
+            algorithm: "ED25519".to_owned(),
+            digest: String::new(),
             body,
         }
     }
@@ -1046,19 +1157,26 @@ mod tests {
         let mut records: Vec<&Record> = records.iter().collect();
         records.sort_by_cached_key(|record| record::order(record));
         match follow(&records, |pin| Ok(keys(&pin.blob))).unwrap() {
-            Followed::Changes(steps, _) => Some(steps[steps.len() - 1].1.blob.clone()),
+            Followed::Changes(steps) => Some(steps[steps.len() - 1].pin.blob.clone()),
             Followed::Unclear(_) => None,
             Followed::Nothing => panic!("there is a first signature"),
         }
     }
 
     #[test]
-    fn a_key_off_the_list_never_changes_who_may_sign() {
+    fn a_key_that_may_not_govern_never_changes_who_may_sign() {
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
         let some_list = |random: &mut Random| {
-            let mut keys: String = "abcd".chars().filter(|_| random.below(3) > 0).collect();
-            if keys.is_empty() {
-                keys.push('a');
+            let mut keys = String::new();
+            for key in "abcd".chars() {
+                match random.below(6) {
+                    0 => {}
+                    1 => keys.push(key.to_ascii_uppercase()),
+                    _ => keys.push(key),
+                }
+            }
+            if !keys.contains(|key: char| key.is_ascii_lowercase()) {
+                keys = "a".to_owned();
             }
             keys + ["0", "1"][random.below(2)]
         };
@@ -1070,15 +1188,16 @@ mod tests {
                 let from = records[random.below(records.len())].body.files[0]
                     .blob
                     .clone();
-                let key = from[..random.below(from.len() - 1) + 1].chars().last();
+                let govern: Vec<char> = from.chars().filter(char::is_ascii_lowercase).collect();
+                let key = govern[random.below(govern.len())];
                 let to = some_list(&mut random);
                 let second = 100 + 100 * step as i64;
-                records.push(change(&key.unwrap().to_string(), Some(&from), &to, second));
+                records.push(change(&key.to_string(), Some(&from), &to, second));
             }
             let Some(before) = settled(&records) else {
                 continue;
             };
-            // Then whoever is not on the list signs anything, with any date.
+            // Then whoever may not change the list signs anything, with any date.
             let off: Vec<&str> = ["a", "b", "c", "d"]
                 .into_iter()
                 .filter(|key| !before.contains(key))

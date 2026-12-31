@@ -9,11 +9,12 @@ use std::fs;
 use anyhow::{Context, Result, bail};
 
 use crate::audit::{File, Followed, approved_lists, day, follow, name, signed_list};
-use crate::config::{CONFIG, RECORDS, SIGNERS, Signers};
+use crate::config::{CONFIG, Config, RECORDS, SIGNERS};
 use crate::git::{Repo, sha256};
 use crate::parallel;
 use crate::preview::{visible, visible_line, visible_path};
 use crate::record::{self, Kind, Pin, Record};
+use crate::signers::Roll;
 
 const FOLDER: &str = ".countersign";
 
@@ -150,7 +151,7 @@ fn place(
 ) {
     match path {
         "config.toml" => tree.config = Some(content),
-        "signers" => tree.signers = Some(content),
+        "signers.toml" => tree.signers = Some(content),
         _ => {
             let Some(file) = path.strip_prefix("records/") else {
                 return;
@@ -186,11 +187,11 @@ enum Standing {
     Nothing,
     Unclear,
     /// The record that approved each list, and the list. The last one counts.
-    Lists(Vec<(String, Signers)>),
+    Lists(Vec<(String, Roll)>),
 }
 
 impl Standing {
-    fn last(&self) -> Option<&Signers> {
+    fn last(&self) -> Option<&Roll> {
         match self {
             Self::Lists(lists) => lists.last().map(|(_, list)| list),
             _ => None,
@@ -210,8 +211,10 @@ struct Judge {
     introduced: BTreeMap<Version, Vec<usize>>,
     /// By tree.
     standings: Vec<Standing>,
-    first: Signers,
-    now: Signers,
+    first: Roll,
+    now: Roll,
+    /// The config in the checkout, for who may sign for what.
+    config: Config,
 }
 
 impl History {
@@ -286,6 +289,10 @@ impl History {
             standings,
             first: lists.0,
             now: lists.1,
+            // With one that cannot be read, nobody with a limit reaches anything.
+            config: crate::audit::read(repo, CONFIG)
+                .and_then(|text| Config::parse(&text))
+                .unwrap_or_default(),
         };
         judge.introduced = judge.introductions();
         for (index, commit) in commits.iter_mut().enumerate() {
@@ -474,7 +481,7 @@ fn read_tree(listed: &[u8], names: &mut Numbers, contents: &mut Numbers) -> Resu
             Err(_) => visible_bytes(&path[1..]),
         };
         // Only what counts here has to be in the clone.
-        if path == "config.toml" || path == "signers" || path.starts_with("records/") {
+        if path == "config.toml" || path == "signers.toml" || path.starts_with("records/") {
             place(&mut tree, &mut parts, names, &path, contents.of(blob));
         }
     }
@@ -584,16 +591,12 @@ fn standings(
         }
         let mut here: Vec<&Record> = here.into_iter().map(|(_, record)| record).collect();
         here.sort_by_cached_key(|record| record::order(record));
-        let lists = |changes: Vec<(&Record, &Pin)>| -> Result<Vec<(String, Signers)>> {
-            let lists = changes.into_iter();
-            let lists = lists.map(|(r, pin)| Ok((r.id.clone(), signed_list(repo, pin)?)));
-            lists.collect()
-        };
         // A list that is not in the clone cannot vouch for anyone.
         let standing = match follow(&here, |pin| signed_list(repo, pin)) {
             Ok(Followed::Nothing) => Standing::Nothing,
-            Ok(Followed::Changes(changes, _)) => {
-                lists(changes).map_or(Standing::Unclear, Standing::Lists)
+            Ok(Followed::Changes(steps)) => {
+                let lists = steps.into_iter();
+                Standing::Lists(lists.map(|s| (s.record.id.clone(), s.roll)).collect())
             }
             Ok(Followed::Unclear(_)) | Err(_) => Standing::Unclear,
         };
@@ -656,9 +659,9 @@ impl Judge {
     }
 
     /// The lists by which `commit` might add a record: those of its parents, and those it brought.
-    fn lists(&self, commit: usize) -> Vec<&Signers> {
+    fn lists(&self, commit: usize) -> Vec<&Roll> {
         let parents = || self.parents[commit].iter().map(|p| self.standing(*p));
-        let mut lists: Vec<&Signers> = parents().filter_map(Standing::last).collect();
+        let mut lists: Vec<&Roll> = parents().filter_map(Standing::last).collect();
         match self.standing(commit) {
             Standing::Nothing => lists.extend([&self.first, &self.now]),
             Standing::Unclear => {}
@@ -678,17 +681,17 @@ impl Judge {
         lists
     }
 
-    fn might_sign(&self, commit: usize, key: &str) -> bool {
+    fn might_sign(&self, commit: usize, record: &Record) -> bool {
         let lists = self.lists(commit);
-        lists.iter().any(|list| list.contains_key(key))
+        lists.iter().any(|list| list.counts(record))
     }
 
     /// Whether losing `record` loses something that counted. A withdrawal does, whoever signed it.
     fn counted(&self, version: Version, record: &Record) -> bool {
         let mut commits = self.introduced[&version].iter();
         record.body.kind == Kind::Withdraw
-            || self.now.contains_key(&record.key)
-            || commits.any(|commit| self.might_sign(*commit, &record.key))
+            || self.now.counts(record)
+            || commits.any(|commit| self.might_sign(*commit, record))
     }
 
     /// The commits after which `version` is missing, although a parent has it.
@@ -785,8 +788,8 @@ impl Judge {
                 What::Broken(why.clone()),
                 Some(if there { Repair::Open } else { Repair::Gone }),
             ),
-            Ok(record) if !self.might_sign(commit, &record.key) => {
-                let repair = if self.now.contains_key(&record.key) {
+            Ok(record) if !self.might_sign(commit, record) => {
+                let repair = if self.now.counts(record) {
                     Repair::MaySign
                 } else if !there {
                     Repair::Gone
@@ -818,10 +821,10 @@ impl Judge {
         lists.push(&self.now);
         let list = lists
             .into_iter()
-            .find(|list| list.contains_key(&record.key));
+            .find(|list| list.signers.name(&record.key).is_some());
         Some(Signed {
             kind: body.kind,
-            by: name(list.unwrap_or(&self.now), &record.key),
+            by: name(&list.unwrap_or(&self.now).signers, &record.key),
             on: day(record),
             reason: body.reason.clone(),
             about: about(record)
@@ -842,18 +845,18 @@ impl Judge {
     /// themselves a signer by it.
     fn is_audited_again(&self, commit: usize, version: Version, lost: &Record, loss: bool) -> bool {
         let before = &self.parents[commit];
-        let trusted = |key: &str| {
-            self.now.contains_key(key)
+        let trusted = |record: &Record| {
+            self.now.counts(record)
                 && before.iter().all(|parent| match self.standing(*parent) {
                     Standing::Nothing => true,
                     standing @ Standing::Lists(_) => {
-                        standing.last().is_some_and(|list| list.contains_key(key))
+                        standing.last().is_some_and(|list| list.counts(record))
                     }
                     Standing::Unclear => {
                         let mut first = self.introduced[&version].iter();
                         first.any(|at| {
                             let list = self.standing(*at).last();
-                            list.is_some_and(|list| list.contains_key(key))
+                            list.is_some_and(|list| list.counts(record))
                         })
                     }
                 })
@@ -869,14 +872,17 @@ impl Judge {
             .filter(|(_, record)| {
                 record.body.kind == Kind::Audit
                     && record.body.created > lost.body.created
-                    && trusted(&record.key)
+                    && trusted(record)
             })
             .filter(|(version, _)| since(version))
             .map(|(_, record)| record)
             .collect();
         let covered = |(path, was): (&str, Option<&Pin>)| {
+            let signers = &self.now.signers;
+            let area = self.config.area(path);
             again
                 .iter()
+                .filter(|record| signers.reaches(&record.key, path, area))
                 .flat_map(|record| about(record))
                 .any(|(named, now)| named == path && makes_up(loss, lost.body.kind, was, now))
         };
