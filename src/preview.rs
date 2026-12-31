@@ -124,6 +124,21 @@ impl Preview {
         }
     }
 
+    /// What changed in the file at `path` from `old` to `new`.
+    pub fn between(path: &str, old: &Side, new: &Side) -> Self {
+        let title = format!("{}  {} → {}", visible_path(path), old.about(), new.about());
+        if let Some(note) = without_lines(old, new) {
+            return Self::note(title, note);
+        }
+        let lines = diff(path, &visible(&old.content), &visible(&new.content));
+        Self {
+            title,
+            outline: Vec::new(),
+            body: Body::Text(Text::new(lines)),
+            height: 0,
+        }
+    }
+
     /// What was last recorded at a path that is gone, as lines taken out.
     fn removed(repo: &Repo, file: &File) -> Self {
         let Entry {

@@ -23,19 +23,22 @@ use crate::audit::{self, File, Report, State};
 use crate::code::Name;
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
 use crate::git::{Checkout, Repo, SUBMODULE};
+use crate::history::History;
 use crate::list::List;
 use crate::notes::{self, Note};
 use crate::preview::{Preview, compared, visible_line, visible_path, wrap};
-use crate::record::{self, Body, Kind};
+use crate::record::{self, Body, Kind, Pin};
 use crate::text::Text;
 use crate::version;
 
 mod editor;
+mod history;
 mod names;
 mod note;
 mod outline;
 mod tier;
 
+use history::View;
 use names::{Left, Names, Pick};
 use note::Draft;
 use tier::{Choice, Confirm};
@@ -62,6 +65,7 @@ g G            first, last
 E C            open, close all folders
 .              choose any file, or pass over them again
 t              change the tier of a file or folder
+H              who audited it when, and compare versions
 r              read the checkout again
 e              edit the file, then read it again
 M              all notes
@@ -91,6 +95,7 @@ o              the outline: choose, enter to go there
 m              write a note on this line
 e              open your editor at this line
 t              change the tier of this file
+H              who audited it when, and compare versions
 V              the version, and how it was built
 ← h  esc       back to the files";
 
@@ -166,6 +171,7 @@ enum Mode {
     Tier(Choice),
     /// Whether to write the edit that does it.
     Confirm(Confirm),
+    History(Box<View>),
     Leave,
 }
 
@@ -200,6 +206,10 @@ pub struct App {
     /// Where every jump was made, the last one last.
     left: Vec<Left>,
     notes: Vec<Note>,
+    /// Once somebody has asked for it.
+    history: Option<History>,
+    /// Files to audit again to repair the history, although their content may be audited.
+    again: BTreeSet<String>,
     selected: usize,
     top: usize,
     marks: BTreeMap<usize, Mark>,
@@ -251,6 +261,8 @@ impl App {
             names: Names::default(),
             left: Vec::new(),
             notes: Vec::new(),
+            history: None,
+            again: BTreeSet::new(),
             selected: 0,
             top: 0,
             marks: BTreeMap::new(),
@@ -328,8 +340,10 @@ impl App {
                 && !old.is_uncommitted(was)
                 && !self.is_uncommitted(is);
             // What is signed has another state now, and what it withdrew is no longer audited.
+            // An audited file is only marked to repair the history, which is read again too.
             if same
                 && was.state == is.state
+                && !matches!(is.state, State::Audited { .. })
                 && let Some(mark) = old.marks.remove(&from_file)
             {
                 self.marks.insert(to_file, mark);
@@ -459,7 +473,10 @@ impl App {
             Some((_, file)) if self.is_uncommitted(file) => {
                 "Not committed yet, so there is nothing to sign. Commit or undo it, then press r."
             }
-            Some((_, file)) if matches!(file.state, State::Audited { .. }) => {
+            Some((_, file))
+                if matches!(file.state, State::Audited { .. })
+                    && (kind != Kind::Audit || !self.again.contains(&file.entry.path)) =>
+            {
                 "This content is already audited."
             }
             Some((_, file)) if kind == Kind::Waive && file.entry.path == SIGNERS => {
@@ -531,6 +548,10 @@ impl App {
                 return Flow::Stay;
             }
             Mode::Confirm(confirm) => return self.confirm_key(confirm, key.code),
+            Mode::History(view) => {
+                self.history_key(view, key.code);
+                return Flow::Stay;
+            }
             Mode::Leave => {
                 return if key.code == KeyCode::Char('y') {
                     Flow::Quit
@@ -654,6 +675,7 @@ impl App {
             }
             KeyCode::Char('s') => return Flow::Sign,
             KeyCode::Char('t') => self.choose_tier(),
+            KeyCode::Char('H') => self.open_history(),
             KeyCode::Char('.') => {
                 self.every = !self.every;
                 let text = if self.every {
@@ -818,8 +840,15 @@ impl App {
             }
             return Flow::Stay;
         }
+        if let Mode::History(_) = &self.mode {
+            if let Mode::History(view) = std::mem::replace(&mut self.mode, Mode::Browse) {
+                self.message = None;
+                self.history_mouse(view, at, by);
+            }
+            return Flow::Stay;
+        }
         match &mut self.mode {
-            Mode::Browse | Mode::Pick(_) => {}
+            Mode::Browse | Mode::Pick(_) | Mode::History(_) => {}
             Mode::Tier(choice) => {
                 let picked = (by == 0).then(|| choice.at(at)).flatten();
                 if let Some(to) = picked {
@@ -925,7 +954,9 @@ impl App {
         .areas(frame.area());
         self.buttons.clear();
         self.draw_header(frame, header);
-        if self.reading {
+        if matches!(self.mode, Mode::History(_)) {
+            self.draw_history(frame, body);
+        } else if self.reading {
             self.tree_area = Rect::default();
             let left = self.draw_outline(frame, body);
             self.draw_preview(frame, left);
@@ -946,7 +977,7 @@ impl App {
             Mode::Note(draft) => Self::draw_note(frame, draft),
             Mode::Tier(_) => self.draw_tiers(frame),
             Mode::Confirm(_) => self.draw_confirm(frame),
-            Mode::Browse | Mode::Leave => {}
+            Mode::Browse | Mode::History(_) | Mode::Leave => {}
         }
     }
 
@@ -1137,58 +1168,8 @@ impl App {
 
     fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
         self.load();
-        let color = if self.reading { ACCENT } else { MUTED };
-        let Some(preview) = self.previews.get_mut(&self.selected) else {
-            return;
-        };
-        let rows = title_rows(&preview.title, area);
-        let title = if rows.is_empty() {
-            format!(" {} ", preview.title)
-        } else {
-            String::new()
-        };
-        let block = pane(title, color);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let [head, rule, body] = Layout::vertical([
-            Constraint::Length(rows.len() as u16),
-            Constraint::Length(u16::from(!rows.is_empty())),
-            Constraint::Fill(1),
-        ])
-        .areas(inner);
-        frame.render_widget(Paragraph::new(rows), head);
-        frame.render_widget("─".repeat(rule.width.into()).fg(MUTED), rule);
-        preview.render(body, frame.buffer_mut(), self.reading);
-        self.preview_area = body;
-        if let Some((top, height, all)) = preview.text().and_then(|text| text.position()) {
-            let last = all - height;
-            let hidden = preview.text().map_or(0, |text| text.hidden());
-            let seen = match hidden {
-                0 => format!(" {}% ", (top + height) * 100 / all),
-                _ => format!(" {}%, {hidden} folded ", (top + height) * 100 / all),
-            };
-            let end = Rect {
-                x: area.right().saturating_sub(seen.len() as u16 + 2),
-                y: area.bottom().saturating_sub(1),
-                width: seen.len() as u16,
-                height: 1,
-            };
-            frame.render_widget(seen.fg(color), end.intersection(area));
-            let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(Some("│"))
-                .track_style(Style::new().fg(color))
-                .thumb_symbol("┃")
-                .thumb_style(Style::new().fg(ACCENT));
-            let edge = Rect {
-                width: body.width + 1,
-                ..body
-            };
-            let mut state = ScrollbarState::new(last + 1)
-                .position(top)
-                .viewport_content_length(height);
-            frame.render_stateful_widget(bar, edge, &mut state);
+        if let Some(preview) = self.previews.get_mut(&self.selected) {
+            self.preview_area = draw_open(frame, area, preview, self.reading);
         }
     }
 
@@ -1201,6 +1182,9 @@ impl App {
         }
         if let Some((color, message)) = &self.message {
             return format!(" {message}").fg(*color).into();
+        }
+        if matches!(self.mode, Mode::History(_)) {
+            return self.history_status();
         }
         if self
             .current()
@@ -1252,7 +1236,7 @@ impl App {
 
     /// The keys that do something now. They can be clicked too.
     fn draw_keys(&mut self, frame: &mut Frame, area: Rect) {
-        match self.mode {
+        match &self.mode {
             Mode::Reason(..) | Mode::Note(_) => {
                 frame.render_widget(" enter to confirm, esc to cancel".fg(MUTED), area);
                 return;
@@ -1267,6 +1251,16 @@ impl App {
             }
             Mode::Confirm(_) => {
                 frame.render_widget(" y to write it, esc to cancel".fg(MUTED), area);
+                return;
+            }
+            Mode::History(view) => {
+                let keys = if view.is_difference() {
+                    " ↑ ↓ to read, c next change, esc back to the history"
+                } else {
+                    " enter to compare with now, v to start from this version, n next problem, tab all \
+                     or this path, esc to leave"
+                };
+                frame.render_widget(cut_to(keys.fg(MUTED).into(), area.width), area);
                 return;
             }
             Mode::Leave => return,
@@ -1303,6 +1297,15 @@ impl App {
             }
         } else {
             button(KeyCode::Enter, "enter", "open", MUTED);
+        }
+        let again = file.is_some_and(|file| self.again.contains(&file.entry.path));
+        if again && !file.is_some_and(File::needs_review) {
+            let does = if mark.is_some() {
+                "unmark"
+            } else {
+                "audit again"
+            };
+            button(KeyCode::Char('a'), "a", does, MUTED);
         }
         if file.is_some_and(File::needs_review) {
             let (audit, waive) = match mark {
@@ -1342,9 +1345,64 @@ impl App {
         }
         // Last, because it is the one to miss least on a narrow screen.
         button(KeyCode::Char('t'), "t", "tier", MUTED);
+        button(KeyCode::Char('H'), "H", "history", MUTED);
         self.buttons = buttons;
         frame.render_widget(Line::from(spans), area);
     }
+}
+
+/// Draw a file in a pane, and return where its text is.
+fn draw_open(frame: &mut Frame, area: Rect, preview: &mut Preview, reading: bool) -> Rect {
+    let color = if reading { ACCENT } else { MUTED };
+    let rows = title_rows(&preview.title, area);
+    let title = if rows.is_empty() {
+        format!(" {} ", preview.title)
+    } else {
+        String::new()
+    };
+    let block = pane(title, color);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [head, rule, body] = Layout::vertical([
+        Constraint::Length(rows.len() as u16),
+        Constraint::Length(u16::from(!rows.is_empty())),
+        Constraint::Fill(1),
+    ])
+    .areas(inner);
+    frame.render_widget(Paragraph::new(rows), head);
+    frame.render_widget("─".repeat(rule.width.into()).fg(MUTED), rule);
+    preview.render(body, frame.buffer_mut(), reading);
+    if let Some((top, height, all)) = preview.text().and_then(|text| text.position()) {
+        let last = all - height;
+        let hidden = preview.text().map_or(0, |text| text.hidden());
+        let seen = match hidden {
+            0 => format!(" {}% ", (top + height) * 100 / all),
+            _ => format!(" {}%, {hidden} folded ", (top + height) * 100 / all),
+        };
+        let end = Rect {
+            x: area.right().saturating_sub(seen.len() as u16 + 2),
+            y: area.bottom().saturating_sub(1),
+            width: seen.len() as u16,
+            height: 1,
+        };
+        frame.render_widget(seen.fg(color), end.intersection(area));
+        let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(Style::new().fg(color))
+            .thumb_symbol("┃")
+            .thumb_style(Style::new().fg(ACCENT));
+        let edge = Rect {
+            width: body.width + 1,
+            ..body
+        };
+        let mut state = ScrollbarState::new(last + 1)
+            .position(top)
+            .viewport_content_length(height);
+        frame.render_stateful_widget(bar, edge, &mut state);
+    }
+    body
 }
 
 /// What the marked words of a help text look like: `# ` starts a heading.

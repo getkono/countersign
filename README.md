@@ -88,6 +88,35 @@ pass over files that nobody reviews. Press `.` to make them stop there too.
 - A path that no scope lists goes into the scope named like its folder, which is made when there is none. A
   file at the top of the repository goes into the scope `root`. Renaming or removing scopes, and changing `base`, is done by hand.
 
+### Looking back
+
+```sh
+countersign log [PATH]              # who audited what, when
+countersign diff PATH [FROM [TO]]   # what changed between two audited versions
+```
+
+`log` draws the commits that changed `.countersign/` as a graph, with their forks and merges. `diff` starts
+from the last audited content and compares it with what `check` looks at. Name a record from the `log`, or
+the start of its name, to use that version instead. It exits 0 when both are the same, 1 when they differ
+and 2 when it cannot tell.
+
+In the review, press `H` on a file or folder for the same graph, and `tab` for the history of everything.
+`enter` compares a version with what is there now. Press `v` on one first to compare it with another.
+
+`log` always shows what was done to the records, whatever path you ask for: one that was altered or deleted,
+that has no valid signature, or whose key was not on the list of signers. It exits 1 while any of that is not
+repaired, 0 once all of it is, and 2 when it cannot tell, as in a shallow clone. What happened stays in the
+graph. To repair:
+
+- Bring back an altered or deleted record as it was, with `git checkout COMMIT -- .countersign/records`.
+- Or audit every file it names again, also when `check` asks for nothing. After `H` has found the problem, `a`
+  works on those files even though their content is audited. The key must have been on the list before the
+  damage and be on it now, so nobody can repair how they made themselves a signer.
+- Delete a record that never counted.
+
+This says nothing about whether you may release. `check` never looks at the history, and `log` cannot see
+commits that were taken out of it, by a force push for example.
+
 ### When you cannot sign
 
 No time to audit something that must ship? Press `w` to **waive** it: you sign that this exact version may
@@ -177,7 +206,7 @@ conflict.
 - **It is not tamper-proof.** Someone who can push can remove the check from CI. It stops accidents and
   makes approvals attributable.
 - **It knows a removed file only by its records.** Delete a file together with every record of what
-  it held and nothing is left to miss it. Look twice at a commit that deletes anything in `records/`.
+  it held and `check` has nothing left to miss it. `countersign log` does show that a record is gone.
 - **It sees files, not behavior.** Code outside every scope can change what locked code does: a
   dependency, a feature flag, the compiler, or a new file that a locked one starts to include. In that
   last case the including line does need review, and its diff is where you would notice. Audit in

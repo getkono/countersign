@@ -4049,3 +4049,136 @@ fn log_never_makes_check_pass() {
     assert_eq!(repo.cli(&["check"]).0, 1);
     assert_eq!(repo.waiting(), [CONFIG, SIGNERS, "a/one.rs", "a/two.rs"]);
 }
+
+#[test]
+fn the_tui_shows_the_history_and_compares_versions() {
+    let (repo, first, second) = audited_twice();
+    repo.write("a/one.rs", "fn one() { third() }\n");
+    repo.commit("edit again");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    // It starts at a/one.rs, the only file waiting.
+    press(&mut app, "H");
+    let said = screen(&mut app);
+    for part in [
+        "history of a/one.rs",
+        &format!("by alice, record {first}"),
+        &format!("by alice, record {second}"),
+        "and 4 files elsewhere",
+        "the history is whole.",
+        "enter to compare with now",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("a/two.rs"), "{said}");
+
+    // The newest version is chosen, and compared with now.
+    press(&mut app, "\n");
+    let said = screen(&mut app);
+    for part in [&second as &str, "second()", "third()", "→ now, in"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let esc = |app: &mut App| app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    esc(&mut app);
+
+    // From the first version to the second. Rows that are no version are not compared.
+    press(&mut app, "jjj");
+    press(&mut app, "v");
+    let said = screen(&mut app);
+    assert!(said.contains("compare from here"), "{said}");
+    press(&mut app, "kkk\n");
+    let said = screen(&mut app);
+    for part in ["first()", "second()", &first, &second] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("third()"), "{said}");
+    esc(&mut app);
+    press(&mut app, "g\n");
+    let said = screen(&mut app);
+    assert!(said.contains("Choose a file below a record."), "{said}");
+
+    app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    let said = screen_of(&mut app, 110, 40);
+    assert!(said.contains("history of everything"), "{said}");
+    assert!(said.contains("a/two.rs"), "{said}");
+    press(&mut app, "n");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("Nothing after this is left to repair."),
+        "{said}"
+    );
+    // One esc for the version to start from, one for the history.
+    esc(&mut app);
+    esc(&mut app);
+    assert!(screen(&mut app).contains(" files "));
+}
+
+#[test]
+fn the_tui_audits_again_what_the_history_lacks() {
+    let (repo, first, _) = audited_twice();
+    delete(&repo, &first);
+    repo.commit("tamper");
+    log(&repo, 1, &["not repaired"]);
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, ".");
+    while !screen(&mut app).contains("fn one() { second() }") {
+        press(&mut app, "j");
+    }
+    press(&mut app, "a");
+    let said = screen(&mut app);
+    assert!(said.contains("already audited"), "{said}");
+
+    press(&mut app, "HG");
+    press(&mut app, "N");
+    let said = screen(&mut app);
+    assert!(
+        said.contains(&format!("! deleted record {first}")),
+        "{said}"
+    );
+    assert!(
+        said.contains("1 of 1 problems in the history not repaired"),
+        "{said}"
+    );
+    press(&mut app, "q");
+    assert!(screen(&mut app).contains("audit again"));
+    press(&mut app, "a");
+    assert_eq!(press(&mut app, "s"), Flow::Sign);
+    let bodies = app.bodies();
+    record::sign(&repo.repo(), &repo.key("alice"), &bodies[0], |_| true).unwrap();
+    log(&repo, 0, &["was audited again"]);
+    // Nothing is marked once it is signed.
+    let mut fresh = App::new(repo.repo(), repo.report(), "HEAD");
+    fresh.resume(app);
+    assert!(!screen(&mut fresh).contains("sign 1 marked"));
+}
+
+#[test]
+fn the_tui_wraps_the_history_and_spells_out_what_a_terminal_would_hide() {
+    let repo = Fixture::new("sha256");
+    let path = format!("a/{}\u{202e}end.rs", "long".repeat(30));
+    repo.write(&path, "\n");
+    repo.commit(&format!(
+        "a subject {}\u{202e}",
+        "with many words ".repeat(9)
+    ));
+    repo.sign_all("alice");
+    repo.commit("audit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "H");
+    app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    let said = screen_of(&mut app, 60, 60);
+    assert!(said.contains("⟨U+202E⟩end.rs"), "{said}");
+    assert!(!said.contains('\u{202e}'), "{said}");
+}
+
+#[test]
+fn the_mouse_opens_a_version_in_the_history() {
+    let (repo, _, _) = audited_twice();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "H");
+    app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    screen(&mut app);
+    click(&mut app, "a/two.rs");
+    click(&mut app, "a/two.rs");
+    let said = screen(&mut app);
+    assert!(said.contains("Both are the same."), "{said}");
+}
