@@ -537,7 +537,8 @@ impl Edit {
     /// Put `path` in the tier `to` as far as patterns for exactly `path` can. `files` are the ones it
     /// stands for.
     fn set(&mut self, path: &str, files: &[&str], to: Tier) -> Result<()> {
-        let mut pattern = globset::escape(path);
+        // `escape` leaves a backslash as it is, which would escape what follows it.
+        let mut pattern = globset::escape(path).replace('\\', r"\\");
         if path.ends_with('/') {
             pattern.push_str("**");
         }
@@ -777,6 +778,7 @@ mod tests {
         "a/one.rs",
         "a/sub/two.rs",
         "b/one.rs",
+        r"b/w\z.rs",
         "b/{x}*.rs",
         "top.rs",
     ];
@@ -802,7 +804,15 @@ mod tests {
         let tiers = [Tier::Locked, Tier::Warn, Tier::Generated, Tier::Outside];
         // The other path keeps the scope from running empty.
         let start = "[scope.a]\npaths = ['a/**']\n[scope.b]\npaths = ['b/one.rs']\n";
-        for path in ["a/one.rs", "a/sub/", "b/", "b/{x}*.rs", "top.rs"] {
+        let paths = [
+            "a/one.rs",
+            "a/sub/",
+            "b/",
+            r"b/w\z.rs",
+            "b/{x}*.rs",
+            "top.rs",
+        ];
+        for path in paths {
             for from in tiers {
                 for to in tiers {
                     // `b/` outside would leave its scope empty.
