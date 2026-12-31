@@ -1,5 +1,6 @@
 //! Signed records: one TOML file per review, with an SSH signature beside it.
 
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{RECORDS, from_toml};
 use crate::git::{Entry, Repo, SUBMODULE};
+use crate::parallel;
 use crate::preview::visible_path;
 
 /// Keeps a signature made for anything else from counting here.
@@ -25,6 +27,16 @@ pub enum Kind {
     Waive,
     /// Takes back every audit and waiver of the content it names.
     Withdraw,
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Audit => "audited",
+            Self::Waive => "waived",
+            Self::Withdraw => "withdrawn",
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,36 +128,59 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
     if !dir.is_dir() {
         return Ok((records, broken));
     }
+    let mut paths = Vec::new();
     for file in fs::read_dir(&dir)? {
         let path = file?.path();
-        if path.extension().is_none_or(|ext| ext != "toml") {
-            continue;
-        }
-        let id = path.file_stem().unwrap_or_default().to_string_lossy();
-        let shown = visible_path(&id);
-        let bytes = fs::read(&path)?;
-        let Some(key) = verify(&bytes, &path.with_extension("toml.sig"))? else {
-            broken.push(format!("record {shown}: missing or invalid signature"));
-            continue;
-        };
-        match parse(&bytes) {
-            Ok(Parsed::Body(body)) => records.push(Record {
-                id: id.into_owned(),
-                key,
-                body,
-            }),
-            Ok(Parsed::Newer(version)) => {
-                bail!("record {shown} is format {version}; this countersign is too old to read it")
-            }
-            Err(err) => broken.push(format!("record {shown}: {err}")),
+        if path.extension().is_some_and(|ext| ext == "toml") {
+            paths.push(path);
         }
     }
-    // At the same instant a withdrawal is last, so that a tie blocks.
-    records.sort_by_cached_key(|record| {
-        let withdraws = record.body.kind == Kind::Withdraw;
-        (record.body.created, withdraws, record.id.clone())
-    });
+    // Checking a signature runs a program, which is nearly all of the time this takes.
+    for read in parallel::map(&paths, || (), |(), path| read(path))? {
+        match read {
+            Ok(record) => records.push(record),
+            Err(why) => broken.push(why),
+        }
+    }
+    records.sort_by_cached_key(order);
     Ok((records, broken))
+}
+
+/// What to sort records by to have the oldest first.
+pub(crate) fn order(record: &Record) -> (jiff::Timestamp, bool, String) {
+    // At the same instant a withdrawal is last, so that a tie blocks.
+    let withdraws = record.body.kind == Kind::Withdraw;
+    (record.body.created, withdraws, record.id.clone())
+}
+
+/// The record at `path`, or a line that says why it cannot be read or believed.
+fn read(path: &Path) -> Result<std::result::Result<Record, String>> {
+    let id = path.file_stem().unwrap_or_default().to_string_lossy();
+    judge(&id, &fs::read(path)?, &path.with_extension("toml.sig"))
+}
+
+/// The record `id` with the content `bytes` and the signature in the file `sig`, or a line that says why
+/// it cannot be read or believed.
+pub(crate) fn judge(
+    id: &str,
+    bytes: &[u8],
+    sig: &Path,
+) -> Result<std::result::Result<Record, String>> {
+    let shown = visible_path(id);
+    let Some(key) = verify(bytes, sig)? else {
+        return Ok(Err(format!("record {shown}: missing or invalid signature")));
+    };
+    match parse(bytes) {
+        Ok(Parsed::Body(body)) => Ok(Ok(Record {
+            id: id.to_owned(),
+            key,
+            body,
+        })),
+        Ok(Parsed::Newer(version)) => {
+            bail!("record {shown} is format {version}; this countersign is too old to read it")
+        }
+        Err(err) => Ok(Err(format!("record {shown}: {err}"))),
+    }
 }
 
 enum Parsed {

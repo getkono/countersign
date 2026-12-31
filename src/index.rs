@@ -10,6 +10,7 @@ use karet_treesitter::ParserPool;
 
 use crate::code::{Code, IMPL, Name};
 use crate::git::{Entry, Repo, SUBMODULE};
+use crate::parallel;
 use crate::preview::in_word;
 
 /// Larger files are data. They are left out, and `Index::skipped` says how many.
@@ -89,7 +90,7 @@ impl Index {
             })
             .collect();
         let mut names: HashMap<String, Vec<Site>> = HashMap::new();
-        for (file, found) in definitions(&sources).into_iter().enumerate() {
+        for (file, found) in definitions(&sources)?.into_iter().enumerate() {
             for name in found {
                 names.entry(name.name).or_default().push(Site {
                     file,
@@ -201,33 +202,17 @@ fn is_module(path: &str, name: &str) -> bool {
 }
 
 /// What each of `sources` defines. Headings and keys of data are not names that code uses.
-fn definitions(sources: &[Source]) -> Vec<Vec<Name>> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let read = || {
-        let (mut pool, mut outlines) = (ParserPool::new(), OutlineExtractor::new());
-        let mut found = Vec::new();
-        loop {
-            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(Source { path, text }) = sources.get(index) else {
-                return found;
-            };
-            let code = Code::parse(&mut pool, path, text);
-            let mut names = code.map_or(Vec::new(), |code| code.names(&mut outlines));
+fn definitions(sources: &[Source]) -> Result<Vec<Vec<Name>>> {
+    parallel::map(
+        sources,
+        || (ParserPool::new(), OutlineExtractor::new()),
+        |(pool, outlines), Source { path, text }| {
+            let code = Code::parse(pool, path, text);
+            let mut names = code.map_or(Vec::new(), |code| code.names(outlines));
             names.retain(|name| ![IMPL, "#", "·"].contains(&name.kind));
-            found.push((index, names));
-        }
-    };
-    let mut found: Vec<(usize, Vec<Name>)> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(read)).collect();
-        let join = |thread: std::thread::ScopedJoinHandle<'_, _>| match thread.join() {
-            Ok(found) => found,
-            Err(panic) => std::panic::resume_unwind(panic),
-        };
-        threads.into_iter().flat_map(join).collect()
-    });
-    found.sort_by_key(|(index, _)| *index);
-    found.into_iter().map(|(_, names)| names).collect()
+            Ok(names)
+        },
+    )
 }
 
 #[cfg(test)]

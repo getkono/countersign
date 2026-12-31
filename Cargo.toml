@@ -10,7 +10,7 @@ repository = "https://github.com/getkono/countersign"
 readme = "README.md"
 keywords = ["audit", "review", "release", "ssh", "tui"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["/src", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
+include = ["/build.rs", "/src", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 
 [dependencies]
 anyhow = "1"
@@ -43,10 +43,9 @@ karet-treesitter = { version = "0.8", features = [
 ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
-toml = "1"
-
-[dev-dependencies]
 tempfile = "3"
+toml = "1"
+toml_edit = "0.25"
 
 [lints.rust]
 unsafe_code = "forbid"
