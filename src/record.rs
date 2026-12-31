@@ -142,25 +142,37 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
             Err(why) => broken.push(why),
         }
     }
-    // At the same instant a withdrawal is last, so that a tie blocks.
-    records.sort_by_cached_key(|record| {
-        let withdraws = record.body.kind == Kind::Withdraw;
-        (record.body.created, withdraws, record.id.clone())
-    });
+    records.sort_by_cached_key(order);
     Ok((records, broken))
+}
+
+/// What to sort records by to have the oldest first.
+pub(crate) fn order(record: &Record) -> (jiff::Timestamp, bool, String) {
+    // At the same instant a withdrawal is last, so that a tie blocks.
+    let withdraws = record.body.kind == Kind::Withdraw;
+    (record.body.created, withdraws, record.id.clone())
 }
 
 /// The record at `path`, or a line that says why it cannot be read or believed.
 fn read(path: &Path) -> Result<std::result::Result<Record, String>> {
     let id = path.file_stem().unwrap_or_default().to_string_lossy();
-    let shown = visible_path(&id);
-    let bytes = fs::read(path)?;
-    let Some(key) = verify(&bytes, &path.with_extension("toml.sig"))? else {
+    judge(&id, &fs::read(path)?, &path.with_extension("toml.sig"))
+}
+
+/// The record `id` with the content `bytes` and the signature in the file `sig`, or a line that says why
+/// it cannot be read or believed.
+pub(crate) fn judge(
+    id: &str,
+    bytes: &[u8],
+    sig: &Path,
+) -> Result<std::result::Result<Record, String>> {
+    let shown = visible_path(id);
+    let Some(key) = verify(bytes, sig)? else {
         return Ok(Err(format!("record {shown}: missing or invalid signature")));
     };
-    match parse(&bytes) {
+    match parse(bytes) {
         Ok(Parsed::Body(body)) => Ok(Ok(Record {
-            id: id.into_owned(),
+            id: id.to_owned(),
             key,
             body,
         })),

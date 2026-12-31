@@ -150,6 +150,8 @@ struct Trust {
     approved: Option<Approval>,
     /// The records whose change of the list counts, oldest first.
     changes: Vec<String>,
+    /// The list the first of them approved.
+    first: Signers,
     signers: Signers,
 }
 
@@ -327,6 +329,7 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
         Followed::Nothing => Ok(Trust {
             approved: None,
             changes: Vec::new(),
+            first: Signers::new(),
             signers: current.map_or_else(|| Ok(Signers::new()), |_| written())?,
         }),
         Followed::Changes(changes, signers) => {
@@ -342,10 +345,22 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
                     .iter()
                     .map(|(record, _)| record.id.clone())
                     .collect(),
+                first: list(changes[0].1)?,
                 signers,
             })
         }
     }
+}
+
+/// The first list of signers that `records`, oldest first, approve, and the one that counts now.
+///
+/// `None` when nobody has signed one. Unlike a report, this does not fall back on the list as written.
+pub(crate) fn approved_lists(
+    repo: &Repo,
+    records: &[Record],
+) -> Result<Option<(Signers, Signers)>> {
+    let trust = trust(repo, records, repo.worktree_entry(SIGNERS)?.as_ref())?;
+    Ok(trust.approved.map(|_| (trust.first, trust.signers)))
 }
 
 /// What a record says about one path.

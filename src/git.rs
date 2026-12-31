@@ -172,10 +172,71 @@ impl Repo {
         Ok(found)
     }
 
+    /// The same as `run`, but no object is replaced by another one that this clone has for it.
+    pub fn run_as_committed(&self, args: &[&str]) -> Result<Vec<u8>> {
+        self.run(&[&["--no-replace-objects"], args].concat())
+    }
+
+    /// The content of each blob as it was committed, read in one process. It is an error to lack one.
+    pub fn committed(&self, ids: BTreeSet<String>) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut found = BTreeMap::new();
+        let args = ["--no-replace-objects", "cat-file", "--batch"];
+        self.batch(&args, ids.clone(), |id, _, content| {
+            let mut bytes = Vec::new();
+            content.read_to_end(&mut bytes)?;
+            found.insert(id.to_owned(), bytes);
+            Ok(())
+        })?;
+        if let Some(id) = ids.iter().find(|id| !found.contains_key(*id)) {
+            bail!("blob {id} is not in this clone");
+        }
+        Ok(found)
+    }
+
+    /// The ID of the folder `path` in each of `commits`, or `None` for one without it.
+    pub fn folders(&self, commits: &[&str], path: &str) -> Result<Vec<Option<String>>> {
+        let asked: String = commits
+            .iter()
+            .flat_map(|id| [id, ":", path, "\n"])
+            .collect();
+        let mut child = Command::new("git")
+            .current_dir(&self.root)
+            .args(["--no-replace-objects", "cat-file", "--batch-check"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("could not run git")?;
+        let mut stdin = child.stdin.take().context("no stdin")?;
+        let mut stdout = child.stdout.take().context("no stdout")?;
+        let mut said = String::new();
+        std::thread::scope(|scope| {
+            // As in `batch`, both must happen at once.
+            scope.spawn(move || stdin.write_all(asked.as_bytes()));
+            stdout.read_to_string(&mut said)
+        })?;
+        if !child.wait()?.success() || said.lines().count() != commits.len() {
+            bail!("git cat-file failed");
+        }
+        let folder = |line: &str| {
+            let (id, rest) = line.split_once(' ')?;
+            rest.starts_with("tree ").then(|| id.to_owned())
+        };
+        Ok(said.lines().map(folder).collect())
+    }
+
     /// Give `each` the ID, size and content of each blob, read in one process. Blobs this clone lacks
     /// are left out.
     pub fn blobs(
         &self,
+        ids: BTreeSet<String>,
+        each: impl FnMut(&str, u64, &mut dyn Read) -> std::io::Result<()>,
+    ) -> Result<()> {
+        self.batch(&["cat-file", "--batch"], ids, each)
+    }
+
+    fn batch(
+        &self,
+        args: &[&str],
         ids: BTreeSet<String>,
         each: impl FnMut(&str, u64, &mut dyn Read) -> std::io::Result<()>,
     ) -> Result<()> {
@@ -184,7 +245,7 @@ impl Repo {
         let asked: String = ids.iter().flat_map(|id| [id, "\n"]).collect();
         let mut child = Command::new("git")
             .current_dir(&self.root)
-            .args(["cat-file", "--batch"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use countersign::audit::{self, Report, State, Version, read};
 use countersign::config::{CONFIG, Config, Paths, SIGNERS, Tier, plan, starter};
 use countersign::git::Repo;
+use countersign::history::History;
 use countersign::preview::{Side, difference, visible_line, visible_path};
 use countersign::record::Kind;
 use countersign::{notes, record, tui, version};
@@ -39,6 +40,15 @@ enum Command {
     Notice,
     /// Print the notes written on lines in the review, each with its place, for an agent to work through
     Notes,
+    /// Show who audited what, and when, as a graph of the commits that changed `.countersign/`
+    ///
+    /// Whatever is wrong with the records is always shown: one that was altered or deleted, that has no
+    /// valid signature, or whose key might not sign. Exits 0 when nothing is or all of it is repaired, 1
+    /// when not, 2 when that is unknown.
+    Log {
+        /// Only show records that name this file, or one in this folder
+        path: Option<PathBuf>,
+    },
     /// Show what changed in a file between two versions that records name
     ///
     /// By default from the last audited content to what `check` looks at now. `countersign log PATH`
@@ -104,6 +114,7 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Some(Command::Notice) => notice(&repo).map(|()| true),
         Some(Command::Notes) => notes::print(&repo).map(|()| true),
+        Some(Command::Log { path }) => log(&repo, path.as_deref()),
         Some(Command::Diff { path, from, to }) => {
             diff(&repo, &path, from.as_deref(), to.as_deref())
         }
@@ -121,6 +132,28 @@ fn config_text(repo: &Repo) -> Result<String> {
         bail!("{CONFIG} is missing; run `countersign init`");
     }
     read(repo, CONFIG)
+}
+
+/// Says whether nothing is wrong with the records, or no longer.
+fn log(repo: &Repo, path: Option<&Path>) -> Result<bool> {
+    let path = path.map_or_else(|| Ok(String::new()), |path| in_repo(repo, path))?;
+    let history = History::load(repo)?;
+    let rows = history.rows(&path);
+    for row in &rows {
+        println!("{}", format!("{} {}", row.lanes, row.text).trim_end());
+    }
+    if !rows.iter().any(|row| row.version.is_some()) {
+        let about = match path.as_str() {
+            "" => "anything".to_owned(),
+            path => visible_path(path),
+        };
+        println!("No record is about {about}.");
+    }
+    if history.unclear.is_some() {
+        bail!("{}", history.verdict());
+    }
+    println!("countersign: {}", history.verdict());
+    Ok(history.open() == 0)
 }
 
 /// Says whether both versions are the same.

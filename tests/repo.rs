@@ -3639,3 +3639,413 @@ fn diff_spells_out_modes_removals_and_what_a_terminal_would_hide() {
     assert_eq!(code, 1, "{said}");
     assert!(said.contains("\n+# more\n"), "{said}");
 }
+
+/// The files of the record `id`.
+fn record_files(repo: &Fixture, id: &str) -> [PathBuf; 2] {
+    let folder = repo.root().join(RECORDS);
+    [format!("{id}.toml"), format!("{id}.toml.sig")].map(|name| folder.join(name))
+}
+
+fn log(repo: &Fixture, code: i32, parts: &[&str]) -> String {
+    let (found, said) = repo.cli(&["log"]);
+    assert_eq!(found, code, "{said}");
+    for part in parts {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    said
+}
+
+/// Everything audited, and then `a/one.rs` twice more, in a commit each, with the IDs of the last two.
+fn audited_twice() -> (Fixture, String, String) {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { first() }\n");
+    repo.commit("first edit");
+    let first = signed_id(&repo, || repo.sign_all("alice"));
+    repo.commit("audit once more");
+    repo.write("a/one.rs", "fn one() { second() }\n");
+    repo.commit("edit");
+    let second = signed_id(&repo, || repo.sign_all("alice"));
+    repo.commit("audit again");
+    (repo, first, second)
+}
+
+fn delete(repo: &Fixture, id: &str) {
+    for file in record_files(repo, id) {
+        fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn log_says_who_audited_what_and_when() {
+    both(|repo| {
+        log(repo, 0, &["No record is about anything."]);
+        let id = signed_id(repo, || repo.sign_all("alice"));
+        // What is signed counts before it is committed.
+        log(repo, 0, &["the checkout, not committed", &id]);
+        repo.commit("audit\u{202e} of all");
+        repo.write("b/other.rs", "fn other() { again() }\n");
+        repo.commit("not about audits");
+        repo.sign("alice", Kind::Withdraw, &["a/one.rs"]);
+        repo.commit("take it back");
+        let said = log(
+            repo,
+            0,
+            &[
+                "audit⟨U+202E⟩ of all",
+                &format!("by alice, record {id}"),
+                "│    a/one.rs",
+                "withdrawn 20",
+                "why: urgent",
+                "changed .countersign/config.toml",
+                "the history is whole.",
+            ],
+        );
+        assert!(!said.contains("not about audits"), "{said}");
+        let (newer, older) = (said.find("withdrawn 20"), said.find("audited 20"));
+        assert!(newer.unwrap() < older.unwrap(), "{said}");
+    });
+}
+
+#[test]
+fn log_of_a_path_leaves_out_what_is_about_others() {
+    let (repo, first, second) = audited_twice();
+    let (code, said) = repo.cli(&["log", "a/two.rs"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains(&first) && !said.contains(&second), "{said}");
+    assert!(
+        said.contains("a/two.rs") && !said.contains("a/one.rs"),
+        "{said}"
+    );
+    assert!(said.contains("and 4 files elsewhere"), "{said}");
+    let (_, said) = repo.cli(&["log", "a"]);
+    assert!(said.contains(&second), "{said}");
+    let (code, said) = repo.cli(&["log", "b"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("No record is about b."), "{said}");
+
+    // What is wrong is shown for any path, and fails for any path.
+    delete(&repo, &second);
+    repo.commit("tamper");
+    let (code, said) = repo.cli(&["log", "b"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.contains(&format!("! deleted record {second}")),
+        "{said}"
+    );
+}
+
+#[test]
+fn log_draws_forks_and_merges() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["switch", "-q", "-c", "side"]);
+    repo.write("a/one.rs", "fn one() { side() }\n");
+    repo.commit("edit one");
+    repo.sign_all("alice");
+    repo.commit("audit one");
+    repo.git(&["switch", "-q", "master"]);
+    repo.write("a/two.rs", "fn two() { main() }\n");
+    repo.commit("edit two");
+    repo.sign_all("alice");
+    repo.commit("audit two");
+    repo.git(&["merge", "-q", "--no-edit", "side"]);
+    let said = log(&repo, 0, &["├─╮", "├─╯", "Merge branch 'side'"]);
+    assert_eq!(said.matches('●').count(), 5, "{said}");
+}
+
+#[test]
+fn a_deleted_record_is_shown_until_it_is_restored() {
+    let (repo, first, second) = audited_twice();
+    delete(&repo, &first);
+    // Not committed yet, and shown already.
+    log(&repo, 1, &["not committed", "! deleted record"]);
+    repo.commit("tamper");
+    // `check` cannot miss it for the file, whose second audit is still there.
+    assert!(!repo.waiting().contains(&"a/one.rs".to_owned()));
+    let gone = format!("! deleted record {first}, audited");
+    log(&repo, 1, &[&gone, "not repaired", "1 of 1 problems"]);
+
+    repo.git(&["checkout", "-q", "HEAD^", "--", RECORDS]);
+    repo.commit("restore");
+    let said = log(
+        &repo,
+        0,
+        &[
+            &gone,
+            "repaired: it is back",
+            &format!("restored record {first}"),
+        ],
+    );
+    assert!(
+        said.contains("1 problem in the history, and it is repaired."),
+        "{said}"
+    );
+    assert!(said.contains(&second), "{said}");
+}
+
+#[test]
+fn a_deleted_record_is_repaired_by_auditing_everything_it_named_again() {
+    let (repo, _, second) = audited_twice();
+    delete(&repo, &second);
+    repo.commit("tamper");
+    log(&repo, 1, &["not repaired"]);
+    repo.sign("alice", Kind::Waive, &["a/one.rs"]);
+    log(&repo, 1, &["not repaired"]);
+    repo.sign("alice", Kind::Audit, &["a/two.rs"]);
+    log(&repo, 1, &["not repaired"]);
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    // Before it is committed too.
+    log(
+        &repo,
+        0,
+        &[&format!("! deleted record {second}"), "was audited again"],
+    );
+    repo.commit("audit again");
+    log(&repo, 0, &["1 problem in the history, and it is repaired."]);
+
+    // Now all the others too. One of the five files that they name is not enough.
+    for path in repo.records() {
+        fs::remove_file(path).unwrap();
+    }
+    repo.commit("tamper more");
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    log(&repo, 1, &["not repaired"]);
+    repo.sign(
+        "alice",
+        Kind::Audit,
+        &[CONFIG, SIGNERS, "a/Cargo.toml", "a/one.rs", "a/two.rs"],
+    );
+    log(&repo, 0, &["problems in the history, all repaired."]);
+}
+
+#[test]
+fn an_audit_from_before_the_deletion_repairs_nothing() {
+    let (repo, first, _) = audited_twice();
+    repo.sign(
+        "alice",
+        Kind::Audit,
+        &[CONFIG, SIGNERS, "a/Cargo.toml", "a/one.rs", "a/two.rs"],
+    );
+    repo.commit("audit all again");
+    delete(&repo, &first);
+    repo.commit("tamper");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    log(&repo, 1, &["not repaired"]);
+}
+
+#[test]
+fn an_altered_record_is_shown_until_it_is_put_right() {
+    for signature in [false, true] {
+        let (repo, _, second) = audited_twice();
+        let [record, sig] = record_files(&repo, &second);
+        let file = if signature { sig } else { record };
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replacen('2', "3", 9)).unwrap();
+        repo.commit("tamper");
+        let altered = format!("! altered record {second}, audited");
+        let said = log(&repo, 1, &[&altered, "missing or invalid signature"]);
+        assert!(said.contains("2 of 2 problems"), "{said}");
+
+        // Taking the broken one out is only half of it.
+        delete(&repo, &second);
+        repo.commit("delete");
+        log(
+            &repo,
+            1,
+            &[&altered, "repaired: it is gone", "1 of 2 problems"],
+        );
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        repo.commit("audit again");
+        log(&repo, 0, &[&altered, "was audited again"]);
+    }
+}
+
+#[test]
+fn a_record_altered_and_signed_by_another_key_is_shown() {
+    let (repo, _, second) = audited_twice();
+    let [record, _] = record_files(&repo, &second);
+    let text = fs::read_to_string(&record).unwrap();
+    repo.write_record("bob", &record, &text);
+    repo.commit("tamper");
+    log(
+        &repo,
+        1,
+        &[
+            &format!("! altered record {second}, audited"),
+            "who was not on the list",
+            "2 of 2 problems",
+        ],
+    );
+    repo.git(&["checkout", "-q", "HEAD^", "--", RECORDS]);
+    log(&repo, 0, &["2 problems in the history, all repaired."]);
+}
+
+#[test]
+fn a_record_without_a_valid_signature_is_shown_until_it_is_gone() {
+    let repo = Fixture::audited("sha256");
+    repo.write(&format!("{RECORDS}/x\u{202e}.toml"), "nonsense");
+    repo.commit("add");
+    let broken = "! record x⟨U+202E⟩: missing or invalid signature";
+    log(&repo, 1, &[broken, "not repaired"]);
+    repo.git(&["revert", "--no-edit", "HEAD"]);
+    log(&repo, 0, &[broken, "it is gone", "it never counted"]);
+}
+
+#[test]
+fn a_record_by_a_key_off_the_list_is_shown_until_it_is_settled() {
+    for how in ["delete", "audit", "allow"] {
+        let repo = Fixture::audited("sha256");
+        let id = signed_id(&repo, || repo.sign("bob", Kind::Audit, &["a/one.rs"]));
+        repo.commit("bob's own");
+        let refused = format!("who was not on the list, record {id}");
+        // Nothing waits, because alice audited the same.
+        assert_eq!(repo.cli(&["check"]).0, 0);
+        log(&repo, 1, &[&refused, "not repaired"]);
+        // Bob cannot vouch for himself.
+        repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+        log(&repo, 1, &[&refused, "2 of 2 problems"]);
+        match how {
+            "delete" => {
+                for path in repo.records() {
+                    fs::remove_file(path).unwrap();
+                }
+                repo.git(&["checkout", "-q", "HEAD^", "--", RECORDS]);
+                repo.commit("delete");
+                log(&repo, 0, &[&refused, "it is gone", "it never counted"]);
+            }
+            "audit" => {
+                repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+                repo.commit("audit again");
+                log(&repo, 0, &[&refused, "was audited again"]);
+            }
+            _ => {
+                repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("bob")));
+                repo.sign("alice", Kind::Audit, &[SIGNERS]);
+                repo.commit("allow bob");
+                log(&repo, 0, &[&refused, "this key may sign now"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dropped_key_is_no_problem_for_what_it_signed_before() {
+    let repo = shared();
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    repo.commit("bob audits");
+    drop_bob(&repo);
+    repo.commit("drop bob");
+    log(&repo, 0, &["by bob", "the history is whole."]);
+    // Taking away what he signed is one, and so is what he signs from now on.
+    let id = signed_id(&repo, || repo.sign("bob", Kind::Audit, &["a/two.rs"]));
+    repo.commit("bob again");
+    log(
+        &repo,
+        1,
+        &[&format!("who was not on the list, record {id}")],
+    );
+}
+
+#[test]
+fn whoever_brings_a_dropped_key_back_cannot_repair_that() {
+    let (repo, both) = bob_dropped();
+    log(&repo, 0, &["the history is whole."]);
+    // Without alice's record, bob is on the last list that anyone signed.
+    repo.git(&["checkout", "-q", "HEAD^", "--", SIGNERS]);
+    repo.git(&["rm", "-r", "-q", RECORDS]);
+    repo.git(&["checkout", "-q", "HEAD^", "--", RECORDS]);
+    repo.commit("tamper");
+    assert_eq!(blob_of(&repo, SIGNERS), both);
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    log(&repo, 1, &["! deleted record", "not repaired"]);
+    repo.sign("bob", Kind::Audit, &[SIGNERS]);
+    repo.commit("bob covers it up");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    log(&repo, 1, &["! deleted record", "not repaired"]);
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    log(&repo, 0, &["! deleted record", "was audited again"]);
+}
+
+#[test]
+fn a_merge_cannot_hide_a_record_it_drops() {
+    let (repo, _, second) = audited_twice();
+    repo.git(&["switch", "-q", "-c", "side", "HEAD^"]);
+    repo.write("b/other.rs", "fn other() { side() }\n");
+    repo.commit("side");
+    // The merge keeps the side that never had the record.
+    repo.git(&["merge", "-q", "-s", "ours", "--no-edit", "master"]);
+    let said = log(
+        &repo,
+        1,
+        &["Merge branch", &format!("! deleted record {second}")],
+    );
+    assert_eq!(said.matches("! deleted").count(), 1, "{said}");
+}
+
+#[test]
+fn a_loss_on_a_branch_is_shown_once_after_a_merge() {
+    let (repo, _, second) = audited_twice();
+    repo.git(&["switch", "-q", "-c", "side"]);
+    delete(&repo, &second);
+    repo.commit("tamper");
+    repo.git(&["switch", "-q", "master"]);
+    repo.write("b/other.rs", "fn other() { main() }\n");
+    repo.commit("main");
+    log(&repo, 0, &["the history is whole."]);
+    repo.git(&["merge", "-q", "--no-edit", "side"]);
+    let said = log(&repo, 1, &[&format!("! deleted record {second}")]);
+    assert_eq!(said.matches("! deleted").count(), 1, "{said}");
+}
+
+#[test]
+fn log_that_cannot_tell_exits_2() {
+    let (repo, both) = bob_dropped();
+    // The rest is shown, but not who may sign.
+    sign_signers(&repo, "bob", &both, &repo.signer("bob"), hours_ago(1));
+    log(&repo, 2, &["audited 20", "cannot tell who may sign"]);
+
+    let (repo, first, _) = audited_twice();
+    let from = format!("file://{}", repo.root().display());
+    let args = ["clone", "-q", "--depth=1", &from, "shallow"];
+    run(repo.dir.path(), "git", &args);
+    let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
+        .current_dir(repo.dir.path().join("shallow"))
+        .arg("log")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("shallow"));
+
+    // A replacement in this clone changes nothing.
+    delete(&repo, &first);
+    repo.commit("tamper");
+    repo.git(&["replace", "HEAD", "HEAD^"]);
+    log(&repo, 1, &["! deleted record"]);
+    repo.git(&["replace", "-d", "HEAD"]);
+
+    // A tree that is not here.
+    let object = run(&repo.root(), "git", &["rev-parse", "HEAD~2^{tree}"]).stdout;
+    let object = String::from_utf8(object).unwrap();
+    let (folder, file) = object.trim().split_at(2);
+    fs::remove_file(repo.root().join(".git/objects").join(folder).join(file)).unwrap();
+    log(&repo, 2, &[]);
+
+    let empty = tempfile::tempdir().unwrap();
+    run(empty.path(), "git", &["init", "-q"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
+        .current_dir(empty.path())
+        .arg("log")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn log_never_makes_check_pass() {
+    // Everything ever signed is in the history, and nothing of it is in the checkout.
+    let repo = Fixture::audited("sha256");
+    repo.git(&["rm", "-r", "-q", RECORDS]);
+    repo.commit("tamper");
+    log(&repo, 1, &["! deleted record"]);
+    assert_eq!(repo.cli(&["check"]).0, 1);
+    assert_eq!(repo.waiting(), [CONFIG, SIGNERS, "a/one.rs", "a/two.rs"]);
+}
