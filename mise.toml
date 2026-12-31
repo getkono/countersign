@@ -32,3 +32,6 @@ run = ["cargo fmt --all", "cargo clippy --all-targets --fix --allow-dirty --allo
 description = "Conventional Commits since a revision"
 usage = 'arg "[base]" default="origin/master"'
 run = 'convco check "${usage_base?}..HEAD"'
+
+[tasks.install]
+run = "cargo install --path ."
