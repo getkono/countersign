@@ -1636,6 +1636,90 @@ fn missing_history_is_not_a_pass() {
 }
 
 #[test]
+fn notice_names_what_nobody_will_read() {
+    let repo = Fixture::audited("sha256");
+    repo.write("b/new/one.rs", "\n");
+    repo.write("b/new/two.rs", "\n");
+    repo.write("c/three.rs", "\n");
+    repo.commit("add");
+    let (code, said) = repo.cli(&["notice"]);
+    assert_eq!(code, 0);
+    for part in [
+        "no entry of .countersign/config.toml covers what this commit adds:\n  c/ (1 file)",
+        "nobody has to read it before a release:\n  b/new/ (2 files)",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("has audited"), "{said}");
+}
+
+#[test]
+fn check_lists_what_came_to_open_folders_without_blocking() {
+    let repo = Fixture::audited("sha256");
+    repo.write("b/new/one.rs", "\n");
+    repo.commit("add");
+    let first = commit_of(&repo, "HEAD");
+    repo.write("b/new/two.rs", "\n");
+    repo.commit("add more");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("open     b/new/ (2 files)  (new since"),
+        "{said}"
+    );
+    let (code, said) = repo.cli(&["check", "--since", &first]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("open     b/new/two.rs  (new since"), "{said}");
+    assert_eq!(repo.cli(&["check", "--since", "nowhere"]).0, 2);
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "E");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("+ two.rs") && said.contains("+ 2 new, open"),
+        "{said}"
+    );
+
+    // Once the config was looked at again, they are not new.
+    repo.write(CONFIG, &format!("{FILES}# seen\n"));
+    repo.sign_all("alice");
+    repo.commit("look at it again");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains("new since"), "{said}");
+
+    let from = format!("file://{}", repo.root().display());
+    let args = ["clone", "-q", "--depth=1", &from, "shallow"];
+    run(repo.dir.path(), "git", &args);
+    let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
+        .current_dir(repo.dir.path().join("shallow"))
+        .arg("check")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("Cannot tell which files are new"), "{said}");
+}
+
+#[test]
+fn going_back_to_an_older_audited_version_passes_but_is_reported() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { fixed() }\n");
+    repo.commit("fix");
+    repo.sign_all("alice");
+    assert!(!repo.cli(&["check"]).1.contains("older"));
+    // Whoever did this had no key.
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.commit("undo the fix");
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("older    a/one.rs  (audited "), "{said}");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    click(&mut app, "↶ one.rs");
+    let said = screen(&mut app);
+    assert!(said.contains("but another version was on"), "{said}");
+}
+
+#[test]
 fn notice_speaks_only_when_audited_code_changes() {
     let repo = Fixture::new("sha256");
     repo.write("a/one.rs", "fn one() { 0 }\n");

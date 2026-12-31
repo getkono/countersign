@@ -52,6 +52,8 @@ pub struct File {
     /// The area it belongs to, when there is one.
     pub area: Option<String>,
     pub state: State,
+    /// When other content was audited here later than this, which is audited too.
+    pub newer: Option<String>,
     /// The last audited content, unless it is withdrawn already.
     pub audited: Option<Pin>,
 }
@@ -90,6 +92,8 @@ pub struct Report {
     pub unused: Vec<String>,
     /// Records that do not count, because their key may not sign or they lack a SHA-256.
     pub refused: Vec<String>,
+    /// Files that came to open folders, or why that is unknown. It decides nothing.
+    pub added: std::result::Result<Added, String>,
     /// Who may sign the next record.
     pub signers: Signers,
     /// The signers blob the next change of signers must be compared with.
@@ -113,10 +117,18 @@ impl Report {
     /// Files that no entry of the config covers, as whole folders where that says it. Beside each is how
     /// many files it stands for.
     pub fn undecided(&self) -> Vec<(String, usize)> {
+        self.those(|file| file.tier == Tier::Undecided)
+    }
+
+    /// The files that came to open folders since then, in the same way.
+    pub fn those_added(&self, added: &Added) -> Vec<(String, usize)> {
+        self.those(|file| added.paths.contains(&file.entry.path))
+    }
+
+    fn those(&self, are: impl Fn(&File) -> bool) -> Vec<(String, usize)> {
         let there = self.files.iter().filter(|file| !file.gone);
-        let said = |file: &'_ File| (file.tier == Tier::Undecided).then_some(());
-        let all: Vec<_> = there.map(|file| (&*file.entry.path, said(file))).collect();
-        let found = together(&all).into_iter();
+        let all = there.map(|file| (&*file.entry.path, are(file).then_some(())));
+        let found = together(&all.collect::<Vec<_>>()).into_iter();
         found.map(|(name, count, ())| (name, count)).collect()
     }
 
@@ -477,8 +489,20 @@ pub fn versions(repo: &Repo, path: &str) -> Result<Vec<Version>> {
 ///
 /// `.countersign/` itself is read from the working tree, so records count as soon as they are signed.
 pub fn report(repo: &Repo, config: &Config, rev: &str) -> Result<Report> {
+    report_since(repo, config, rev, None)
+}
+
+/// The same, with the files that came to open folders after the commit `since`.
+pub fn report_since(
+    repo: &Repo,
+    config: &Config,
+    rev: &str,
+    since: Option<&str>,
+) -> Result<Report> {
     let revision = revision(repo, rev)?;
-    judge(repo, config, revision, &record::load(repo)?)
+    let mut report = judge(repo, config, revision, &record::load(repo)?)?;
+    report.added = added(repo, &report.commit, &report.files, since)?;
+    Ok(report)
 }
 
 /// The commit that `rev` names and every file to judge in it, by path.
@@ -633,7 +657,16 @@ fn judge(
                 Some(withdrawn) if tier.reviewed() => withdrawn,
                 _ => state,
             };
+            // Everything passes that was audited once. Somebody may have put this back unseen, though.
+            let newer = match state {
+                State::Audited { .. } if !entry.path.starts_with(".countersign/") => {
+                    let same = |pin: &Pin| pin.mode == entry.mode && pin.holds(&entry);
+                    last_audited(all).filter(|(_, pin)| !same(pin))
+                }
+                _ => None,
+            };
             File {
+                newer: newer.map(|(record, _)| day(record)),
                 decided: config.decided_by(&entry.path),
                 area: config.area(&entry.path).map(str::to_owned),
                 entry,
@@ -654,6 +687,7 @@ fn judge(
         problems,
         unused,
         refused,
+        added: Err("nobody asked".to_owned()),
         signers: trust.signers,
         signers_base: trust.approved.map(|ok| ok.pin.blob),
         newest: records.last().map(|record| record.body.created),
@@ -821,6 +855,7 @@ fn gone(path: &str, known: &Known, config: &Config, trust: &Trust) -> Option<Fil
         tier,
         decided,
         area: config.area(path).map(str::to_owned),
+        newer: None,
         state,
         audited: known.audited(),
     })
@@ -868,17 +903,27 @@ fn state(
     }
 }
 
-/// Audited files that `HEAD` itself changed or removed, and files it added beside audited ones.
-pub fn touched(repo: &Repo, config: &Config) -> Result<Vec<String>> {
+/// What `HEAD` itself did that a person would want to know before a release.
+pub struct Touched {
+    /// Audited files that it changed or removed, and files it added beside audited ones.
+    pub audited: Vec<String>,
+    /// Files it added that no entry of the config covers, by `together`.
+    pub undecided: Vec<(String, usize)>,
+    /// The same for files it added that nobody has to read.
+    pub open: Vec<(String, usize)>,
+}
+
+/// `None` when there is no commit before `HEAD` to compare with.
+pub fn touched(repo: &Repo, config: &Config) -> Result<Option<Touched>> {
     let Ok(parent) = repo.commit("HEAD^") else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let parent = revision(repo, &parent)?;
     let loaded = record::load(repo)?;
+    // Whether each file that was there passed.
     let before: BTreeMap<String, bool> = judge(repo, config, parent, &loaded)?
         .files
         .into_iter()
-        .filter(|file| matches!(file.tier, Tier::Locked | Tier::Undecided))
         .map(|file| (file.entry.path.clone(), !file.blocks()))
         .collect();
     let after = judge(repo, config, revision(repo, "HEAD")?, &loaded)?;
@@ -888,16 +933,69 @@ pub fn touched(repo: &Repo, config: &Config) -> Result<Vec<String>> {
         let mut read = before.iter().filter(|(_, ok)| **ok);
         rule.is_some() && read.any(|(path, _)| config.rule(path) == rule)
     };
-    Ok(after
-        .files
-        .iter()
-        .filter(|file| file.blocks())
-        .filter(|file| match before.get(&file.entry.path) {
-            Some(passed) => *passed,
-            None => started(&file.entry.path),
-        })
-        .map(|file| file.entry.path.clone())
-        .collect())
+    let audited = after.files.iter().filter(|file| file.blocks());
+    let audited = audited.filter(|file| match before.get(&file.entry.path) {
+        Some(passed) => *passed,
+        None => started(&file.entry.path),
+    });
+    let added = |tier| {
+        let new = |file: &File| file.tier == tier && !before.contains_key(&file.entry.path);
+        after.those(new)
+    };
+    Ok(Some(Touched {
+        audited: audited.map(|file| file.entry.path.clone()).collect(),
+        undecided: added(Tier::Undecided),
+        open: added(Tier::Open),
+    }))
+}
+
+/// Files that came to open folders. This comes from the history and never decides a state.
+pub struct Added {
+    /// The commit from which on they are new.
+    pub since: String,
+    pub paths: BTreeSet<String>,
+}
+
+/// The open files that `commit` has and `since` lacks, or by default the last commit that changed the
+/// config. An `Err` inside says why that is unknown.
+fn added(
+    repo: &Repo,
+    commit: &str,
+    files: &[File],
+    since: Option<&str>,
+) -> Result<std::result::Result<Added, String>> {
+    let since = match since {
+        Some(rev) => repo.commit(rev)?,
+        None => {
+            // The first commit of a shallow clone would seem to have changed everything.
+            if repo.line(&["rev-parse", "--is-shallow-repository"])? != "false" {
+                return Ok(Err("this clone is shallow".to_owned()));
+            }
+            let args = ["log", "-1", "--format=%H", commit, "--", CONFIG];
+            repo.line(&args)?
+        }
+    };
+    if since.is_empty() {
+        return Ok(Err(format!("{CONFIG} is not committed yet")));
+    }
+    let args = [
+        "diff",
+        "--name-only",
+        "--diff-filter=A",
+        "--no-renames",
+        "--no-ext-diff",
+        "-z",
+        &since,
+        commit,
+    ];
+    let out = repo.run(&args)?;
+    let out = String::from_utf8_lossy(&out);
+    let new: BTreeSet<&str> = out.split_terminator('\0').collect();
+    let open = files.iter().filter(|file| file.tier == Tier::Open);
+    let paths = open.map(|file| &file.entry.path);
+    let paths = paths.filter(|path| new.contains(path.as_str())).cloned();
+    let paths = paths.collect();
+    Ok(Ok(Added { since, paths }))
 }
 
 pub fn read(repo: &Repo, path: &str) -> Result<String> {

@@ -114,11 +114,13 @@ s  Sign what you marked. Until then nothing
 
 # Marks in the tree
 ✓ audited        ● changed since
+↶ audited, but another version was later
 ~ waived         ◆ never audited
 ⊘ withdrawn      ✗ removed
 ! needs review, but never blocks a release
 ≡ generated, for other tools to review
 · open, nobody has to read it
++ the same, new since the config changed
 ? undecided, blocks until you press t";
 
 const WAIVING: &str = "\
@@ -299,6 +301,12 @@ impl App {
         self.uncommitted = checkout.uncommitted;
         self.is_checkout = true;
         self
+    }
+
+    /// Whether it came to an open folder after the config last changed.
+    fn is_added(&self, file: &File) -> bool {
+        let added = self.report.added.as_ref();
+        added.is_ok_and(|added| added.paths.contains(&file.entry.path))
     }
 
     fn is_uncommitted(&self, file: &File) -> bool {
@@ -1058,6 +1066,11 @@ impl App {
             0 => {}
             count => spans.push(format!("  ? {count} undecided").fg(RED)),
         }
+        if let Ok(added) = &self.report.added
+            && !added.paths.is_empty()
+        {
+            spans.push(format!("  + {} new, open", added.paths.len()).fg(PEACH));
+        }
         if !self.uncommitted.is_empty() {
             let count = self.uncommitted.len();
             spans.push(format!("  ✎ {count} not committed").fg(AMBER));
@@ -1121,7 +1134,9 @@ impl App {
         let (glyph, color) = match (&file_state.state, file_state.tier) {
             (_, Tier::Generated) => ("≡", MUTED),
             (_, Tier::Undecided) => ("?", RED),
+            (State::Unreviewed, _) if self.is_added(file_state) => ("+", PEACH),
             (State::Unreviewed, _) => ("·", MUTED),
+            (State::Audited { .. }, _) if file_state.newer.is_some() => ("↶", PEACH),
             (State::Audited { .. }, _) => ("✓", GREEN),
             (State::Waived { .. }, _) => ("~", PEACH),
             (_, Tier::Warn) => ("!", PEACH),
@@ -1245,7 +1260,13 @@ impl App {
             Some((State::Waived { by, on, reason }, true)) => {
                 format!("removal waived {}", why(by, on, reason))
             }
-            Some((State::Audited { by, on }, _)) => format!("audited {}", who(by, on)),
+            Some((State::Audited { by, on }, _)) => {
+                let newer = self.current().and_then(|(_, file)| file.newer.as_ref());
+                let but = newer.map_or(String::new(), |newer| {
+                    format!(", but another version was on {newer}")
+                });
+                format!("audited {}{but}", who(by, on))
+            }
             Some((State::Waived { by, on, reason }, false)) => {
                 format!("waived {}", why(by, on, reason))
             }
@@ -1262,7 +1283,15 @@ impl App {
             Some((State::Unreviewed, _)) if self.current_tier() == Some(Tier::Undecided) => {
                 "press t to lock or open it".to_owned()
             }
-            Some((State::Unreviewed, _)) => "nobody has to read it".to_owned(),
+            Some((State::Unreviewed, _)) => {
+                let new = self.current().is_some_and(|(_, file)| self.is_added(file));
+                let new = if new {
+                    ", new since the config changed"
+                } else {
+                    ""
+                };
+                format!("nobody has to read it{new}")
+            }
             None => return Line::default(),
         };
         let decided = self.current().map(|(_, file)| {

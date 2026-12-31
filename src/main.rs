@@ -35,8 +35,11 @@ enum Command {
         /// Print the same, but always exit 0
         #[arg(long)]
         report: bool,
+        /// List files that came to open folders after this commit, not since the config last changed
+        #[arg(long, value_name = "REV")]
+        since: Option<String>,
     },
-    /// Say which audited files the last commit changed. For a post-commit hook; never fails
+    /// Say which audited files the last commit changed, and what it added that nobody will read. For a post-commit hook; never fails
     Notice,
     /// Print the notes written on lines in the review, each with its place, for an agent to work through
     Notes,
@@ -115,8 +118,8 @@ fn run(cli: Cli) -> Result<bool> {
     let repo = Repo::discover(Path::new("."))?;
     match cli.command {
         None => tui::run(repo, cli.rev.as_deref(), cli.key).map(|()| true),
-        Some(Command::Check { rev, report }) => {
-            let found = audit::report(&repo, &config(&repo)?, &rev)?;
+        Some(Command::Check { rev, report, since }) => {
+            let found = audit::report_since(&repo, &config(&repo)?, &rev, since.as_deref())?;
             print(&found);
             Ok(report || !found.blocked())
         }
@@ -325,6 +328,9 @@ fn print(report: &Report) {
         } else {
             "changed"
         };
+        if let (State::Audited { on, .. }, Some(newer)) = (&file.state, &file.newer) {
+            println!("  older    {path}  (audited {on}, but another version was on {newer})");
+        }
         match &file.state {
             State::Changed { on, .. } if file.gone && file.tier == Tier::Warn => {
                 println!("  {label}  {path}  (removed, last audited {on})");
@@ -356,6 +362,16 @@ fn print(report: &Report) {
     }
     for (name, files) in report.undecided() {
         println!("  undecided  {}", shown_together(&name, files));
+    }
+    match &report.added {
+        Ok(added) => {
+            for (name, files) in report.those_added(added) {
+                let since = &added.since[..added.since.len().min(9)];
+                let name = shown_together(&name, files);
+                println!("  open     {name}  (new since {since}, nobody has to read it)");
+            }
+        }
+        Err(why) => println!("  Cannot tell which files are new in open folders: {why}."),
     }
     for key in &report.unused {
         println!("  unused   `{key}` in {CONFIG} covers no file");
@@ -394,16 +410,32 @@ fn notice(repo: &Repo) -> Result<()> {
     if !repo.root.join(CONFIG).is_file() {
         return Ok(());
     }
-    let touched = audit::touched(repo, &config(repo)?)?;
-    if touched.is_empty() {
+    let Some(touched) = audit::touched(repo, &config(repo)?)? else {
         return Ok(());
+    };
+    if !touched.audited.is_empty() {
+        println!("countersign: this commit changes code a person has audited:");
+        for path in &touched.audited {
+            println!("  {}", visible_path(path));
+        }
+        println!(
+            "That is allowed and blocks no merge, but a person must review it again before the"
+        );
+        println!("next release. If you did not mean to change it, consider undoing that part.");
     }
-    println!("countersign: this commit changes code a person has audited:");
-    for path in &touched {
-        println!("  {}", visible_path(path));
+    if !touched.undecided.is_empty() {
+        println!("countersign: no entry of {CONFIG} covers what this commit adds:");
+        for (name, files) in &touched.undecided {
+            println!("  {}", shown_together(name, *files));
+        }
+        println!("That blocks the next release until a person locks or opens it.");
     }
-    println!("That is allowed and blocks no merge, but a person must review it again before the");
-    println!("next release. If you did not mean to change it, consider undoing that part.");
+    if !touched.open.is_empty() {
+        println!("countersign: new in open folders, so nobody has to read it before a release:");
+        for (name, files) in &touched.open {
+            println!("  {}", shown_together(name, *files));
+        }
+    }
     Ok(())
 }
 

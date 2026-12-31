@@ -165,8 +165,12 @@ Do it before you sign the fix, or together with it: `x` always means the last au
 
 `check --report` prints the same and always exits 0. For ordinary pull requests, use that.
 
+Two things are reported and never block. `older` is a file with content that was audited, although another
+version was audited later: a revert is fine, but anyone who can merge can also bring back a version with a flaw.
+`open` lists what came to open folders since the config last changed, or since the commit in `--since`.
+
 `countersign notice` belongs in a `post-commit` hook. It tells whoever made the commit, person or agent,
-that they changed audited code, and says nothing otherwise.
+that they changed audited code or added files that nobody will read, and says nothing otherwise.
 
 ## `.countersign/`
 
@@ -198,7 +202,8 @@ conflict.
 - A file passes when a signed record covers its current path, mode and content. Commits are not
   consulted, so squashing and rebasing change nothing.
 - A merge that combines two audited versions of a file needs a new audit, even without a conflict: nobody
-  signed the result. A merge that leaves exactly what one side signed does not.
+  signed the result. A merge that leaves exactly what one side signed does not, whoever made it: signers and
+  committers have nothing to do with each other.
 - A record names content by its Git blob ID and by its SHA-256, and both must match. Most repositories
   use SHA-1 for blob IDs, and two files can be made to share one. A signature
   therefore rests on the SSH key and on SHA-256, in every repository, and not on SHA-1.
