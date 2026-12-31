@@ -1,5 +1,6 @@
 //! Signed records: one TOML file per review, with an SSH signature beside it.
 
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -26,6 +27,16 @@ pub enum Kind {
     Waive,
     /// Takes back every audit and waiver of the content it names.
     Withdraw,
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Audit => "audited",
+            Self::Waive => "waived",
+            Self::Withdraw => "withdrawn",
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

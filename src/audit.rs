@@ -148,6 +148,8 @@ impl Report {
 struct Trust {
     /// The approved list, with who approved it and when.
     approved: Option<Approval>,
+    /// The records whose change of the list counts, oldest first.
+    changes: Vec<String>,
     signers: Signers,
 }
 
@@ -167,14 +169,14 @@ impl Approval {
     }
 }
 
-fn name(signers: &Signers, key: &str) -> String {
+pub(crate) fn name(signers: &Signers, key: &str) -> String {
     match signers.get(key) {
         Some(name) if !name.is_empty() => name.clone(),
         _ => key.to_owned(),
     }
 }
 
-fn day(record: &Record) -> String {
+pub(crate) fn day(record: &Record) -> String {
     record.body.created.strftime("%Y-%m-%d").to_string()
 }
 
@@ -324,6 +326,7 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
         // Nothing signed yet: the file as written says who may sign it.
         Followed::Nothing => Ok(Trust {
             approved: None,
+            changes: Vec::new(),
             signers: current.map_or_else(|| Ok(Signers::new()), |_| written())?,
         }),
         Followed::Changes(changes, signers) => {
@@ -335,10 +338,64 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
             };
             Ok(Trust {
                 approved: Some(Approval::new(record, pin, &before)),
+                changes: changes
+                    .iter()
+                    .map(|(record, _)| record.id.clone())
+                    .collect(),
                 signers,
             })
         }
     }
+}
+
+/// What a record says about one path.
+pub struct Version {
+    /// The record.
+    pub id: String,
+    pub kind: Kind,
+    pub by: String,
+    pub on: String,
+    /// Whether it can approve anything now.
+    pub counts: bool,
+    /// What was there, or `None` when it was gone.
+    pub pin: Option<Pin>,
+}
+
+impl Version {
+    /// What it is, in words for the screen.
+    pub fn label(&self) -> String {
+        let (by, id) = (visible_line(&self.by), visible_path(&self.id));
+        let but = if self.counts { "" } else { ", does not count" };
+        format!("{} {} by {by}, record {id}{but}", self.kind, self.on)
+    }
+}
+
+/// Everything recorded about `path`, oldest first.
+pub fn versions(repo: &Repo, path: &str) -> Result<Vec<Version>> {
+    let (records, _) = record::load(repo)?;
+    let trust = trust(repo, &records, repo.worktree_entry(SIGNERS)?.as_ref())?;
+    let mut versions = Vec::new();
+    for record in &records {
+        let body = &record.body;
+        let files = body.files.iter().map(|pin| (&pin.path, Some(pin)));
+        let removed = body.removed.iter().map(|removal| (&removal.path, None));
+        for (_, pin) in files.chain(removed).filter(|(named, _)| *named == path) {
+            let may_sign = trust.approved.is_some() && trust.signers.contains_key(&record.key);
+            versions.push(Version {
+                id: record.id.clone(),
+                kind: body.kind,
+                by: name(&trust.signers, &record.key),
+                on: day(record),
+                counts: match path {
+                    // A change of signers counts by the list it started from.
+                    SIGNERS => trust.changes.contains(&record.id),
+                    _ => may_sign && pin.is_none_or(Pin::is_whole),
+                },
+                pin: pin.cloned(),
+            });
+        }
+    }
+    Ok(versions)
 }
 
 /// The state of every file in `rev`.

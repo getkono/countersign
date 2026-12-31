@@ -3493,3 +3493,149 @@ fn a_long_edit_can_be_read_to_its_end() {
     assert!(said.contains("a/z.rs  locked -> generated"), "{said}");
     assert!(said.contains("This signs nothing"), "{said}");
 }
+
+/// The ID of the record that `sign` added to those there were before.
+fn signed_id(repo: &Fixture, sign: impl FnOnce()) -> String {
+    let exists = repo.root().join(RECORDS).is_dir();
+    let before = if exists { repo.records() } else { Vec::new() };
+    sign();
+    let mut records = repo.records().into_iter();
+    let new = records
+        .find(|path| !before.contains(path) && path.extension().is_some_and(|ext| ext == "toml"));
+    let new = new.unwrap();
+    new.file_stem().unwrap().to_str().unwrap().to_owned()
+}
+
+#[test]
+fn diff_compares_the_last_audit_with_now_and_any_two_records() {
+    both(|repo| {
+        let sign = || repo.sign_all("alice");
+        let first = signed_id(repo, sign);
+        repo.commit("audit");
+        let (code, said) = repo.cli(&["diff", "a/one.rs"]);
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains("Both are the same."), "{said}");
+
+        repo.write("a/one.rs", "fn one() { second() }\n");
+        repo.commit("edit");
+        let (code, said) = repo.cli(&["diff", "a/one.rs"]);
+        assert_eq!(code, 1, "{said}");
+        for part in [
+            &format!("by alice, record {first}: mode 100644") as &str,
+            "\n@@ -1,1 +1,1 @@\n-fn one() {}\n+fn one() { second() }\n",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+
+        let second = signed_id(repo, sign);
+        repo.write("a/one.rs", "fn one() { third() }\n");
+        repo.commit("edit again");
+        let (_, said) = repo.cli(&["diff", "a/one.rs"]);
+        assert!(
+            said.contains("-fn one() { second() }\n+fn one() { third() }"),
+            "{said}"
+        );
+        let (_, said) = repo.cli(&["diff", "a/one.rs", &first]);
+        assert!(
+            said.contains("-fn one() {}\n+fn one() { third() }"),
+            "{said}"
+        );
+        let (code, said) = repo.cli(&["diff", "a/one.rs", &first, &second]);
+        assert_eq!(code, 1, "{said}");
+        assert!(
+            said.contains("-fn one() {}\n+fn one() { second() }"),
+            "{said}"
+        );
+        assert_eq!(repo.cli(&["diff", "a/one.rs", &first, &first]).0, 0);
+    });
+}
+
+#[test]
+fn diff_that_cannot_tell_exits_2() {
+    let repo = Fixture::audited("sha1");
+    for (args, why) in [
+        (&["diff", "b/other.rs"][..], "no audit of b/other.rs counts"),
+        (
+            &["diff", "a/one.rs", "nothing"],
+            "no record nothing about a/one.rs",
+        ),
+        (&["diff", "a/two.rs", "a/one.rs"], "no record a/one.rs"),
+    ] {
+        let (code, said) = repo.cli(args);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(why), "{said}");
+    }
+    let id = signed_id(&repo, || {
+        repo.sign_at(hours_ago(-1));
+    });
+    let (code, said) = repo.cli(&["diff", "a/one.rs", &id[..2]]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("more than one record"), "{said}");
+
+    // The blob has other content here than what was signed.
+    repo.collide("fn one() {}\n", "fn won() {}\n");
+    let (code, said) = repo.cli(&["diff", "a/one.rs"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(
+        said.contains("cannot be shown to be what was signed"),
+        "{said}"
+    );
+}
+
+#[test]
+fn diff_does_not_start_from_what_a_key_off_the_list_signed() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { evil() }\n");
+    repo.commit("edit");
+    let id = signed_id(&repo, || repo.sign("bob", Kind::Audit, &["a/one.rs"]));
+    let (code, said) = repo.cli(&["diff", "a/one.rs"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.contains("-fn one() {}\n+fn one() { evil() }"),
+        "{said}"
+    );
+    let (_, said) = repo.cli(&["diff", "a/one.rs", &id]);
+    assert!(
+        said.contains(&format!("record {id}, does not count")),
+        "{said}"
+    );
+}
+
+#[test]
+fn diff_spells_out_modes_removals_and_what_a_terminal_would_hide() {
+    let repo = Fixture::audited("sha256");
+    repo.git(&["update-index", "--chmod=+x", "a/one.rs"]);
+    repo.git(&["commit", "-q", "-m", "mode"]);
+    let (code, said) = repo.cli(&["diff", "a/one.rs"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.contains("mode 100755\nThe content is the same."),
+        "{said}"
+    );
+
+    repo.write("a/two.rs", "fn two() {}\n\u{202e}\n");
+    repo.commit("hide");
+    let (_, said) = repo.cli(&["diff", "a/two.rs"]);
+    assert!(said.contains("+⟨U+202E⟩\n"), "{said}");
+
+    repo.write("a/two.rs", "\0");
+    repo.commit("binary");
+    let (_, said) = repo.cli(&["diff", "a/two.rs"]);
+    assert!(
+        said.contains("Binary, 12 bytes before and 1 bytes after."),
+        "{said}"
+    );
+
+    repo.git(&["rm", "-q", "a/two.rs"]);
+    repo.commit("delete");
+    let (code, said) = repo.cli(&["diff", "a/two.rs"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains(": no file\n"), "{said}");
+    assert!(said.contains("\n-fn two() {}"), "{said}");
+
+    // A control file is compared as the checkout has it.
+    repo.write(CONFIG, &format!("{SCOPE}# more\n"));
+    let (code, said) = repo.cli(&["diff", CONFIG]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("\n+# more\n"), "{said}");
+}

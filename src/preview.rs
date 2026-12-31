@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
+use anyhow::{Result, bail};
 use karet_core::{BytePos, HighlightSpan, Highlights, ThemeRole, TokenSpan};
 use karet_diff::view::{DiffPalette, unified_lines};
 use karet_diff::{DiffOptions, LineKind, PreparedDiff, diff_text, unified_row};
@@ -17,7 +18,8 @@ use ratatui::widgets::{Paragraph, Widget};
 
 use crate::audit::{File, State};
 use crate::code::{Code, Name, VARIANT};
-use crate::git::{Entry, Repo};
+use crate::git::{Entry, Repo, SUBMODULE, sha256};
+use crate::record::Pin;
 use crate::text::{Shown, Text};
 
 static THEME: LazyLock<Theme> = LazyLock::new(Theme::dark);
@@ -181,6 +183,159 @@ impl Preview {
             Body::Text(text) => text.render(area, buf, reading),
         }
     }
+}
+
+/// One version of a file, to compare with another.
+pub struct Side {
+    /// Which version it is, in words for the screen.
+    label: String,
+    /// `None` when there is no file.
+    mode: Option<String>,
+    blob: String,
+    /// Empty for a submodule, which is only its commit ID.
+    content: Vec<u8>,
+}
+
+impl Side {
+    /// What a record says was at a path, or that nothing was.
+    ///
+    /// It is an error when what this clone has is not what was signed.
+    pub fn signed(repo: &Repo, label: String, pin: Option<&Pin>) -> Result<Self> {
+        let Some(pin) = pin else {
+            return Ok(Self::none(label));
+        };
+        let mut content = Vec::new();
+        if pin.mode != SUBMODULE {
+            content = repo.blob(&pin.blob)?;
+            if pin.sha256 != Some(sha256(&content)) {
+                bail!(
+                    "blob {} cannot be shown to be what was signed ({label})",
+                    visible_line(&pin.blob)
+                );
+            }
+        }
+        Ok(Self {
+            label,
+            mode: Some(pin.mode.clone()),
+            blob: pin.blob.clone(),
+            content,
+        })
+    }
+
+    /// What `check` looks at: what `commit` has or, for a control file, the checkout.
+    pub fn now(repo: &Repo, commit: &str, path: &str) -> Result<Self> {
+        if path.starts_with(".countersign/") {
+            let label = "now, in the checkout".to_owned();
+            return Ok(match repo.worktree_entry(path)? {
+                None => Self::none(label),
+                Some(entry) => Self {
+                    label,
+                    mode: Some(entry.mode),
+                    blob: entry.blob,
+                    content: repo.on_disk(path)?.unwrap_or_default(),
+                },
+            });
+        }
+        let label = format!("now, in commit {}", &commit[..commit.len().min(9)]);
+        let mut entries = repo.entries(commit)?.into_iter();
+        Ok(match entries.find(|entry| entry.path == path) {
+            None => Self::none(label),
+            Some(entry) => Self {
+                label,
+                content: match &*entry.mode {
+                    SUBMODULE => Vec::new(),
+                    _ => repo.blob(&entry.blob)?,
+                },
+                mode: Some(entry.mode),
+                blob: entry.blob,
+            },
+        })
+    }
+
+    fn none(label: String) -> Self {
+        Self {
+            label,
+            mode: None,
+            blob: String::new(),
+            content: Vec::new(),
+        }
+    }
+
+    pub fn differs(&self, other: &Self) -> bool {
+        self.mode != other.mode || self.content != other.content || self.is_other_commit(other)
+    }
+
+    fn is_submodule(&self) -> bool {
+        self.mode.as_deref() == Some(SUBMODULE)
+    }
+
+    fn is_other_commit(&self, other: &Self) -> bool {
+        self.is_submodule() && other.is_submodule() && self.blob != other.blob
+    }
+
+    /// What it is, with what no line of the content says.
+    fn about(&self) -> String {
+        let mode = self.mode.as_ref();
+        let mode = mode.map_or("no file".to_owned(), |mode| {
+            format!("mode {}", visible_line(mode))
+        });
+        let commit = if self.is_submodule() {
+            format!(", submodule at commit {}", visible_line(&self.blob))
+        } else {
+            String::new()
+        };
+        format!("{}: {mode}{commit}", self.label)
+    }
+}
+
+/// What to say about two versions that have no lines to compare.
+fn without_lines(old: &Side, new: &Side) -> Option<String> {
+    if !old.differs(new) {
+        return Some("Both are the same.".to_owned());
+    }
+    if old.is_submodule() || new.is_submodule() {
+        return Some("A submodule has its files in another repository.".to_owned());
+    }
+    if old.content == new.content {
+        return Some("The content is the same.".to_owned());
+    }
+    let binary = old.content.contains(&0) || new.content.contains(&0);
+    binary.then(|| {
+        let (old, new) = (old.content.len(), new.content.len());
+        format!("Binary, {old} bytes before and {new} bytes after.")
+    })
+}
+
+/// What changed in the file at `path` from `old` to `new`, as text.
+///
+/// Every line of the file has a marker before it, so none can pass for a line about the file.
+pub fn difference(path: &str, old: &Side, new: &Side) -> Vec<String> {
+    let mut rows = vec![
+        visible_path(path),
+        format!("--- {}", old.about()),
+        format!("+++ {}", new.about()),
+    ];
+    if let Some(note) = without_lines(old, new) {
+        rows.push(note);
+        return rows;
+    }
+    let options = DiffOptions::default();
+    let found = diff_text(&visible(&old.content), &visible(&new.content), &options);
+    for hunk in &found.hunks {
+        rows.push(format!(
+            "@@ -{},{} +{},{} @@",
+            hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+        ));
+        rows.extend(hunk.lines.iter().map(|line| {
+            let marker = match line.kind {
+                LineKind::Context => ' ',
+                LineKind::Add => '+',
+                LineKind::Remove => '-',
+            };
+            format!("{marker}{}", line.content)
+        }));
+    }
+    rows
 }
 
 /// The blob that `file` is shown against.
