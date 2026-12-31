@@ -73,7 +73,7 @@ T              the tier of all that no nearer entry covers
 H              who audited it when, and compare versions
 r              read the checkout again now. It happens by
                itself soon after something changes
-e              edit the file, then read it again
+e              open your editor at the file
 M              all notes
 S              who may sign, and for what
 V              the version, and how it was built
@@ -1480,6 +1480,7 @@ impl App {
         let reviewed = file.is_some_and(|file| file.tier.reviewed());
         if self.reading {
             button(KeyCode::Esc, "esc", "files", MUTED);
+            button(KeyCode::Char('e'), "e", "edit", MUTED);
             if chosen {
                 button(KeyCode::Enter, "enter", "definition", MUTED);
                 button(KeyCode::Char('u'), "u", "uses", MUTED);
@@ -1908,17 +1909,18 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                 let Some((file, line)) = app.editing() else {
                     continue;
                 };
-                let done = editor::editor().and_then(|editor| {
+                let done = editor::editor(&app.repo).and_then(|editor| {
+                    if !editor.takes_terminal() {
+                        editor.open(&file, line)?;
+                        let text = "Opened in your editor. What you save shows up here by itself.";
+                        return Ok((GREEN, text.to_owned()));
+                    }
                     stop();
-                    let done = editor::edit(&editor, &file, line);
+                    let done = editor.wait(&file, line);
                     terminal = start();
-                    done
+                    done.map(|()| reload(&mut app))
                 });
-                let read = reload(&mut app);
-                app.message = Some(match done {
-                    Ok(()) => read,
-                    Err(err) => (RED, format!("{err:#}")),
-                });
+                app.message = Some(done.unwrap_or_else(|err| (RED, format!("{err:#}"))));
             }
             Flow::Sign => {
                 // ssh-keygen may need to ask for a passphrase or a touch.

@@ -65,10 +65,18 @@ A file you audited before is shown whole, with what did not change in grey. `c` 
 | `u` | List where it is used, tests included |
 | `ctrl-o` | Go back to before the jump |
 | `m` | Write a note on this line |
-| `e` | Open `$VISUAL` or `$EDITOR` at this line, then read the checkout again |
+| `e` | Open your editor at this line |
 
 Names are found by their spelling, without a language server. Two things with the same name are both listed,
 and a name from a dependency has no definition here.
+
+`e` runs `$VISUAL` or `$EDITOR`. One with a window of its own, like VS Code or Zed, opens beside the review, and
+what you save shows up there. One for the terminal takes the screen until you leave it. To have that beside the
+review too, say how to open it. The file is `$1` and the line `$2`:
+
+```sh
+git config --global countersign.editor 'tmux split-window -h nvim "+$2" "$1"'
+```
 
 Notes are for the small fixes you come across. They stay in your clone, under `.git/countersign/`, and are
 never signed. `M` lists them, and `countersign notes` prints them for an agent to work through.
