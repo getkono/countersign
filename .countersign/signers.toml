@@ -2,5 +2,7 @@
 #   keys     fingerprints, from `ssh-keygen -lf KEY`
 #   retired  keys that sign nothing new; what they signed before still counts
 #   only     areas from config.toml they may sign for, instead of everything
-["justin13888"]
+version = 1
+
+[signer."justin13888"]
 keys = ["SHA256:Z6On6XVOyd5bepcMs8CNK4fQ7iU3FEStKXDYsr+4puw"]

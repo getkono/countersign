@@ -208,15 +208,17 @@ Configs of 0.1.0-rc.4 and older are refused. `paths` of a scope become `locked` 
 `open`, both without the `**` at the end. `warn` and `generated` become entries with that tier. Then decide
 about the rest. `base` is gone: the review compares with the main branch of `origin`, or with the one in
 `git config countersign.base`. The old `signers` file is not read any more either: each of its lines becomes a
-table in `signers.toml`.
+table like `[signer.octocat]` in `signers.toml`.
 
 ```toml
 # signers.toml
-[octocat]                    # signs for everything, this list and the config included
+version = 1
+
+[signer.octocat]             # signs for everything, this list and the config included
 keys    = ["SHA256:jYl7…"]
 retired = ["SHA256:p0Qa…"]   # signs nothing new
 
-[hubot]
+[signer.hubot]
 keys = ["SHA256:Zk3b…"]
 only = ["net"]               # an area of config.toml
 ```

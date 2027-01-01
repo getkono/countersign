@@ -4,13 +4,27 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use toml_edit::{Array, Item, Table};
+use toml_edit::{Array, Item, Table, TableLike};
 
 use crate::audit;
 use crate::config::{CONFIG, Change, Config, Edit, Row, SIGNERS, Written, from_toml, quoted};
 use crate::git::Repo;
 use crate::preview::visible_line;
 use crate::record::{self, Frozen, Record};
+
+/// The format of the list read and written here. Every list that was ever signed is read again, so a format
+/// that is out must stay readable.
+const VERSION: i64 = 1;
+
+/// The list as it is written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    #[serde(rename = "version")]
+    _version: i64,
+    #[serde(default)]
+    signer: BTreeMap<String, Signer>,
+}
 
 /// One person, by the name of their table.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -46,7 +60,9 @@ impl Signers {
 #   keys     fingerprints, from `ssh-keygen -lf KEY`
 #   retired  keys that sign nothing new; what they signed before still counts
 #   only     areas from config.toml they may sign for, instead of everything
-[{}]
+version = {VERSION}
+
+[signer.{}]
 keys = [\"{key}\"]
 ",
             quoted(user)
@@ -54,7 +70,19 @@ keys = [\"{key}\"]
     }
 
     fn read(text: &str) -> Result<Self> {
-        Self::new(from_toml(text)?)
+        let table: toml::Table = from_toml(text)?;
+        match table.get("version").map(toml::Value::as_integer) {
+            Some(Some(VERSION)) => {}
+            Some(Some(version)) => {
+                bail!("format {version}; this countersign is too old to read it")
+            }
+            _ => bail!(
+                "it has no `version = {VERSION}`. Write that at its top, and each person as a table like \
+                 `[signer.octocat]`"
+            ),
+        }
+        let raw: Raw = from_toml(text)?;
+        Self::new(raw.signer)
     }
 
     pub(crate) fn new(people: BTreeMap<String, Signer>) -> Result<Self> {
@@ -295,10 +323,9 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
                 ),
                 Some(_) => {}
                 None => {
-                    let table = edit.doc.as_table_mut();
                     let mut new = Table::new();
                     new.decor_mut().set_prefix("\n");
-                    table.insert(name, Item::Table(new));
+                    people(&mut edit)?.insert(name, Item::Table(new));
                     set_only(&mut edit, name, only.as_deref())?;
                 }
             }
@@ -347,8 +374,7 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
             }
             let signer = &before.people[&name];
             let whole = keys.len() == signer.keys.len() + signer.retired.len();
-            let has_comment = edit
-                .doc
+            let has_comment = people(&mut edit)?
                 .get(&name)
                 .and_then(Item::as_table)
                 .is_none_or(|table| {
@@ -356,7 +382,7 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
                     prefix.is_some_and(|text| text.contains('#'))
                 });
             if whole && !has_comment {
-                edit.doc.remove(&name);
+                people(&mut edit)?.remove(&name);
             }
             let text = match lost {
                 0 => "Nothing on record was signed with it.".to_owned(),
@@ -414,12 +440,24 @@ impl Signers {
     }
 }
 
+/// The tables of all people, by name.
+fn people(edit: &mut Edit) -> Result<&mut dyn TableLike> {
+    let table = edit.doc.get_mut("signer");
+    let table = table.and_then(Item::as_table_like_mut);
+    table.context("`signer` is not a table")
+}
+
+/// The table of `name`.
+fn person<'a>(edit: &'a mut Edit, name: &str) -> Result<&'a mut dyn TableLike> {
+    let table = people(edit)?.get_mut(name);
+    let table = table.and_then(Item::as_table_like_mut);
+    table.context("a signer is not a table")
+}
+
 /// The array `field` of `name`, made when there is none.
 fn list<'a>(edit: &'a mut Edit, name: &str, field: &str) -> Result<&'a mut Array> {
-    let table = edit.doc.get_mut(name).and_then(Item::as_table_like_mut);
-    let table = table.context("a signer is not a table")?;
     let empty = || toml_edit::value(Array::new());
-    let item = table.entry(field).or_insert_with(empty);
+    let item = person(edit, name)?.entry(field).or_insert_with(empty);
     item.as_array_mut().context("the keys are not a list")
 }
 
@@ -437,18 +475,15 @@ fn take(edit: &mut Edit, name: &str, field: &str, key: &str) -> Result<()> {
     if let Some(first) = array.get_mut(0).filter(|_| at == 0) {
         first.decor_mut().set_prefix("");
     }
-    if array.is_empty()
-        && let Some(table) = edit.doc.get_mut(name).and_then(Item::as_table_like_mut)
-    {
-        table.remove(field);
+    if array.is_empty() {
+        person(edit, name)?.remove(field);
     }
     Ok(())
 }
 
 fn set_only(edit: &mut Edit, name: &str, only: Option<&[String]>) -> Result<()> {
     if only.is_none() {
-        let table = edit.doc.get_mut(name).and_then(Item::as_table_like_mut);
-        table.context("a signer is not a table")?.remove("only");
+        person(edit, name)?.remove("only");
         return Ok(());
     }
     let array = list(edit, name, "only")?;
@@ -470,8 +505,8 @@ mod tests {
 
     #[test]
     fn a_list_says_who_may_sign_for_what() {
-        let text = "[ann]\nkeys = ['SHA256:a']\nretired = ['SHA256:old']\n\
-                    [ben]\nkeys = ['SHA256:b']\nonly = ['net']\n[cat]\nretired = ['SHA256:c']\n";
+        let text = "version = 1\n[signer.ann]\nkeys = ['SHA256:a']\nretired = ['SHA256:old']\n\
+                    [signer.ben]\nkeys = ['SHA256:b']\nonly = ['net']\n[signer.cat]\nretired = ['SHA256:c']\n";
         let list = Signers::parse(text).unwrap();
         assert!(list.governs("SHA256:a") && !list.governs("SHA256:old"));
         assert!(list.is_active("SHA256:b") && !list.governs("SHA256:b"));
@@ -495,12 +530,14 @@ mod tests {
     #[test]
     fn each_step_edits_only_what_it_is_about() {
         let text = "\
+version = 1
+
 # Everybody.
-[ann]
+[signer.ann]
 keys = ['SHA256:a']
 
 # Knows the network.
-[ben]
+[signer.ben]
 keys = ['SHA256:b', 'SHA256:c']
 only = ['net'] # for now
 ";
@@ -520,7 +557,7 @@ only = ['net'] # for now
         assert_eq!(edited, expected + "retired = [\"SHA256:b\"]\n");
 
         let edited = changed(text, add("cat", names(&["web", "net"]))).unwrap();
-        let cat = "\n[cat]\nonly = [\"web\", \"net\"]\nkeys = [\"SHA256:n\"]\n";
+        let cat = "\n[signer.cat]\nonly = [\"web\", \"net\"]\nkeys = [\"SHA256:n\"]\n";
         assert_eq!(edited, format!("{text}{cat}"));
         assert_eq!(
             changed(&edited, Step::Drop("cat".to_owned())).unwrap(),
@@ -557,19 +594,34 @@ only = ['net'] # for now
     #[test]
     fn a_list_that_makes_no_sense_is_refused() {
         for (text, why) in [
-            ("", "nobody could change it"),
+            ("version = 1\n", "nobody could change it"),
             (
-                "[a]\nkeys = ['SHA256:a']\nonly = ['x']\n",
+                "version = 1\n[signer.a]\nkeys = ['SHA256:a']\nonly = ['x']\n",
                 "nobody could change it",
             ),
-            ("[a]\nretired = ['SHA256:a']\n", "nobody could change it"),
-            ("[a]\nkeys = ['ssh-ed25519 AAAA']\n", "expected a key like"),
             (
-                "[a]\nkeys = ['SHA256:a']\n[b]\nretired = ['SHA256:a']\n",
+                "version = 1\n[signer.a]\nretired = ['SHA256:a']\n",
+                "nobody could change it",
+            ),
+            (
+                "version = 1\n[signer.a]\nkeys = ['ssh-ed25519 AAAA']\n",
+                "expected a key like",
+            ),
+            (
+                "version = 1\n[signer.a]\nkeys = ['SHA256:a']\n[signer.b]\nretired = ['SHA256:a']\n",
                 "twice",
             ),
-            ("[a]\nkeys = ['SHA256:a']\nonly = []\n", "names no area"),
-            ("[a]\nkey = ['SHA256:a']\n", "unknown field"),
+            (
+                "version = 1\n[signer.a]\nkeys = ['SHA256:a']\nonly = []\n",
+                "names no area",
+            ),
+            (
+                "version = 1\n[signer.a]\nkey = ['SHA256:a']\n",
+                "unknown field",
+            ),
+            ("[a]\nkeys = ['SHA256:a']\n", "it has no `version = 1`"),
+            ("version = 2\n", "too old to read it"),
+            ("version = 1\n[a]\n", "unknown field"),
             ("SHA256:abc  octocat\n", "TOML parse error"),
         ] {
             let said = refused(text);

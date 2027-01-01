@@ -22,6 +22,9 @@ use tempfile::TempDir;
 const FILES: &str =
     "version = 1\n\n[files]\n'a/' = 'locked'\n'a/Cargo.toml' = 'warn'\n'b/' = 'open'\n";
 
+/// What a list of signers starts with.
+const LIST: &str = "version = 1\n";
+
 struct Fixture {
     dir: TempDir,
 }
@@ -101,7 +104,7 @@ impl Fixture {
 
     /// The lines about one signer who may sign everything.
     fn signer(&self, name: &str) -> String {
-        format!("[{name}]\nkeys = ['{}']\n", self.fingerprint(name))
+        format!("[signer.{name}]\nkeys = ['{}']\n", self.fingerprint(name))
     }
 
     fn fingerprint(&self, name: &str) -> String {
@@ -112,7 +115,14 @@ impl Fixture {
         run(&self.root(), "git", args);
     }
 
+    /// A list of signers gets its start here, unless it has one.
     fn write(&self, path: &str, text: &str) {
+        let start = if path == SIGNERS && !text.contains("version = ") {
+            LIST
+        } else {
+            ""
+        };
+        let text = format!("{start}{text}");
         let path = self.root().join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
@@ -407,7 +417,8 @@ fn a_baseline_that_is_not_what_was_audited_is_not_compared_with() {
 fn an_approved_list_of_signers_with_other_content_is_not_a_pass() {
     let repo = shared();
     assert_eq!(repo.cli(&["check"]).0, 0);
-    repo.collide(&repo.signer("alice"), &repo.signer("bob"));
+    let list = |name| format!("{LIST}{}", repo.signer(name));
+    repo.collide(&list("alice"), &list("bob"));
     let (code, said) = repo.cli(&["check"]);
     assert_eq!(code, 2, "{said}");
     assert!(
@@ -2170,7 +2181,7 @@ fn an_error_spells_out_what_it_quotes() {
     check_shows(&repo, 2, &error);
 
     let repo = Fixture::new("sha256");
-    repo.write(SIGNERS, &format!("[a]\nkeys = [{hidden}]\n"));
+    repo.write(SIGNERS, &format!("[signer.a]\nkeys = [{hidden}]\n"));
     check_shows(&repo, 2, &format!("found `{SHOWN}`"));
 }
 
@@ -2193,7 +2204,10 @@ fn init_lists_the_key_and_keeps_an_existing_config() {
     let (code, said) = repo.cli(&["init", "--key", key.to_str().unwrap(), "--user", "bob"]);
     assert_eq!(code, 0, "{said}");
     let signers = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
-    let list = format!("[\"bob\"]\nkeys = [\"{}\"]\n", repo.fingerprint("bob"));
+    let list = format!(
+        "[signer.\"bob\"]\nkeys = [\"{}\"]\n",
+        repo.fingerprint("bob")
+    );
     assert!(signers.ends_with(&list), "{signers}");
     assert_eq!(fs::read_to_string(repo.root().join(CONFIG)).unwrap(), FILES);
 }
