@@ -160,14 +160,16 @@ pub struct Record {
     pub body: Body,
 }
 
-/// The kinds of key whose signatures count. These records are kept for years, so there is no reason to take
-/// an older kind. The ones with `-SK` are held by a security key.
-const ALGORITHMS: [&str; 3] = ["ED25519", "ED25519-SK", "ECDSA-SK"];
+/// Whether keys of this kind are too old to count. Any other kind that `ssh-keygen` verifies does, so a new one
+/// needs no change here. A certificate is named after the key in it, like `RSA-CERT`.
+fn is_old(algorithm: &str) -> bool {
+    matches!(algorithm.split('-').next(), Some("RSA" | "DSA"))
+}
 
 impl Record {
     /// Whether its key is of a kind that counts here.
     pub fn is_strong(&self) -> bool {
-        ALGORITHMS.contains(&&*self.algorithm)
+        !is_old(&self.algorithm)
     }
 }
 
@@ -408,7 +410,7 @@ fn run_verify(bytes: &[u8], sig: &Path) -> Result<Option<Key>> {
 /// The fingerprint of a key file, public or private, which must be of a kind that counts here.
 pub fn signing_key(file: &Path) -> Result<String> {
     let Key { algorithm, key } = fingerprint(file)?;
-    if !ALGORITHMS.contains(&&*algorithm) {
+    if is_old(&algorithm) {
         bail!(
             "{} is of the kind {algorithm}, which is not accepted. Make another with `ssh-keygen -t ed25519`, \
              or `-t ed25519-sk` on a security key",

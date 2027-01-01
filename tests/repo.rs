@@ -1376,13 +1376,25 @@ fn the_tui_says_who_may_sign_instead_of_signing_for_nothing() {
 }
 
 #[test]
-fn only_strong_keys_count() {
+fn old_kinds_of_key_do_not_count() {
     let repo = Fixture::new("sha256");
-    for (name, args) in [("carol", ["rsa", "3072"]), ("dave", ["ecdsa", "256"])] {
-        let args = ["-q", "-N", "", "-f", name, "-t", args[0], "-b", args[1]];
-        run(repo.dir.path(), "ssh-keygen", &args);
-        let key = repo.key(name);
-        let (code, said) = repo.cli(&["init", "--key", key.to_str().unwrap(), "--user", name]);
+    let args = ["-q", "-N", "", "-f", "carol", "-t", "rsa", "-b", "3072"];
+    run(repo.dir.path(), "ssh-keygen", &args);
+    // A certificate has the fingerprint of its key, but is a kind of its own.
+    let args = [
+        "-q",
+        "-s",
+        "carol",
+        "-I",
+        "carol",
+        "-n",
+        "carol",
+        "carol.pub",
+    ];
+    run(repo.dir.path(), "ssh-keygen", &args);
+    for file in ["carol", "carol-cert.pub"] {
+        let key = repo.key(file);
+        let (code, said) = repo.cli(&["init", "--key", key.to_str().unwrap(), "--user", "carol"]);
         assert_eq!(code, 2, "{said}");
         assert!(said.contains("not accepted"), "{said}");
     }
@@ -1400,6 +1412,30 @@ fn only_strong_keys_count() {
         said.contains("signed with RSA, which is not accepted"),
         "{said}"
     );
+}
+
+#[test]
+fn other_kinds_of_key_count() {
+    for kind in ["ecdsa", "mldsa44-ed25519"] {
+        let repo = Fixture::new("sha256");
+        let made = Command::new("ssh-keygen")
+            .current_dir(repo.dir.path())
+            .args(["-q", "-N", "", "-f", "carol", "-t", kind])
+            .output()
+            .unwrap();
+        // OpenSSH before 10.6 has no post-quantum keys.
+        if !made.status.success() && kind != "ecdsa" {
+            eprintln!("skipped {kind}: this ssh-keygen does not know it");
+            continue;
+        }
+        assert!(made.status.success(), "{made:?}");
+        repo.write(SIGNERS, &repo.signer("carol"));
+        repo.sign_all("carol");
+        assert!(repo.waiting().is_empty(), "{kind}: {:?}", repo.waiting());
+        repo.commit("audit");
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 0, "{kind}: {said}");
+    }
 }
 
 /// Bob audited `a/one.rs` with a key that alice retired later.

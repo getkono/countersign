@@ -247,8 +247,13 @@ One signature is enough. `countersign why PATH` names everybody who may give it.
 
 ### Keys
 
-Only Ed25519 keys and keys on a security key (`ed25519-sk`, `ecdsa-sk`) count. Records are kept for years, so
-there is no reason to take an older kind. A security key that wants a touch for each signature is the best
+Every kind of key that `ssh-keygen` can verify counts, except RSA and DSA. Records are kept for years, so there is
+no reason to take those. That leaves Ed25519, ECDSA (which is what most TPMs hold), keys on a security key
+(`ed25519-sk`, `ecdsa-sk`), and the post-quantum `mldsa44-ed25519`. The last one needs OpenSSH 10.6 or newer for
+everybody who runs `check`, CI included: an older one calls its signatures invalid, which blocks.
+
+Nothing in an ECDSA signature tells whether a TPM or a file holds the key. Whoever signs the list of signers
+vouches for that. A security key that wants a touch for each signature is the best
 protection from programs that run as you, but `countersign` does not check that it asked for one.
 
 To rotate a key, which takes two signatures and no new audit:

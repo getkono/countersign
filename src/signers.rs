@@ -456,8 +456,8 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
             let signer = before.people.get(name);
             let only = signer.map_or(only, |signer| &signer.only);
             if !seen {
-                let text = "Only its fingerprint was given, which does not tell the kind of key. It must be \
-                            an Ed25519 key, or one on a security key.";
+                let text = "Only its fingerprint was given, which does not tell the kind of key. It must not \
+                            be RSA or DSA.";
                 after.push((Row::Heading, text.to_owned()));
             }
             let last = until.map_or(String::new(), |last| format!(" until {last}"));
