@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{RECORDS, SIGNERS, from_toml};
+use crate::config::{LISTS, RECORDS, SIGNERS, from_toml};
 use crate::git::{Entry, Repo, SUBMODULE, sha256};
 use crate::parallel;
 use crate::preview::visible_path;
@@ -289,6 +289,7 @@ pub fn sign(
     let id = format!("{}-{digest:016x}", body.created.strftime("%Y%m%dT%H%M%SZ"));
     let path = dir.join(format!("{id}.toml"));
     let sig = dir.join(format!("{id}.toml.sig"));
+    let kept = keep_list(repo, body)?;
     fs::write(&path, &text)?;
 
     let signed = Command::new("ssh-keygen")
@@ -310,9 +311,35 @@ pub fn sign(
     if let Err(err) = signed {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&sig);
+        if let Some(kept) = kept {
+            let _ = fs::remove_file(kept);
+        }
         return Err(err);
     }
     Ok(id)
+}
+
+/// Keep a copy of the list of signers that `body` approves, as every later change is checked against it.
+///
+/// Nothing reads the copy. Once committed it has the same blob ID as the list, so git finds it by that even when
+/// the commit with the list is gone. Returns where it is, when it is new.
+fn keep_list(repo: &Repo, body: &Body) -> Result<Option<PathBuf>> {
+    let mut pins = body.files.iter().filter(|_| body.kind == Kind::Audit);
+    let Some(pin) = pins.find(|pin| pin.path == SIGNERS) else {
+        return Ok(None);
+    };
+    let bytes = fs::read(repo.root.join(SIGNERS))?;
+    let digest = sha256(&bytes);
+    if pin.sha256.as_ref() != Some(&digest) {
+        bail!("{SIGNERS} changed in the meantime; nothing was signed");
+    }
+    let path = repo.root.join(LISTS).join(format!("{digest}.toml"));
+    if path.exists() {
+        return Ok(None);
+    }
+    fs::create_dir_all(repo.root.join(LISTS))?;
+    fs::write(&path, bytes)?;
+    Ok(Some(path))
 }
 
 /// A public key, by its fingerprint.

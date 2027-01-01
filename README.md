@@ -270,7 +270,8 @@ against the one before.
 
 Take a key out altogether when somebody else may have used it. That drops every audit it signed.
 
-`records/` holds one signed file per review. Records are only ever added, so parallel reviews do not
+`lists/` has a copy of each list of signers that was signed, because every change is checked against the one before,
+and a squash can take the commit away that had it. `records/` holds one signed file per review. Records are only ever added, so parallel reviews do not
 conflict.
 
 - A file passes when a signed record covers its current path, mode and content. Commits are not

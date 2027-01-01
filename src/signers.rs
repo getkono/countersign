@@ -394,7 +394,7 @@ pub fn plan(repo: &Repo, step: &Step) -> Result<Change> {
     let (records, _) = record::load(repo)?;
     let config = Config::parse(&audit::read(repo, CONFIG)?)?;
     let text = audit::read(repo, SIGNERS)?;
-    // Each change is checked against the list before it, so a signed one must not get lost.
+    // Each change is checked against the list before it, which git has only once it is committed.
     let blob = repo.worktree_entry(SIGNERS)?.map(|entry| entry.blob);
     let pins = records.iter().flat_map(|record| &record.body.files);
     let is_signed = pins

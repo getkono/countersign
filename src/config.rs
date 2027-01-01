@@ -18,6 +18,8 @@ pub(crate) use edit::{Edit, Written, quoted};
 pub const CONFIG: &str = ".countersign/config.toml";
 pub const SIGNERS: &str = ".countersign/signers.toml";
 pub const RECORDS: &str = ".countersign/records";
+/// Every list of signers that was signed, by its SHA-256. The commit that had it may be squashed away.
+pub const LISTS: &str = ".countersign/lists";
 
 /// The config format read and written here.
 const VERSION: i64 = 1;

@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use countersign::audit::{self, Report, State};
-use countersign::config::{CONFIG, Config, RECORDS, SIGNERS};
+use countersign::config::{CONFIG, Config, LISTS, RECORDS, SIGNERS};
 use countersign::git::{Behind, Repo};
 use countersign::record::{self, Body, Kind, Pin};
 use countersign::tui::{App, Flow};
@@ -1497,6 +1497,44 @@ fn what_is_signed_along_with_the_retirement_of_its_key_counts() {
     assert!(repo.cli(&["check"]).1.contains("refused"));
 }
 
+#[test]
+fn squashing_two_changes_of_the_signers_changes_nothing() {
+    both(|repo| {
+        repo.sign_all("alice");
+        repo.commit("audit");
+        repo.git(&["checkout", "-q", "-b", "lane"]);
+        let [alice, bob] = ["alice", "bob"].map(|name| repo.signer(name));
+        for (list, message) in [(format!("{alice}{bob}"), "add"), (bob, "drop")] {
+            repo.write(SIGNERS, &list);
+            repo.sign("alice", Kind::Audit, &[SIGNERS]);
+            repo.commit(message);
+        }
+        repo.sign_all("bob");
+        repo.commit("audit again");
+        repo.git(&["checkout", "-q", "master"]);
+        repo.git(&["merge", "-q", "--squash", "lane"]);
+        repo.commit("squashed");
+
+        // A clone of the main branch has no commit with the list in between.
+        let from = format!("file://{}", repo.root().display());
+        let args = [
+            "clone",
+            "-q",
+            "--single-branch",
+            "-b",
+            "master",
+            &from,
+            "fresh",
+        ];
+        run(repo.dir.path(), "git", &args);
+        let fresh = repo.dir.path().join("fresh");
+        let mut check = Command::new(env!("CARGO_BIN_EXE_countersign"));
+        let out = check.current_dir(&fresh).arg("check").output().unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{said}");
+    });
+}
+
 /// Bob may sign until this many days from now, says alice.
 fn bob_until(days: i64) -> Fixture {
     let repo = shared();
@@ -2040,6 +2078,8 @@ fn missing_history_is_not_a_pass() {
     repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("bob")));
     repo.commit("add bob");
     repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    // Without the copies, only the first commits have the list before this one.
+    fs::remove_dir_all(repo.root().join(LISTS)).unwrap();
     repo.commit("approve");
     assert_eq!(repo.cli(&["check"]).0, 0);
     let from = format!("file://{}", repo.root().display());
