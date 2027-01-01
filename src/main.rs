@@ -560,7 +560,7 @@ fn init(repo: &Repo, key: &Path, user: &str) -> Result<()> {
         Ok(())
     };
     write(CONFIG, &starter(&repo.files()?))?;
-    write(SIGNERS, &Signers::starter(user, &fingerprint))?;
+    write(SIGNERS, &Signers::starter(user, &fingerprint)?)?;
     let key = std::path::absolute(key)?;
     let key = key.to_str().context("the key's path is not UTF-8")?;
     repo.run(&["config", "countersign.key", key])?;

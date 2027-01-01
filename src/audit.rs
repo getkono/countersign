@@ -143,7 +143,8 @@ impl Report {
     pub fn body(&self, kind: Kind, reason: Option<String>, files: &[&File]) -> Body {
         if kind == Kind::Withdraw {
             let pins = files.iter().filter_map(|file| file.audited.clone());
-            return Body::new(kind, reason, pins.collect(), Vec::new()).after(self.newest);
+            let id = self.signers.repository();
+            return Body::new(id, kind, reason, pins.collect(), Vec::new()).after(self.newest);
         }
         let (gone, there): (Vec<&File>, Vec<&File>) = files.iter().partition(|file| file.gone);
         let about_signers = there.iter().any(|file| file.entry.path == SIGNERS);
@@ -152,6 +153,7 @@ impl Report {
             base: file.entry.blob.clone(),
         };
         let mut body = Body::new(
+            self.signers.repository(),
             kind,
             reason,
             there.into_iter().map(|file| self.pin(file)).collect(),
@@ -268,8 +270,11 @@ pub(crate) fn follow<'a>(
 
     let mut firsts = Vec::new();
     for (index, (record, pin)) in changes.iter().enumerate() {
-        if pin.base.is_none() && list(pin)?.governs(&record.key) {
-            firsts.push(index);
+        if pin.base.is_none() {
+            let list = list(pin)?;
+            if list.governs(&record.key) && list.is_for(record) {
+                firsts.push(index);
+            }
         }
     }
     let first = match firsts[..] {
@@ -312,7 +317,7 @@ pub(crate) fn follow<'a>(
 /// Every change of the list of signers, the first signature and then the oldest first.
 struct Changes<'a> {
     all: Vec<(&'a Record, &'a Pin)>,
-    /// The list that each of them approved, if a key from a list before it signed it.
+    /// The list that each of them approved, if a key from a list before it signed it, for the same repository.
     lists: Vec<Option<Signers>>,
 }
 
@@ -324,9 +329,10 @@ impl<'a> Changes<'a> {
         let lists = vec![Some(list(all[0].1)?)];
         let mut new = Self { all, lists };
         for index in 1..new.all.len() {
-            let follows = (0..index).any(|from| new.follows(index, from));
-            let approved = follows.then(|| list(new.all[index].1)).transpose()?;
-            new.lists.push(approved);
+            let (record, pin) = new.all[index];
+            let starts = (0..index).any(|from| new.starts(index, from));
+            let approved = starts.then(|| list(pin)).transpose()?;
+            new.lists.push(approved.filter(|list| list.is_for(record)));
         }
         Ok(new)
     }
@@ -342,11 +348,18 @@ impl<'a> Changes<'a> {
         list.is_some_and(|list| list.governs(key))
     }
 
-    /// Whether `change` starts from the list that `from` approved, signed by a key on it.
-    fn follows(&self, change: usize, from: usize) -> bool {
+    /// Whether `change` starts from the list that `from` approved, signed by a key on it for the same repository.
+    fn starts(&self, change: usize, from: usize) -> bool {
+        let (record, pin) = self.all[change];
+        let list = self.lists[from].as_ref();
         from < change
-            && self.all[change].1.base.as_ref() == Some(&self.all[from].1.blob)
-            && self.has(from, self.key(change))
+            && pin.base.as_ref() == Some(&self.all[from].1.blob)
+            && list.is_some_and(|list| list.governs(&record.key) && list.is_for(record))
+    }
+
+    /// The same, when the list that `change` approved is for that repository too.
+    fn follows(&self, change: usize, from: usize) -> bool {
+        self.lists[change].is_some() && self.starts(change, from)
     }
 
     /// The changes that count, from the first to the last, or two that nothing settles.
@@ -666,6 +679,14 @@ fn judge(
                 "{who} may sign for area `{area}`, which {CONFIG} does not have"
             ));
         }
+    }
+    if let Some(written) = &written
+        && written.repository() != trust.roll.signers.repository()
+    {
+        let id = trust.roll.signers.repository();
+        problems.push(format!(
+            "{SIGNERS} is for another repository. Put back `repository = \"{id}\"`, which never changes"
+        ));
     }
     let frozen = written.map_or(Vec::new(), |written| trust.roll.freeze(&written, records));
     let mut unused = Vec::new();
@@ -1097,6 +1118,8 @@ mod tests {
     use super::*;
     use crate::signers::Signer;
 
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
     /// Always the same numbers, so that a failure can be looked at again.
     struct Random(u64);
 
@@ -1130,7 +1153,7 @@ mod tests {
                 },
             )
         };
-        Signers::new(keys.map(signer).collect()).unwrap()
+        Signers::new(ID.to_owned(), keys.map(signer).collect()).unwrap()
     }
 
     fn change(key: &str, base: Option<&str>, to: &str, second: i64) -> Record {
@@ -1141,7 +1164,7 @@ mod tests {
             sha256: Some(to.to_owned()),
             base: base.map(str::to_owned),
         };
-        let mut body = Body::new(Kind::Audit, None, vec![pin], Vec::new());
+        let mut body = Body::new(ID, Kind::Audit, None, vec![pin], Vec::new());
         body.created = jiff::Timestamp::from_second(second).unwrap();
         Record {
             id: format!("{second}-{key}-{to}"),

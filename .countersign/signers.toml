@@ -3,6 +3,8 @@
 #   retired  keys that sign nothing new; what they signed before still counts
 #   only     areas from config.toml they may sign for, instead of everything
 version = 1
+# Every record names this, so that none counts in another repository. It never changes.
+repository = "d507d27865a0a8bfb84fe5561cc5ff16"
 
 [signer."justin13888"]
 keys = ["SHA256:Z6On6XVOyd5bepcMs8CNK4fQ7iU3FEStKXDYsr+4puw"]

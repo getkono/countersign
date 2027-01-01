@@ -22,6 +22,7 @@ const VERSION: i64 = 1;
 struct Raw {
     #[serde(rename = "version")]
     _version: i64,
+    repository: String,
     #[serde(default)]
     signer: BTreeMap<String, Signer>,
 }
@@ -42,6 +43,8 @@ pub struct Signer {
 /// Everybody on the list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Signers {
+    /// What tells this repository from others. Every record names it.
+    repository: String,
     people: BTreeMap<String, Signer>,
     /// Whose each key is, and whether it is retired.
     keys: BTreeMap<String, (String, bool)>,
@@ -53,20 +56,25 @@ impl Signers {
     }
 
     /// The list `init` writes.
-    pub fn starter(user: &str, key: &str) -> String {
-        format!(
+    pub fn starter(user: &str, key: &str) -> Result<String> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).context("could not make an ID for this repository")?;
+        let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(format!(
             "\
 # Who may sign. A change here counts once somebody without `only` who was on the list signed it.
 #   keys     fingerprints, from `ssh-keygen -lf KEY`
 #   retired  keys that sign nothing new; what they signed before still counts
 #   only     areas from config.toml they may sign for, instead of everything
 version = {VERSION}
+# Every record names this, so that none counts in another repository. It never changes.
+repository = \"{id}\"
 
 [signer.{}]
 keys = [\"{key}\"]
 ",
             quoted(user)
-        )
+        ))
     }
 
     fn read(text: &str) -> Result<Self> {
@@ -82,10 +90,16 @@ keys = [\"{key}\"]
             ),
         }
         let raw: Raw = from_toml(text)?;
-        Self::new(raw.signer)
+        let id = raw.repository.as_bytes();
+        if id.len() != 32 || !id.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+            bail!(
+                "`repository` is not an ID of 32 digits from 0 to f, as `countersign init` makes it"
+            );
+        }
+        Self::new(raw.repository, raw.signer)
     }
 
-    pub(crate) fn new(people: BTreeMap<String, Signer>) -> Result<Self> {
+    pub(crate) fn new(repository: String, people: BTreeMap<String, Signer>) -> Result<Self> {
         let mut keys = BTreeMap::new();
         for (name, signer) in &people {
             let shown = visible_line(name);
@@ -108,13 +122,26 @@ keys = [\"{key}\"]
                 }
             }
         }
-        let new = Self { people, keys };
+        let new = Self {
+            repository,
+            people,
+            keys,
+        };
         if !new.keys.keys().any(|key| new.governs(key)) {
             bail!(
                 "nobody could change it again: somebody needs a key in `keys`, and no `only` beside it"
             );
         }
         Ok(new)
+    }
+
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    /// Whether `record` says that it is for this repository.
+    pub(crate) fn is_for(&self, record: &Record) -> bool {
+        record.body.repository.as_ref() == Some(&self.repository)
     }
 
     pub fn people(&self) -> impl Iterator<Item = (&str, &Signer)> {
@@ -227,6 +254,12 @@ impl Roll {
             let algorithm = visible_line(&record.algorithm);
             return Some(format!("signed with {algorithm}, which is not accepted"));
         }
+        if record.body.repository.is_none() {
+            return Some("made by 0.1.0-rc.4 or older, which names no repository".to_owned());
+        }
+        if !self.signers.is_for(record) {
+            return Some("made for another repository".to_owned());
+        }
         if self.signers.is_active(key) {
             return None;
         }
@@ -312,7 +345,8 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
         None => "everything".to_owned(),
         Some(only) => format!("only {}", visible_line(&only.join(", "))),
     };
-    let count = |key: &str| records.iter().filter(|record| record.key == key).count();
+    let ours = || records.iter().filter(|record| before.is_for(record));
+    let count = |key: &str| ours().filter(|record| record.key == key).count();
     let mut after = Vec::new();
     let about = match step {
         Step::Add { name, key, only } => {
@@ -499,15 +533,17 @@ fn set_only(edit: &mut Edit, name: &str, only: Option<&[String]>) -> Result<()> 
 mod tests {
     use super::*;
 
+    const START: &str = "version = 1\nrepository = '0123456789abcdef0123456789abcdef'\n";
+
     fn refused(text: &str) -> String {
         format!("{:#}", Signers::parse(text).unwrap_err())
     }
 
     #[test]
     fn a_list_says_who_may_sign_for_what() {
-        let text = "version = 1\n[signer.ann]\nkeys = ['SHA256:a']\nretired = ['SHA256:old']\n\
+        let text = "[signer.ann]\nkeys = ['SHA256:a']\nretired = ['SHA256:old']\n\
                     [signer.ben]\nkeys = ['SHA256:b']\nonly = ['net']\n[signer.cat]\nretired = ['SHA256:c']\n";
-        let list = Signers::parse(text).unwrap();
+        let list = Signers::parse(&format!("{START}{text}")).unwrap();
         assert!(list.governs("SHA256:a") && !list.governs("SHA256:old"));
         assert!(list.is_active("SHA256:b") && !list.governs("SHA256:b"));
         assert_eq!(list.name("SHA256:old"), Some("ann"));
@@ -531,6 +567,7 @@ mod tests {
     fn each_step_edits_only_what_it_is_about() {
         let text = "\
 version = 1
+repository = '0123456789abcdef0123456789abcdef'
 
 # Everybody.
 [signer.ann]
@@ -594,35 +631,42 @@ only = ['net'] # for now
     #[test]
     fn a_list_that_makes_no_sense_is_refused() {
         for (text, why) in [
-            ("version = 1\n", "nobody could change it"),
+            ("", "nobody could change it"),
             (
-                "version = 1\n[signer.a]\nkeys = ['SHA256:a']\nonly = ['x']\n",
+                "[signer.a]\nkeys = ['SHA256:a']\nonly = ['x']\n",
                 "nobody could change it",
             ),
             (
-                "version = 1\n[signer.a]\nretired = ['SHA256:a']\n",
+                "[signer.a]\nretired = ['SHA256:a']\n",
                 "nobody could change it",
             ),
             (
-                "version = 1\n[signer.a]\nkeys = ['ssh-ed25519 AAAA']\n",
+                "[signer.a]\nkeys = ['ssh-ed25519 AAAA']\n",
                 "expected a key like",
             ),
             (
-                "version = 1\n[signer.a]\nkeys = ['SHA256:a']\n[signer.b]\nretired = ['SHA256:a']\n",
+                "[signer.a]\nkeys = ['SHA256:a']\n[signer.b]\nretired = ['SHA256:a']\n",
                 "twice",
             ),
             (
-                "version = 1\n[signer.a]\nkeys = ['SHA256:a']\nonly = []\n",
+                "[signer.a]\nkeys = ['SHA256:a']\nonly = []\n",
                 "names no area",
             ),
-            (
-                "version = 1\n[signer.a]\nkey = ['SHA256:a']\n",
-                "unknown field",
-            ),
+            ("[signer.a]\nkey = ['SHA256:a']\n", "unknown field"),
+            ("[a]\n", "unknown field"),
+        ] {
+            let said = refused(&format!("{START}{text}"));
+            assert!(said.contains(why), "{text}: {said}");
+        }
+        for (text, why) in [
             ("[a]\nkeys = ['SHA256:a']\n", "it has no `version = 1`"),
             ("version = 2\n", "too old to read it"),
-            ("version = 1\n[a]\n", "unknown field"),
             ("SHA256:abc  octocat\n", "TOML parse error"),
+            ("version = 1\n", "missing field `repository`"),
+            (
+                "version = 1\nrepository = 'ABC'\n",
+                "not an ID of 32 digits",
+            ),
         ] {
             let said = refused(text);
             assert!(said.contains(why), "{text}: {said}");

@@ -213,6 +213,7 @@ table like `[signer.octocat]` in `signers.toml`.
 ```toml
 # signers.toml
 version = 1
+repository = "9f2c…"                 # made by `init`, never changes
 
 [signer.octocat]             # signs for everything, this list and the config included
 keys    = ["SHA256:jYl7…"]
@@ -272,9 +273,9 @@ conflict.
   use SHA-1 for blob IDs, and two files can be made to share one. A signature
   therefore rests on the SSH key and on SHA-256, in every repository, and not on SHA-1.
 - A submodule is covered by its commit ID alone, because its files are in another repository.
-- Records signed by 0.1.0-rc.2 and older have no SHA-256, so they no longer approve any file, and `check`
-  lists those that name one. Look at `signers.toml`, then sign what is waiting. Once that is signed
-  again, what they say about a submodule still counts: a new record would say the same.
+- A record names its repository, by the ID in `signers.toml`, so it counts in no other one, even where the same
+  key signs for the same files. Forks share the ID. Records signed by 0.1.0-rc.4 and older name none, so they
+  approve nothing, and `check` lists them. Look at `signers.toml`, then sign what is waiting.
 - A new file in a locked folder needs review. So does a moved one.
 - Removing a file needs a signature or a waiver too, and so does the old path of a moved one. It covers
   the path until a file is there again. That file then needs review, even with its old content.

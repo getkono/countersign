@@ -23,7 +23,8 @@ const FILES: &str =
     "version = 1\n\n[files]\n'a/' = 'locked'\n'a/Cargo.toml' = 'warn'\n'b/' = 'open'\n";
 
 /// What a list of signers starts with.
-const LIST: &str = "version = 1\n";
+const LIST: &str = "version = 1\nrepository = '0123456789abcdef0123456789abcdef'\n";
+const ID: &str = "0123456789abcdef0123456789abcdef";
 
 struct Fixture {
     dir: TempDir,
@@ -847,10 +848,84 @@ fn a_withdrawal_does_not_undo_a_signed_removal() {
 }
 
 #[test]
+fn a_record_from_another_repository_does_not_count() {
+    let (one, two) = (Fixture::audited("sha256"), Fixture::new("sha256"));
+    for name in ["alice", "alice.pub"] {
+        fs::copy(one.key(name), two.key(name)).unwrap();
+    }
+    let other = LIST.replace("0123", "3210");
+    two.write(SIGNERS, &format!("{other}{}", two.signer("alice")));
+    two.sign_all("alice");
+    two.commit("audit");
+    assert_eq!(two.waiting(), [""; 0]);
+
+    // The same content and the same removal, signed by the same key, but not for this repository.
+    one.write("a/one.rs", "fn one() { 1 }\n");
+    one.git(&["rm", "-q", "a/two.rs"]);
+    one.commit("edit");
+    let old = one.records();
+    one.sign_all("alice");
+    assert_eq!(one.waiting(), [""; 0]);
+    two.write("a/one.rs", "fn one() { 1 }\n");
+    two.git(&["rm", "-q", "a/two.rs"]);
+    two.commit("edit");
+    for path in one.records().iter().filter(|path| !old.contains(path)) {
+        let to = two.root().join(RECORDS).join(path.file_name().unwrap());
+        fs::copy(path, to).unwrap();
+    }
+    assert_eq!(two.waiting(), ["a/one.rs", "a/two.rs"]);
+    check_shows(&two, 1, "made for another repository");
+}
+
+#[test]
+fn the_id_of_a_repository_cannot_change() {
+    let repo = Fixture::audited("sha256");
+    let other = LIST.replace("0123", "3210");
+    repo.write(SIGNERS, &format!("{other}{}", repo.signer("alice")));
+    for _ in 0..2 {
+        assert_eq!(repo.waiting(), [SIGNERS]);
+        check_shows(&repo, 1, "is for another repository. Put back");
+        repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    }
+    // Nor does a record for the new one count, and a new first signature is one too many.
+    let file = |report: &Report| {
+        let mut files = report.files.iter();
+        files.find(|f| f.entry.path == SIGNERS).unwrap().clone()
+    };
+    let mut report = repo.report();
+    for base in [report.signers_base.clone(), None] {
+        report.signers_base = base;
+        let mut body = report.body(Kind::Audit, None, &[&file(&report)]);
+        body.repository = Some(ID.replace("0123", "3210"));
+        record::sign(&repo.repo(), &repo.key("alice"), &body, |_| true).unwrap();
+        assert!(repo.cli(&["check"]).0 > 0);
+    }
+    check_shows(&repo, 2, "more than one first signature");
+}
+
+#[test]
+fn a_record_of_the_first_format_approves_nothing() {
+    let repo = Fixture::audited("sha256");
+    repo.rewrite_records(|text| {
+        let text = text.replace("version = 2", "version = 1");
+        text.replace(&format!("repository = \"{ID}\"\n"), "")
+    });
+    assert_eq!(repo.waiting(), [CONFIG, SIGNERS, "a/one.rs", "a/two.rs"]);
+    check_shows(
+        &repo,
+        1,
+        "made by 0.1.0-rc.4 or older, which names no repository",
+    );
+    repo.sign_all("alice");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+}
+
+#[test]
 fn a_withdrawal_that_says_too_little_blocks() {
     let repo = Fixture::audited("sha256");
     let path = repo.root().join(RECORDS).join("odd.toml");
-    let head = "version = 1\nkind = 'withdraw'\ncreated = '2026-01-01T00:00:00Z'\n";
+    let head =
+        "version = 2\nrepository = 'x'\nkind = 'withdraw'\ncreated = '2026-01-01T00:00:00Z'\n";
     let file = "[[file]]\npath = 'a/one.rs'\nmode = '100644'\nblob = '1'\n";
     for text in [
         format!("{head}{file}"),
@@ -875,13 +950,13 @@ fn a_record_in_a_later_format_is_not_a_pass() {
     let repo = Fixture::audited("sha256");
     let path = repo.root().join(RECORDS).join("later.toml");
     for text in [
-        "version = 2\n",
-        "version = 2\nkind = 'later'\ncreated = 'never'\n[[else]]\nx = 1\n",
+        "version = 3\n",
+        "version = 3\nkind = 'later'\ncreated = 'never'\n[[else]]\nx = 1\n",
     ] {
         repo.write_record("alice", &path, text);
         let (code, said) = repo.cli(&["check"]);
         assert_eq!(code, 2, "{said}");
-        assert!(said.contains("record later is format 2"), "{said}");
+        assert!(said.contains("record later is format 3"), "{said}");
     }
     // Without a format it is no record at all, which is known, so it blocks.
     repo.write_record("alice", &path, "kind = 'audit'\n");
@@ -1402,7 +1477,7 @@ fn a_retired_key_without_a_word_about_its_records_has_none() {
 
     // Only an audit of the list can say it.
     let path = repo.root().join(RECORDS).join("odd.toml");
-    let text = "version = 1\nkind = 'audit'\ncreated = '2026-01-01T00:00:00Z'\n\
+    let text = "version = 2\nrepository = 'x'\nkind = 'audit'\ncreated = '2026-01-01T00:00:00Z'\n\
                 [[frozen]]\nkey = 'SHA256:x'\nrecords = []\n";
     repo.write_record("alice", &path, text);
     check_shows(&repo, 1, "problem  record odd: only an audit of");
@@ -1502,7 +1577,7 @@ fn sign_signers(repo: &Fixture, key: &str, base: &str, to: &str, created: Timest
         sha256: entry.sha256,
         base: Some(base.to_owned()),
     };
-    let mut body = Body::new(Kind::Audit, None, vec![pin], Vec::new());
+    let mut body = Body::new(ID, Kind::Audit, None, vec![pin], Vec::new());
     body.created = created;
     record::sign(&repo.repo(), &repo.key(key), &body, |_| true).unwrap();
 }
@@ -1629,7 +1704,7 @@ fn changes_that_drop_each_others_keys_never_bring_back_the_list_before_them() {
             sha256: Some(countersign::git::sha256(b"fn one() { evil() }\n")),
             base: None,
         };
-        let body = Body::new(Kind::Audit, None, vec![pin], Vec::new());
+        let body = Body::new(ID, Kind::Audit, None, vec![pin], Vec::new());
         record::sign(&repo.repo(), &repo.key("bob"), &body, |_| true).unwrap();
         let (code, said) = repo.cli(&["check"]);
         assert_eq!(code, 2, "{said}");
@@ -2067,8 +2142,8 @@ fn a_record_is_named_with_its_file_name_spelled_out() {
         says(1, format!("  problem  {shown}: missing or invalid"));
         repo.write_record("alice", &path, "kind = 'audit'\n");
         says(1, format!("  problem  {shown}: "));
-        repo.write_record("alice", &path, "version = 2\n");
-        says(2, format!("countersign: {shown} is format 2"));
+        repo.write_record("alice", &path, "version = 3\n");
+        says(2, format!("countersign: {shown} is format 3"));
         repo.write_record("bob", &path, &signed);
         says(0, format!("  refused  {shown}: SHA256:"));
         repo.write_record("alice", &path, &without_sha256(&signed));
@@ -2163,7 +2238,9 @@ fn an_error_spells_out_what_it_quotes() {
 
     // As the first list of signers, whose content must be read.
     let (sha256, created) = ("0".repeat(64), "2026-01-01T00:00:00Z");
-    let head = format!("version = 1\nkind = 'audit'\ncreated = '{created}'\n[[file]]\n");
+    let head = format!(
+        "version = 2\nrepository = '{ID}'\nkind = 'audit'\ncreated = '{created}'\n[[file]]\n"
+    );
     let pin = format!("path = '{SIGNERS}'\nmode = '100644'\nsha256 = '{sha256}'\n");
     repo.write_record("alice", &path, &format!("{head}{pin}blob = {hidden}\n"));
     let error = format!("countersign: blob {SHOWN} is not in this clone");

@@ -19,8 +19,8 @@ use crate::preview::visible_path;
 /// Keeps a signature made for anything else from counting here.
 const NAMESPACE: &str = "countersign";
 
-/// The record format written and read here.
-const VERSION: u32 = 1;
+/// The record format written here. Format 1, of 0.1.0-rc.4 and older, is read too.
+const VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,6 +91,9 @@ pub struct Frozen {
 #[serde(deny_unknown_fields)]
 pub struct Body {
     pub version: u32,
+    /// The ID in the list of signers of the repository it is for. Format 1 has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     pub kind: Kind,
     pub created: jiff::Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,9 +108,16 @@ pub struct Body {
 }
 
 impl Body {
-    pub fn new(kind: Kind, reason: Option<String>, files: Vec<Pin>, removed: Vec<Removal>) -> Self {
+    pub fn new(
+        repository: &str,
+        kind: Kind,
+        reason: Option<String>,
+        files: Vec<Pin>,
+        removed: Vec<Removal>,
+    ) -> Self {
         Self {
             version: VERSION,
+            repository: Some(repository.to_owned()),
             kind,
             created: jiff::Timestamp::now(),
             reason,
@@ -229,10 +239,13 @@ fn parse(bytes: &[u8]) -> Result<Parsed> {
     }
     let text = std::str::from_utf8(bytes)?;
     let Format { version } = from_toml(text)?;
-    if version != VERSION {
+    if !(1..=VERSION).contains(&version) {
         return Ok(Parsed::Newer(version));
     }
     let body: Body = from_toml(text)?;
+    if body.repository.is_some() != (version > 1) {
+        bail!("a record of format {VERSION} names its repository, and one of format 1 does not");
+    }
     if body.kind == Kind::Withdraw {
         let says_why = body
             .reason
