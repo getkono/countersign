@@ -1464,6 +1464,39 @@ fn a_retired_key_keeps_what_it_signed_and_signs_nothing_new() {
     log(&repo, 1, &["bob"]);
 }
 
+#[test]
+fn what_is_signed_along_with_the_retirement_of_its_key_counts() {
+    let repo = shared();
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.write("a/two.rs", "fn two() { 2 }\n");
+    repo.commit("edit");
+    let alice = repo.fingerprint("alice");
+    assert_eq!(repo.cli(&["signer", "retire", &alice, "--yes"]).0, 0);
+    assert_eq!(repo.waiting(), [SIGNERS, "a/one.rs", "a/two.rs"]);
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    // All but the last, which is waived.
+    press(&mut app, "anan");
+    press(&mut app, "wlater\n");
+    assert_eq!(app.bodies().len(), 2);
+    let before = repo.records().len();
+    assert_eq!(app.sign(&repo.key("alice")).unwrap(), 3);
+    assert_eq!(repo.records().len(), before + 6);
+    assert_eq!(repo.waiting(), [""; 0]);
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("waived") && !said.contains("refused"),
+        "{said}"
+    );
+
+    // Now the key is retired, and signs nothing more.
+    repo.write("a/one.rs", "fn one() { 2 }\n");
+    repo.commit("edit");
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    assert!(repo.cli(&["check"]).1.contains("refused"));
+}
+
 /// Bob may sign until this many days from now, says alice.
 fn bob_until(days: i64) -> Fixture {
     let repo = shared();

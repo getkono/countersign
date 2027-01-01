@@ -602,7 +602,12 @@ fn judge(
             _ => partial.count(),
         };
         let id = visible_path(&record.id);
-        if partial > 0 {
+        // A change of the signers counts by the list it started from, whoever it took off.
+        let only_signers = record.body.removed.is_empty()
+            && record.body.files.iter().all(|pin| pin.path == SIGNERS);
+        if only_signers && trust.changes.contains(&record.id) {
+            // It did all it was for.
+        } else if partial > 0 {
             refused.push(format!(
                 "record {id}: does not cover {partial} of its {} files, for lack of a SHA-256",
                 record.body.files.len()

@@ -127,6 +127,16 @@ impl Body {
         }
     }
 
+    /// What is signed, which is the file as it is.
+    fn text(&self) -> Result<String> {
+        Ok(toml::to_string(self)?)
+    }
+
+    /// The SHA-256 of what is signed.
+    pub(crate) fn digest(&self) -> Result<String> {
+        Ok(sha256(self.text()?.as_bytes()))
+    }
+
     /// Dated later than `earlier`, however far behind this clock runs.
     pub fn after(mut self, earlier: Option<jiff::Timestamp>) -> Self {
         if let Some(earlier) = earlier {
@@ -274,7 +284,7 @@ pub fn sign(
 ) -> Result<String> {
     let dir = repo.root.join(RECORDS);
     fs::create_dir_all(&dir)?;
-    let text = toml::to_string(body)?;
+    let text = body.text()?;
     let digest = fnv(text.as_bytes());
     let id = format!("{}-{digest:016x}", body.created.strftime("%Y%m%dT%H%M%SZ"));
     let path = dir.join(format!("{id}.toml"));

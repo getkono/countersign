@@ -1145,6 +1145,26 @@ impl App {
         bodies
     }
 
+    /// Sign everything that is marked with the key in the file `key`. Returns how many files that were.
+    pub fn sign(&self, key: &Path) -> Result<usize> {
+        let fingerprint = record::signing_key(key)?;
+        let bodies = self.bodies();
+        self.may_sign(&fingerprint, &bodies)?;
+        // What this key signed just now.
+        let mut signed = Vec::new();
+        for mut body in apart(bodies, &fingerprint) {
+            let own = body.frozen.iter_mut().find(|f| f.key == fingerprint);
+            if let Some(own) = own {
+                own.records.append(&mut signed);
+            }
+            record::sign(&self.repo, key, &body, |key| {
+                self.report.signers.is_active(key)
+            })?;
+            signed.push(body.digest()?);
+        }
+        Ok(self.marked())
+    }
+
     /// An error when `key` may not sign for something in `bodies`. Such a record would not count.
     pub fn may_sign(&self, key: &str, bodies: &[Body]) -> Result<()> {
         let signers = &self.report.signers;
@@ -2148,13 +2168,35 @@ fn sign(app: &App, key: Option<&Path>) -> Result<usize> {
             .ok()
             .context("no signing key; pass --key or run `git config countersign.key <path>`")?,
     };
-    let bodies = app.bodies();
-    app.may_sign(&record::signing_key(&key)?, &bodies)?;
     println!("Signing {} files with {}", app.marked(), key.display());
-    for body in bodies {
-        record::sign(&app.repo, &key, &body, |key| {
-            app.report.signers.is_active(key)
-        })?;
+    app.sign(&key)
+}
+
+/// The same, with the list of signers in a record of its own when it retires `key`, after all that this key
+/// approves.
+///
+/// That record names those of `key` that still count. It cannot name itself, so nothing else may be in it.
+fn apart(mut bodies: Vec<Body>, key: &str) -> Vec<Body> {
+    let retires = |body: &Body| body.frozen.iter().any(|frozen| frozen.key == key);
+    let Some(at) = bodies.iter().position(retires) else {
+        return bodies;
+    };
+    let mut list = bodies[at].clone();
+    list.files.retain(|pin| pin.path == SIGNERS);
+    list.removed.clear();
+    let rest = &mut bodies[at];
+    rest.files.retain(|pin| pin.path != SIGNERS);
+    rest.frozen.clear();
+    if rest.files.is_empty() && rest.removed.is_empty() {
+        bodies.remove(at);
     }
-    Ok(app.marked())
+    // Withdrawals stay last, so that nothing covers what they take back.
+    let end = bodies.iter().position(|body| body.kind == Kind::Withdraw);
+    bodies.insert(end.unwrap_or(bodies.len()), list);
+    let mut last = None;
+    for body in &mut bodies {
+        *body = body.clone().after(last);
+        last = Some(body.created);
+    }
+    bodies
 }
