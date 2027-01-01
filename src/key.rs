@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -20,14 +21,18 @@ use crate::preview::visible_line;
 /// What is here must be verified from now on, by every later version: records are kept for years. A new kind needs
 /// no new format of the list of signers, because an older countersign exits 2 over a kind that it does not know,
 /// and says to update. Any OpenSSH from 8.2 on signs with these.
-pub const KINDS: [&str; 6] = [
+pub const KINDS: [&str; 7] = [
     "ssh-ed25519",
     "sk-ssh-ed25519@openssh.com",
     "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp384",
     "ecdsa-sha2-nistp521",
     "sk-ecdsa-sha2-nistp256@openssh.com",
+    "ssh-rsa",
 ];
+
+/// How many bits an RSA key may have. Shorter ones are weak, and the library here takes no longer ones.
+const RSA_BITS: RangeInclusive<usize> = 2048..=4096;
 
 /// What a security key calls its keys, unless somebody chose another name.
 const APPLICATION: &str = "ssh:";
@@ -59,6 +64,9 @@ impl Key {
         }
         let code = words.next().unwrap_or_default();
         let key = PublicKey::from_openssh(&format!("{kind} {code}"));
+        if let Some(what) = key.as_ref().ok().and_then(|key| misfit(key.key_data())) {
+            bail!(unfit(&what));
+        }
         let key = key.ok().and_then(|key| Self::new(key.key_data()));
         let key = key.filter(|key| key.line.split(' ').nth(1) == Some(code));
         key.with_context(|| format!("`{}` is not a whole public key", visible_line(text)))
@@ -84,6 +92,9 @@ impl Key {
     }
 
     fn new(data: &KeyData) -> Option<Self> {
+        if misfit(data).is_some() {
+            return None;
+        }
         let key = PublicKey::from(data.clone());
         let application = match data {
             KeyData::SkEd25519(key) => Some(key.application()),
@@ -110,9 +121,9 @@ impl Key {
         }
         // The public half is not encrypted.
         if let Ok(key) = PrivateKey::from_openssh(text.as_bytes()) {
-            let kind = key.algorithm().to_string();
-            return Self::new(key.public_key().key_data())
-                .with_context(|| unknown(&kind))
+            let (kind, data) = (key.algorithm().to_string(), key.public_key().key_data());
+            return Self::new(data)
+                .with_context(|| misfit(data).map_or_else(|| unknown(&kind), |what| unfit(&what)))
                 .with_context(named);
         }
         // Another format, as of a TPM, or a kind that is not known here.
@@ -170,6 +181,20 @@ impl Key {
     }
 }
 
+/// What a key is whose kind is accepted, but not with its size.
+fn misfit(data: &KeyData) -> Option<String> {
+    let modulus = data.rsa()?.n.as_positive_bytes().unwrap_or_default();
+    let zeros = modulus.first().map_or(0, |first| first.leading_zeros());
+    let bits = modulus.len() * 8 - zeros as usize;
+    (!RSA_BITS.contains(&bits)).then(|| format!("an RSA key of {bits} bits"))
+}
+
+/// What to say about such a key.
+fn unfit(what: &str) -> String {
+    let (least, most) = (RSA_BITS.start(), RSA_BITS.end());
+    format!("it is {what}, and countersign accepts those from {least} to {most} bits")
+}
+
 /// What to say about a kind that is not in `KINDS`.
 fn unknown(kind: &str) -> String {
     format!(
@@ -207,6 +232,9 @@ pub fn check(namespace: &str, bytes: &[u8], sig: &[u8]) -> Checked {
         return Checked::Wrong;
     };
     let data = sig.public_key();
+    if let Some(what) = misfit(data) {
+        return Checked::Unknown(what);
+    }
     match PublicKey::from(data.clone()).verify(namespace, bytes, &sig) {
         Ok(()) => Key::new(data).map_or(Checked::Wrong, Checked::Good),
         Err(_) => Checked::Wrong,
@@ -308,7 +336,7 @@ mod tests {
     const MESSAGE: &[u8] = include_bytes!("../tests/signatures/message");
 
     /// OpenSSH made these, or agreed with them. None may ever stop being good, unless its kind is banned.
-    const GOOD: [(&str, &str, &[u8]); 6] = [
+    const GOOD: [(&str, &str, &[u8]); 7] = [
         (
             "ssh-ed25519",
             "SHA256:VkxgkNgIBHMNYJ99OUpllX33VB2hEkJhO80nHSpKjPM",
@@ -338,6 +366,11 @@ mod tests {
             "sk-ecdsa-sha2-nistp256@openssh.com",
             "SHA256:IfcnHJv2TrasIHrkhhhYXA68GsVpZapVKI3gYjOaAJQ",
             include_bytes!("../tests/signatures/sk-ecdsa.sig"),
+        ),
+        (
+            "ssh-rsa",
+            "SHA256:9ai3qMopiD/ExiI4nHC2/y5IP9SJ5FUDkK2exL5xdN8",
+            include_bytes!("../tests/signatures/rsa.sig"),
         ),
     ];
 
@@ -370,43 +403,61 @@ mod tests {
 
     #[test]
     fn a_signature_of_another_kind_is_not_called_wrong() {
-        for (kind, sig) in [
-            (
-                "ssh-rsa",
-                &include_bytes!("../tests/signatures/rsa.sig")[..],
-            ),
-            (
-                "ssh-mldsa44-ed25519",
-                include_bytes!("../tests/signatures/mldsa44-ed25519.sig"),
-            ),
-        ] {
-            let Checked::Unknown(what) = check("countersign", MESSAGE, sig) else {
-                panic!("{kind}");
-            };
-            assert_eq!(what, format!("a key of the kind {kind}"));
-        }
+        let sig = include_bytes!("../tests/signatures/mldsa44-ed25519.sig");
+        let Checked::Unknown(what) = check("countersign", MESSAGE, sig) else {
+            panic!();
+        };
+        assert_eq!(what, "a key of the kind ssh-mldsa44-ed25519");
     }
 
-    /// The two numbers in such a signature come in different lengths.
+    /// The numbers in such a signature come in different lengths.
     #[test]
-    fn every_ecdsa_signature_of_this_openssh_is_good() {
-        for bits in ["256", "384", "521"] {
+    fn every_signature_of_this_openssh_is_good() {
+        for (kind, name, bits) in [
+            ("ecdsa", "ecdsa-sha2-nistp256", "256"),
+            ("ecdsa", "ecdsa-sha2-nistp384", "384"),
+            ("ecdsa", "ecdsa-sha2-nistp521", "521"),
+            ("rsa", "ssh-rsa", "2048"),
+            ("rsa", "ssh-rsa", "4096"),
+        ] {
             let folder = tempfile::tempdir().unwrap();
             let (key, file) = (folder.path().join("key"), folder.path().join("file"));
             let made = Command::new("ssh-keygen")
-                .args(["-q", "-t", "ecdsa", "-b", bits, "-N", "", "-C", "", "-f"])
+                .args(["-q", "-t", kind, "-b", bits, "-N", "", "-C", "", "-f"])
                 .arg(&key)
                 .status()
                 .unwrap();
             assert!(made.success());
             let known = try_out(&key).unwrap();
-            assert_eq!(known.kind(), format!("ecdsa-sha2-nistp{bits}"));
+            assert_eq!(known.kind(), name);
             for round in 0..40 {
                 fs::write(&file, [round]).unwrap();
                 let signer = sign(&key, "countersign", &file).unwrap();
-                assert_eq!(signer, known, "{bits}, {round}");
+                assert_eq!(signer, known, "{name}, {bits}, {round}");
                 fs::remove_file(folder.path().join("file.sig")).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn an_rsa_key_has_to_have_a_size_that_is_accepted() {
+        let of = |bits: usize| {
+            let mut modulus = vec![0xff; bits.div_ceil(8)];
+            modulus[0] >>= modulus.len() * 8 - bits;
+            KeyData::Rsa(ssh_key::public::RsaPublicKey {
+                e: ssh_key::Mpint::from_positive_bytes(&[1, 0, 1]).unwrap(),
+                n: ssh_key::Mpint::from_positive_bytes(&modulus).unwrap(),
+            })
+        };
+        for bits in [1024, 2047, 4097, 8192] {
+            assert!(Key::new(&of(bits)).is_none(), "{bits}");
+            let line = PublicKey::from(of(bits)).to_openssh().unwrap();
+            let said = Key::parse(&line).unwrap_err().to_string();
+            let why = format!("an RSA key of {bits} bits, and countersign accepts those from 2048");
+            assert!(said.contains(&why), "{said}");
+        }
+        for bits in [2048, 3000, 4096] {
+            assert!(Key::new(&of(bits)).is_some(), "{bits}");
         }
     }
 

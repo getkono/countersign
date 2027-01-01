@@ -1406,15 +1406,22 @@ fn make_carol(repo: &Fixture, args: &[&str]) -> bool {
 
 #[test]
 fn a_key_that_others_cannot_verify_cannot_be_registered() {
-    for (kind, args) in [
-        ("ssh-rsa", &["-t", "rsa", "-b", "3072"][..]),
-        ("ssh-mldsa44-ed25519", &["-t", "mldsa44-ed25519"]),
+    for (args, refused, record) in [
+        (
+            &["-t", "rsa", "-b", "1024"][..],
+            "it is an RSA key of 1024 bits",
+            "an RSA key of 1024 bits",
+        ),
+        (
+            &["-t", "mldsa44-ed25519"],
+            "does not accept keys of the kind `ssh-mldsa44-ed25519`",
+            "a key of the kind ssh-mldsa44-ed25519",
+        ),
     ] {
         let repo = Fixture::audited("sha256");
         if !make_carol(&repo, args) {
             continue;
         }
-        let refused = format!("does not accept keys of the kind `{kind}`");
         let line = fs::read_to_string(repo.key("carol.pub")).unwrap();
         for file in ["carol", "carol.pub"] {
             let key = repo.key(file);
@@ -1426,7 +1433,7 @@ fn a_key_that_others_cannot_verify_cannot_be_registered() {
             ] {
                 let (code, said) = repo.cli(args);
                 assert_eq!(code, 2, "{said}");
-                assert!(said.contains(&refused), "{said}");
+                assert!(said.contains(refused), "{said}");
             }
         }
         // Nor by hand.
@@ -1434,18 +1441,14 @@ fn a_key_that_others_cannot_verify_cannot_be_registered() {
         let carol = format!("[signer.carol]\nkeys = ['{}']\n", words.join(" "));
         let list = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
         repo.write(SIGNERS, &(list.clone() + &carol));
-        check_shows(&repo, 2, &refused);
+        check_shows(&repo, 2, refused);
 
         // A record that it signed is not called wrong, because a later version may know better.
         repo.write(SIGNERS, &list);
         let text = fs::read_to_string(first_record(&repo)).unwrap();
         let path = repo.root().join(RECORDS).join("odd.toml");
         repo.write_record("carol", &path, &text);
-        check_shows(
-            &repo,
-            2,
-            &format!("record odd is signed with a key of the kind {kind}"),
-        );
+        check_shows(&repo, 2, &format!("record odd is signed with {record}"));
     }
 }
 
@@ -1506,18 +1509,23 @@ fn a_certificate_is_no_key() {
 }
 
 #[test]
-fn an_ecdsa_key_counts() {
-    for bits in ["256", "384", "521"] {
+fn a_key_of_every_plain_kind_counts() {
+    for (args, kind) in [
+        (["-t", "ed25519", "-b", "256"], "ssh-ed25519"),
+        (["-t", "ecdsa", "-b", "256"], "ecdsa-sha2-nistp256"),
+        (["-t", "ecdsa", "-b", "384"], "ecdsa-sha2-nistp384"),
+        (["-t", "ecdsa", "-b", "521"], "ecdsa-sha2-nistp521"),
+        (["-t", "rsa", "-b", "3072"], "ssh-rsa"),
+    ] {
         let repo = Fixture::new("sha256");
-        assert!(make_carol(&repo, &["-t", "ecdsa", "-b", bits]));
+        assert!(make_carol(&repo, &args));
         fs::remove_file(repo.root().join(SIGNERS)).unwrap();
         let key = repo.key("carol");
         let args = ["init", "--key", key.to_str().unwrap(), "--user", "carol"];
         let (code, said) = repo.cli(&args);
         assert_eq!(code, 0, "{said}");
         let list = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
-        let kind = format!("ecdsa-sha2-nistp{bits} AAAA");
-        assert!(list.contains(&kind), "{list}");
+        assert!(list.contains(&format!("{kind} AAAA")), "{list}");
         assert!(!list.contains("laptop"), "{list}");
         repo.sign_all("carol");
         assert!(repo.waiting().is_empty(), "{:?}", repo.waiting());

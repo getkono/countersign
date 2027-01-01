@@ -44,7 +44,15 @@ ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 ssh-encoding = { version = "0.2", features = ["pem"] }
-ssh-key = { version = "0.6.7", default-features = false, features = ["ed25519", "p256", "p384", "p521", "std"] }
+# Of `rsa` only the check of a signature runs here. RUSTSEC-2023-0071 is about its use of private keys.
+ssh-key = { version = "0.6.7", default-features = false, features = [
+  "ed25519",
+  "p256",
+  "p384",
+  "p521",
+  "rsa",
+  "std",
+] }
 tempfile = "3"
 toml = "1"
 toml_edit = "0.25"
@@ -71,6 +79,8 @@ opt-level = 2
 [profile.dev.package.p384]
 opt-level = 2
 [profile.dev.package.p521]
+opt-level = 2
+[profile.dev.package.num-bigint-dig]
 opt-level = 2
 [profile.dev.package.primeorder]
 opt-level = 2

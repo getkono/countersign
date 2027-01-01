@@ -293,6 +293,7 @@ takes that back.
 | `ecdsa-sha2-nistp384` | |
 | `ecdsa-sha2-nistp521` | |
 | `sk-ecdsa-sha2-nistp256@openssh.com` | Held by a security key |
+| `ssh-rsa` | From 2048 to 4096 bits, and never signed with SHA-1 |
 
 `countersign` verifies these signatures itself, so they count the same on every computer, whichever OpenSSH it has.
 `ssh-keygen` only signs. No other kind can get on the list: `init` and `signer add` refuse it, and so does everything
