@@ -226,6 +226,7 @@ impl Fixture {
     fn program(&self, folder: &Path) -> Command {
         let mut program = Command::new(env!("CARGO_BIN_EXE_countersign"));
         program.current_dir(folder).env_remove(VARIABLE);
+        program.env_remove("SSH_AUTH_SOCK");
         program.env("XDG_STATE_HOME", self.dir.path().join("state"));
         program
     }
@@ -1285,6 +1286,134 @@ fn only_signing_needs_ssh_keygen() {
     let (code, said) = repo.cli_with(&path, &args);
     assert_eq!(code, 2, "{said}");
     assert!(said.contains("could not run ssh-keygen"), "{said}");
+}
+
+/// An SSH agent that runs as long as this does.
+#[cfg(unix)]
+struct Agent {
+    socket: PathBuf,
+    process: std::process::Child,
+}
+
+#[cfg(unix)]
+impl Agent {
+    fn start(repo: &Fixture) -> Self {
+        let socket = repo.key("agent");
+        let mut process = Command::new("ssh-agent");
+        process.arg("-D").arg("-a").arg(&socket);
+        let process = process.stdout(Stdio::null()).spawn().unwrap();
+        for _ in 0..500 {
+            if socket.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Self { socket, process }
+    }
+
+    /// Hand over the key `name`, so that only its public half is left in a file.
+    fn take(&self, repo: &Fixture, name: &str) {
+        let added = Command::new("ssh-add")
+            .arg("-q")
+            .arg(repo.key(name))
+            .env("SSH_AUTH_SOCK", &self.socket)
+            .status();
+        assert!(added.unwrap().success());
+        fs::remove_file(repo.key(name)).unwrap();
+    }
+
+    /// Run `init` with the public half of alice's key, finding other programs in `path`.
+    fn init(&self, repo: &Fixture, path: &str) -> (i32, String) {
+        let key = repo.key("alice.pub");
+        let out = repo
+            .program(&repo.root())
+            .args(["init", "--user", "alice", "--key"])
+            .arg(key)
+            .env("SSH_AUTH_SOCK", &self.socket)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.code().unwrap(), String::from_utf8(text).unwrap())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_that_only_an_agent_holds_signs_without_ssh_keygen() {
+    for args in [["-t", "ecdsa", "-b", "384"], ["-t", "rsa", "-b", "2048"]] {
+        let repo = Fixture::new("sha256");
+        for half in ["alice", "alice.pub"] {
+            fs::remove_file(repo.key(half)).unwrap();
+        }
+        let new = [&["-q", "-N", "", "-f", "alice"], &args[..]].concat();
+        run(repo.dir.path(), "ssh-keygen", &new);
+        let agent = Agent::start(&repo);
+        agent.take(&repo, "alice");
+        let path = programs(&repo, "lacking", &[("git", real("git"))]);
+        let (code, said) = agent.init(&repo, &path);
+        assert_eq!(code, 0, "{said}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_that_nothing_here_can_use_is_named_with_what_to_do() {
+    let repo = Fixture::new("sha256");
+    fs::remove_file(repo.root().join(SIGNERS)).unwrap();
+    let agent = Agent::start(&repo);
+    agent.take(&repo, "bob");
+    // As a TPM keeps it.
+    fs::write(repo.key("alice"), "-----BEGIN TSS2 PRIVATE KEY-----\n").unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let (code, said) = agent.init(&repo, &path);
+    assert_eq!(code, 2, "{said}");
+    let why = format!(
+        "the SSH agent at {} holds 1 keys, but not this one",
+        agent.socket.display()
+    );
+    assert!(said.contains(&why), "{said}");
+    assert!(said.contains("Add the key to the agent"), "{said}");
+    assert!(!repo.root().join(SIGNERS).exists());
+
+    let key = repo.key("alice.pub");
+    let args = ["init", "--key", key.to_str().unwrap(), "--user", "alice"];
+    let (code, said) = repo.cli(&args);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("$SSH_AUTH_SOCK names no SSH agent"), "{said}");
+
+    // Nor does a record stay behind without its signature, which would block.
+    let report = repo.report();
+    let files: Vec<_> = report.files.iter().collect();
+    let body = report.body(Kind::Audit, None, &files);
+    assert!(record::sign(&repo.repo(), &key, &body, |_| true).is_err());
+    assert!(!repo.root().join(RECORDS).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_half_in_a_file_signs_when_no_agent_answers() {
+    let repo = Fixture::new("sha256");
+    let mut agent = Agent::start(&repo);
+    let path = std::env::var("PATH").unwrap();
+    assert_eq!(agent.init(&repo, &path).0, 0);
+    // What is left of an agent that is gone.
+    agent.process.kill().unwrap();
+    agent.process.wait().unwrap();
+    let (code, said) = agent.init(&repo, &path);
+    assert_eq!(code, 0, "{said}");
+    fs::remove_file(repo.key("alice")).unwrap();
+    let (code, said) = agent.init(&repo, &path);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("could not reach the SSH agent at"), "{said}");
 }
 
 #[test]

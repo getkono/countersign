@@ -2161,7 +2161,7 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                 app.message = Some(done.unwrap_or_else(|err| (RED, format!("{err:#}"))));
             }
             Flow::Sign => {
-                // ssh-keygen may need to ask for a passphrase or a touch.
+                // The agent or ssh-keygen may need to ask for a passphrase or a touch.
                 stop();
                 let signed = sign(&app, key.as_deref());
                 let message = match signed {

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{LISTS, RECORDS, SIGNERS, from_toml};
 use crate::git::{Entry, Repo, SUBMODULE, sha256};
-use crate::key::{self, Checked};
+use crate::key::{self, Checked, Signer};
 use crate::parallel;
 use crate::preview::{visible_line, visible_path};
 
@@ -276,13 +276,15 @@ fn parse(bytes: &[u8]) -> Result<Parsed> {
 
 /// Write `body` and sign it with `key`. Returns the record's id.
 ///
-/// `ssh-keygen` may ask for a passphrase or a touch, so the terminal must be in its normal state.
+/// Somebody may be asked for a passphrase or a touch, so the terminal must be in its normal state.
 pub fn sign(
     repo: &Repo,
     key: &Path,
     body: &Body,
     allowed: impl Fn(&str) -> bool,
 ) -> Result<String> {
+    // Before anything is written, as a record without a signature blocks.
+    let mut signer = Signer::find(key)?;
     let dir = repo.root.join(RECORDS);
     fs::create_dir_all(&dir)?;
     let text = body.text()?;
@@ -293,7 +295,7 @@ pub fn sign(
     let kept = keep_list(repo, body)?;
     fs::write(&path, &text)?;
 
-    let signed = key::sign(key, NAMESPACE, &path).and_then(|signer| {
+    let signed = signer.sign(NAMESPACE, &path).and_then(|signer| {
         if !allowed(signer.fingerprint()) {
             bail!("{} may not sign this, by {SIGNERS}", signer.fingerprint());
         }

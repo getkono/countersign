@@ -18,8 +18,8 @@ mise use github:getkono/countersign@0.1.0-rc.4
 
 Or download a Linux binary (x86_64 or arm64) from the
 [releases](https://github.com/getkono/countersign/releases). On macOS, clone the repository and run
-`cargo install --path . --locked` for now. It needs `git` on `PATH`, and to sign also `ssh-keygen` (OpenSSH 8.2 or
-newer).
+`cargo install --path . --locked` for now. It needs `git` on `PATH`, and to sign also an SSH agent that holds your
+key, or `ssh-keygen` (OpenSSH 8.2 or newer) for a key in a file.
 
 Releases after 0.1.0-rc.2 are attested. To check that this repository built the archive you downloaded:
 
@@ -296,9 +296,21 @@ takes that back.
 | `sk-ecdsa-sha2-nistp256@openssh.com` | Held by a security key | 2026-12-30 | 2027-12-31 |
 
 `countersign` verifies these signatures itself, so they count the same on every computer, whichever OpenSSH it has.
-`ssh-keygen` only signs. No other kind can get on the list: `init` and `signer add` refuse it, and so does everything
+What makes them [only signs](#what-signs). No other kind can get on the list: `init` and `signer add` refuse it, and so does everything
 that reads a list somebody edited by hand. `init` also has your key sign something and verifies that, before it
 writes anything.
+
+#### What signs
+
+Any SSH agent will do: that of OpenSSH, a desktop, a password manager, a TPM or a security key. `countersign` asks the
+one in `$SSH_AUTH_SOCK`, and only the public half has to be in a file. When the agent does not hold the key,
+`ssh-keygen` signs with the private half beside it. When neither can, nothing is written and you are told why:
+
+- An agent often reads its keys when it starts, so one you made since has to be added, with `ssh-add` or the tool that
+  came with the agent, like `ssh-tpm-add`. `ssh-add -L` lists what it holds.
+- An agent that only `IdentityAgent` in `~/.ssh/config` names is not found. Put it in `$SSH_AUTH_SOCK`.
+
+#### How long a kind lasts
 
 The days are those of [NIST](https://csrc.nist.gov/projects/crypto-transitions/timelines), in UTC, and built in, so
 each comes by the clock without an update:

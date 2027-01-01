@@ -1,5 +1,7 @@
 //! Internals of the `countersign` binary, split out so tests can reach them. No API promise.
 
+#[cfg(unix)]
+mod agent;
 pub mod audit;
 pub mod code;
 pub mod config;

@@ -1,5 +1,5 @@
 //! Public keys and what they signed. All of it is checked here, so that it does not depend on which OpenSSH
-//! somebody has. `ssh-keygen` only signs.
+//! somebody has. The SSH agent or `ssh-keygen` only signs.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -15,6 +15,8 @@ use ssh_encoding::{Decode, DecodePem, Reader};
 use ssh_key::public::KeyData;
 use ssh_key::{HashAlg, PrivateKey, PublicKey, SshSig};
 
+#[cfg(unix)]
+use crate::agent::Agent;
 use crate::preview::visible_line;
 
 /// A kind of key that may sign, and for how long.
@@ -239,6 +241,12 @@ impl Key {
         &self.fingerprint
     }
 
+    /// As an SSH agent has it.
+    #[cfg(unix)]
+    fn blob(&self) -> Result<Vec<u8>> {
+        Ok(PublicKey::from_openssh(&self.line)?.to_bytes()?)
+    }
+
     /// A name in the key itself that says more than it has to. Everybody who has the key can read it.
     pub fn application(&self) -> Option<&str> {
         self.application.as_deref()
@@ -356,30 +364,119 @@ impl Decode for Start {
     }
 }
 
-/// Sign `file` with the key in the file `key`, beside it with `.sig` at the end, and return the key that did.
-///
-/// `ssh-keygen` may ask for a passphrase or a touch, so the terminal must be in its normal state.
-pub fn sign(key: &Path, namespace: &str, file: &Path) -> Result<Key> {
-    let status = Command::new("ssh-keygen")
-        .args(["-q", "-Y", "sign", "-n", namespace, "-f"])
-        .arg(key)
-        .arg(file)
-        .status()
-        .context("could not run ssh-keygen")?;
-    if !status.success() {
-        bail!("ssh-keygen did not sign with {}", key.display());
+/// A key, with what can sign with it here.
+pub struct Signer {
+    file: PathBuf,
+    key: Key,
+    by: By,
+}
+
+enum By {
+    #[cfg(unix)]
+    Agent(Agent),
+    /// `ssh-keygen`, with the private half in a file.
+    Program,
+}
+
+impl Signer {
+    /// The SSH agent when it holds the key in `file`, or else `ssh-keygen` when it can read the private half.
+    pub fn find(file: &Path) -> Result<Self> {
+        let key = Key::read(file)?;
+        let by = By::find(file, &key)?;
+        Ok(Self {
+            file: file.to_owned(),
+            key,
+            by,
+        })
     }
-    let mut sig = OsString::from(file);
-    sig.push(".sig");
-    match check(namespace, &fs::read(file)?, &fs::read(sig)?) {
-        Checked::Good(key) => Ok(key),
-        Checked::Unknown(what) => bail!(
-            "ssh-keygen signed with {what}, which countersign {} cannot verify. Update countersign. When the \
-             newest version cannot either, sign with another key",
-            env!("CARGO_PKG_VERSION")
-        ),
-        Checked::Wrong => bail!("ssh-keygen wrote a signature that does not verify"),
+
+    /// Sign `file`, beside it with `.sig` at the end, and return the key that did.
+    ///
+    /// Somebody may be asked for a passphrase or a touch, so the terminal must be in its normal state.
+    pub fn sign(&mut self, namespace: &str, file: &Path) -> Result<Key> {
+        let mut sig = OsString::from(file);
+        sig.push(".sig");
+        let by = match &mut self.by {
+            #[cfg(unix)]
+            By::Agent(agent) => {
+                let signed = agent.sign(&self.key.blob()?, namespace, &fs::read(file)?)?;
+                fs::write(&sig, signed)?;
+                "the SSH agent"
+            }
+            By::Program => {
+                let status = Command::new("ssh-keygen")
+                    .args(["-q", "-Y", "sign", "-n", namespace, "-f"])
+                    .arg(&self.file)
+                    .arg(file)
+                    .status()
+                    .context("could not run ssh-keygen")?;
+                if !status.success() {
+                    bail!("ssh-keygen did not sign with {}", self.file.display());
+                }
+                "ssh-keygen"
+            }
+        };
+        match check(namespace, &fs::read(file)?, &fs::read(sig)?) {
+            Checked::Good(key) => Ok(key),
+            Checked::Unknown(what) => bail!(
+                "{by} signed with {what}, which countersign {} cannot verify. Update countersign. When the \
+                 newest version cannot either, sign with another key",
+                env!("CARGO_PKG_VERSION")
+            ),
+            Checked::Wrong => bail!("{by} made a signature that does not verify"),
+        }
     }
+}
+
+impl By {
+    #[cfg(unix)]
+    fn find(file: &Path, key: &Key) -> Result<Self> {
+        let blob = key.blob()?;
+        let held = Agent::here().and_then(|agent| match agent {
+            Some(mut agent) => agent.keys().map(|keys| Some((agent, keys))),
+            None => Ok(None),
+        });
+        let why = match held {
+            Ok(Some((agent, keys))) if keys.contains(&blob) => return Ok(Self::Agent(agent)),
+            Ok(Some((agent, keys))) => format!(
+                "the SSH agent at {} holds {} keys, but not this one",
+                agent.place(),
+                keys.len()
+            ),
+            Ok(None) => "$SSH_AUTH_SOCK names no SSH agent".to_owned(),
+            Err(err) => format!("{err:#}"),
+        };
+        if has_private_half(file) {
+            return Ok(Self::Program);
+        }
+        bail!(
+            "{why}, and no file beside {} has a private half that ssh-keygen can read. Add the key to the \
+             agent, with `ssh-add` or the tool that came with yours",
+            file.display()
+        )
+    }
+
+    /// There `ssh-keygen` finds the agent, which has no socket.
+    #[cfg(not(unix))]
+    fn find(_: &Path, _: &Key) -> Result<Self> {
+        Ok(Self::Program)
+    }
+}
+
+/// Whether `ssh-keygen` can read the private half of the key in `file`, which may be the public one.
+#[cfg(unix)]
+fn has_private_half(file: &Path) -> bool {
+    let is_public = file.extension().is_some_and(|end| end == "pub");
+    let file = if is_public {
+        file.with_extension("")
+    } else {
+        file.to_owned()
+    };
+    let text = fs::read(file).unwrap_or_default();
+    // Not that of a TPM, for example.
+    ["OPENSSH ", "RSA ", "EC ", "ENCRYPTED ", ""]
+        .iter()
+        .any(|kind| text.starts_with(format!("-----BEGIN {kind}PRIVATE KEY-----").as_bytes()))
 }
 
 /// The key in the file `key`, after it signed something here that this countersign could verify.
@@ -391,7 +488,8 @@ pub fn try_out(key: &Path) -> Result<Key> {
     getrandom::fill(&mut random).context("could not make something to sign")?;
     fs::write(&file, random)?;
     // For nothing else, so it can never count as a record.
-    let signer = sign(key, "countersign-test", &file)
+    let signer = Signer::find(key)
+        .and_then(|mut signer| signer.sign("countersign-test", &file))
         .with_context(|| format!("{} cannot sign here, so nothing was written", key.display()))?;
     if signer != known {
         bail!(
@@ -510,7 +608,9 @@ mod tests {
             assert_eq!(known.kind(), name);
             for round in 0..40 {
                 fs::write(&file, [round]).unwrap();
-                let signer = sign(&key, "countersign", &file).unwrap();
+                let signer = Signer::find(&key)
+                    .and_then(|mut signer| signer.sign("countersign", &file))
+                    .unwrap();
                 assert_eq!(signer, known, "{name}, {bits}, {round}");
                 fs::remove_file(folder.path().join("file.sig")).unwrap();
             }
