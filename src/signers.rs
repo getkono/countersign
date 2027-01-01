@@ -16,7 +16,7 @@ use crate::preview::visible_line;
 use crate::record::{self, Frozen, Record};
 
 /// The format of the list read and written here. Every list that was ever signed is read again, so a format
-/// that is out must stay readable. A new kind of key needs the next one, as `key::KINDS` says.
+/// that is out must stay readable. Only what an older countersign would misread needs the next one.
 const VERSION: i64 = 2;
 
 /// Has fingerprints, which hide the kind of a key. Such a list counts where it was signed first, and no other can

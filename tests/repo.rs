@@ -1408,7 +1408,6 @@ fn make_carol(repo: &Fixture, args: &[&str]) -> bool {
 fn a_key_that_others_cannot_verify_cannot_be_registered() {
     for (kind, args) in [
         ("ssh-rsa", &["-t", "rsa", "-b", "3072"][..]),
-        ("ecdsa-sha2-nistp384", &["-t", "ecdsa", "-b", "384"]),
         ("ssh-mldsa44-ed25519", &["-t", "mldsa44-ed25519"]),
     ] {
         let repo = Fixture::audited("sha256");
@@ -1507,19 +1506,22 @@ fn a_certificate_is_no_key() {
 }
 
 #[test]
-fn a_key_of_a_tpm_counts() {
-    let repo = Fixture::new("sha256");
-    assert!(make_carol(&repo, &["-t", "ecdsa", "-b", "256"]));
-    fs::remove_file(repo.root().join(SIGNERS)).unwrap();
-    let key = repo.key("carol");
-    let args = ["init", "--key", key.to_str().unwrap(), "--user", "carol"];
-    let (code, said) = repo.cli(&args);
-    assert_eq!(code, 0, "{said}");
-    let list = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
-    assert!(list.contains("ecdsa-sha2-nistp256 AAAA"), "{list}");
-    assert!(!list.contains("laptop"), "{list}");
-    repo.sign_all("carol");
-    assert!(repo.waiting().is_empty(), "{:?}", repo.waiting());
+fn an_ecdsa_key_counts() {
+    for bits in ["256", "384", "521"] {
+        let repo = Fixture::new("sha256");
+        assert!(make_carol(&repo, &["-t", "ecdsa", "-b", bits]));
+        fs::remove_file(repo.root().join(SIGNERS)).unwrap();
+        let key = repo.key("carol");
+        let args = ["init", "--key", key.to_str().unwrap(), "--user", "carol"];
+        let (code, said) = repo.cli(&args);
+        assert_eq!(code, 0, "{said}");
+        let list = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
+        let kind = format!("ecdsa-sha2-nistp{bits} AAAA");
+        assert!(list.contains(&kind), "{list}");
+        assert!(!list.contains("laptop"), "{list}");
+        repo.sign_all("carol");
+        assert!(repo.waiting().is_empty(), "{:?}", repo.waiting());
+    }
 }
 
 /// Bob audited `a/one.rs` with a key that alice retired later.

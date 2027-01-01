@@ -17,13 +17,15 @@ use crate::preview::visible_line;
 
 /// Every kind of key that may sign, as OpenSSH writes it in a public key.
 ///
-/// What is here must be verified from now on, by every later version: records are kept for years. So a new kind
-/// needs the next format of the list of signers, for an older countersign to say that it is too old instead of
-/// misjudging a signature. Any OpenSSH from 8.2 on signs with these.
-pub const KINDS: [&str; 4] = [
+/// What is here must be verified from now on, by every later version: records are kept for years. A new kind needs
+/// no new format of the list of signers, because an older countersign exits 2 over a kind that it does not know,
+/// and says to update. Any OpenSSH from 8.2 on signs with these.
+pub const KINDS: [&str; 6] = [
     "ssh-ed25519",
     "sk-ssh-ed25519@openssh.com",
     "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
     "sk-ecdsa-sha2-nistp256@openssh.com",
 ];
 
@@ -306,7 +308,7 @@ mod tests {
     const MESSAGE: &[u8] = include_bytes!("../tests/signatures/message");
 
     /// OpenSSH made these, or agreed with them. None may ever stop being good, unless its kind is banned.
-    const GOOD: [(&str, &str, &[u8]); 4] = [
+    const GOOD: [(&str, &str, &[u8]); 6] = [
         (
             "ssh-ed25519",
             "SHA256:VkxgkNgIBHMNYJ99OUpllX33VB2hEkJhO80nHSpKjPM",
@@ -321,6 +323,16 @@ mod tests {
             "ecdsa-sha2-nistp256",
             "SHA256:/tfuKAN/MwkQZFyU6vlIPmrcPj9U2dHtjEIId+zdXtE",
             include_bytes!("../tests/signatures/ecdsa.sig"),
+        ),
+        (
+            "ecdsa-sha2-nistp384",
+            "SHA256:Ix2QlQKpnIdjwj7ilsmkdgLawYfdpy5bOyLcw0Ba5/I",
+            include_bytes!("../tests/signatures/ecdsa-nistp384.sig"),
+        ),
+        (
+            "ecdsa-sha2-nistp521",
+            "SHA256:BA3SKsDKJnTP0ilFh385Z/G7jPxpVS051n9h94KP2iw",
+            include_bytes!("../tests/signatures/ecdsa-nistp521.sig"),
         ),
         (
             "sk-ecdsa-sha2-nistp256@openssh.com",
@@ -378,19 +390,23 @@ mod tests {
     /// The two numbers in such a signature come in different lengths.
     #[test]
     fn every_ecdsa_signature_of_this_openssh_is_good() {
-        let folder = tempfile::tempdir().unwrap();
-        let (key, file) = (folder.path().join("key"), folder.path().join("file"));
-        let made = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ecdsa", "-b", "256", "-N", "", "-C", "", "-f"])
-            .arg(&key)
-            .status()
-            .unwrap();
-        assert!(made.success());
-        let known = try_out(&key).unwrap();
-        for round in 0..40 {
-            fs::write(&file, [round]).unwrap();
-            assert_eq!(sign(&key, "countersign", &file).unwrap(), known, "{round}");
-            fs::remove_file(folder.path().join("file.sig")).unwrap();
+        for bits in ["256", "384", "521"] {
+            let folder = tempfile::tempdir().unwrap();
+            let (key, file) = (folder.path().join("key"), folder.path().join("file"));
+            let made = Command::new("ssh-keygen")
+                .args(["-q", "-t", "ecdsa", "-b", bits, "-N", "", "-C", "", "-f"])
+                .arg(&key)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let known = try_out(&key).unwrap();
+            assert_eq!(known.kind(), format!("ecdsa-sha2-nistp{bits}"));
+            for round in 0..40 {
+                fs::write(&file, [round]).unwrap();
+                let signer = sign(&key, "countersign", &file).unwrap();
+                assert_eq!(signer, known, "{bits}, {round}");
+                fs::remove_file(folder.path().join("file.sig")).unwrap();
+            }
         }
     }
 

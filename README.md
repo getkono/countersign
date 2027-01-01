@@ -290,6 +290,8 @@ takes that back.
 | `ssh-ed25519` | |
 | `sk-ssh-ed25519@openssh.com` | Held by a security key |
 | `ecdsa-sha2-nistp256` | What most TPMs hold |
+| `ecdsa-sha2-nistp384` | |
+| `ecdsa-sha2-nistp521` | |
 | `sk-ecdsa-sha2-nistp256@openssh.com` | Held by a security key |
 
 `countersign` verifies these signatures itself, so they count the same on every computer, whichever OpenSSH it has.
@@ -298,8 +300,8 @@ that reads a list somebody edited by hand. `init` also has your key sign somethi
 writes anything.
 
 What is accepted once stays accepted, by every later version, until a kind is broken, and then it is deprecated first.
-A new kind comes with a new `version` of `signers.toml`, so that an older `countersign` exits 2 and says that it is too
-old, and never calls a good signature wrong. Post-quantum keys wait until
+A new kind does not change the `version` of `signers.toml`: an older `countersign` exits 2 over a kind that it does not
+know and says to update, and never calls a good signature wrong. Post-quantum keys wait until
 [their format is final](https://github.com/getkono/countersign/issues/48).
 
 The list has whole public keys. One of `version = 1` has fingerprints, which hide the kind: it counts where it was
