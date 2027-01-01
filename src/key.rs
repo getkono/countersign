@@ -199,6 +199,11 @@ impl Key {
         // Another format, as of a TPM, or a kind that is not known here.
         let mut public = OsString::from(file);
         public.push(".pub");
+        // `ssh-tpm-keygen` writes `key.tpm` and `key.pub`.
+        let beside = file.with_extension("pub");
+        if !Path::new(&public).exists() && beside.exists() {
+            public = beside.into();
+        }
         let text = fs::read_to_string(&public).with_context(|| {
             let public = PathBuf::from(&public);
             format!("could not read the public half in {}", public.display())

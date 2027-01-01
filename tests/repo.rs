@@ -1416,6 +1416,21 @@ fn a_private_half_in_a_file_signs_when_no_agent_answers() {
     assert!(said.contains("could not reach the SSH agent at"), "{said}");
 }
 
+#[test]
+fn the_public_half_of_a_tpm_key_is_found_beside_it() {
+    let repo = Fixture::new("sha256");
+    let alice = repo.fingerprint("alice");
+    let key = repo.key("alice.tpm");
+    fs::write(&key, "-----BEGIN TSS2 PRIVATE KEY-----\n").unwrap();
+    assert_eq!(Key::read(&key).unwrap().fingerprint(), alice);
+    // One with the whole name goes first.
+    fs::copy(repo.key("bob.pub"), repo.key("alice.tpm.pub")).unwrap();
+    assert_eq!(
+        Key::read(&key).unwrap().fingerprint(),
+        repo.fingerprint("bob")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn the_program_that_git_signs_with_signs_here_too() {
