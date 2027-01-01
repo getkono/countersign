@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use countersign::audit::{self, Report, State, Version, read};
 use countersign::config::{
-    CONFIG, Change, Config, Paths, SIGNERS, Tier, plan, shown_together, starter,
+    CONFIG, Change, Config, Paths, Row, SIGNERS, Tier, plan, shown_together, starter,
 };
 use countersign::git::Repo;
 use countersign::history::History;
@@ -14,6 +14,7 @@ use countersign::key::{self, Key};
 use countersign::preview::{Side, difference, visible_line, visible_path};
 use countersign::record::Kind;
 use countersign::signers::{self, Signers, Step};
+use countersign::trust::{Memory, Standing, Trust};
 use countersign::{notes, tui, version};
 use jiff::civil::Date;
 
@@ -94,6 +95,16 @@ enum Command {
     Signer {
         #[command(subcommand)]
         step: Option<SignerCommand>,
+    },
+    /// Show whether the signers here are those this computer knows, and trust them
+    ///
+    /// Compare the number of the first signature with what a maintainer sees, by another way than the
+    /// repository. Once trusted, every later change that the signers approve is trusted too.
+    ///
+    /// Exits 0 when they are trusted in the end, 1 when not, 2 when that is unknown.
+    Trust {
+        /// The number that a maintainer gave you, to trust it without a question
+        number: Option<String>,
     },
     /// Write a starter config, with the manifests and lock files found here, and list your key as a signer
     Init {
@@ -205,9 +216,17 @@ fn run(cli: Cli) -> Result<bool> {
     match cli.command {
         None => tui::run(repo, cli.rev.as_deref(), cli.key).map(|()| true),
         Some(Command::Check { rev, report, since }) => {
+            let memory = Memory::here()?;
             let found = audit::report_since(&repo, &config(&repo)?, &rev, since.as_deref())?;
-            print(&found);
-            Ok(report || !found.blocked())
+            let trust = memory.look(&repo, &found)?;
+            print(&found, &trust);
+            if let Err(err) = memory.keep_up(&repo, &found, &trust) {
+                println!("countersign: {err:#}");
+            }
+            if trust.standing == Standing::Unknown {
+                bail!("cannot tell whether these are the right signers. See `countersign trust`");
+            }
+            Ok(report || trust.holds() && !found.blocked())
         }
         Some(Command::Notice) => notice(&repo).map(|()| true),
         Some(Command::Notes) => notes::print(&repo).map(|()| true),
@@ -219,6 +238,7 @@ fn run(cli: Cli) -> Result<bool> {
         Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier, yes),
         Some(Command::Signer { step: None }) => list_signers(&repo).map(|()| true),
         Some(Command::Signer { step: Some(step) }) => change_signers(&repo, step),
+        Some(Command::Trust { number }) => settle_trust(&repo, number.as_deref()),
         Some(Command::Init { key, user, until }) => init(&repo, &key, &user, until).map(|()| true),
     }
 }
@@ -389,6 +409,58 @@ fn list_signers(repo: &Repo) -> Result<()> {
     Ok(())
 }
 
+fn say(rows: &[(Row, String)]) {
+    for (_, row) in rows {
+        println!("{row}");
+    }
+}
+
+/// Says whether the signers are trusted now.
+fn settle_trust(repo: &Repo, number: Option<&str>) -> Result<bool> {
+    let memory = Memory::here()?;
+    let report = audit::report(repo, &config(repo)?, "HEAD")?;
+    let trust = memory.look(repo, &report)?;
+    say(&trust.rows(&report));
+    let first = report.changes.first().map(|first| first.digest.as_str());
+    match (number, &trust.standing) {
+        (Some(number), _) if first != Some(number) => {
+            bail!("the first signature here has another number. Nothing was changed");
+        }
+        (Some(_), _) => {}
+        (None, Standing::Trusted(_)) => {
+            memory.keep_up(repo, &report, &trust)?;
+            return Ok(true);
+        }
+        (None, Standing::Unsigned) => return Ok(false),
+        (None, Standing::Replaced | Standing::Behind(_)) => {
+            if first.is_some() {
+                println!(
+                    "\nTo trust it anyway: `countersign trust NUMBER`, with the first number here."
+                );
+            }
+            return Ok(false);
+        }
+        (None, Standing::Unknown) => {
+            if !asks("Did a maintainer give you this number? Trust it?")? {
+                println!("Nothing was changed.");
+                return Ok(false);
+            }
+        }
+    }
+    memory.accept(repo, &report)?;
+    println!("\nYou trust these signers now, on this computer.");
+    Ok(true)
+}
+
+/// Whether somebody says yes.
+fn asks(question: &str) -> Result<bool> {
+    print!("\n{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
 fn change_signers(repo: &Repo, step: SignerCommand) -> Result<bool> {
     let (step, yes) = match step {
         SignerCommand::Add {
@@ -436,15 +508,9 @@ fn write_after_asking(repo: &Repo, change: &Change, yes: bool) -> Result<bool> {
     if change.is_empty() {
         return Ok(true);
     }
-    if !yes {
-        print!("\nWrite this to {file}? [y/N] ");
-        std::io::stdout().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            println!("Nothing was written.");
-            return Ok(false);
-        }
+    if !yes && !asks(&format!("Write this to {file}?"))? {
+        println!("Nothing was written.");
+        return Ok(false);
     }
     change.write(repo)?;
     println!("\nWrote {file}. Run `countersign` to review and sign it before a release.");
@@ -471,7 +537,7 @@ fn in_repo(repo: &Repo, path: &Path) -> Result<String> {
     Ok(inside.to_owned())
 }
 
-fn print(report: &Report) {
+fn print(report: &Report, trust: &Trust) {
     let why = |by: &str, on: &str, reason: &str| {
         format!("{}, {on}: {}", visible_line(by), visible_line(reason))
     };
@@ -542,7 +608,13 @@ fn print(report: &Report) {
     let count = |tier| report.files.iter().filter(|file| file.tier == tier).count();
     let locked = report.files.iter().filter(|file| file.tier == Tier::Locked);
     let waiting = locked.filter(|file| file.blocks()).count();
-    let verdict = if report.blocked() {
+    // At the end, where nobody has to scroll to see it.
+    if trust.standing != Standing::Unsigned && trust.standing != Standing::Trusted(0) {
+        println!();
+        say(&trust.rows(report));
+        println!();
+    }
+    let verdict = if report.blocked() || !trust.holds() {
         "not ready"
     } else {
         "ready"
@@ -573,6 +645,14 @@ fn notice(repo: &Repo) -> Result<()> {
     let Some(touched) = audit::touched(repo, &config(repo)?)? else {
         return Ok(());
     };
+    // `check` and the review remember what is new, as an agent may be the one who reads this.
+    let trust = Memory::here()?.look(repo, &touched.now)?;
+    let is_wrong = matches!(trust.standing, Standing::Replaced | Standing::Behind(_));
+    if is_wrong || matches!(trust.standing, Standing::Trusted(new) if new > 0) {
+        println!("countersign: look at this before anything else:");
+        say(&trust.rows(&touched.now));
+        println!();
+    }
     if !touched.audited.is_empty() {
         println!("countersign: this commit changes code a person has audited:");
         for path in &touched.audited {

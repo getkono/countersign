@@ -14,6 +14,7 @@ pub mod preview;
 pub mod record;
 pub mod signers;
 pub mod text;
+pub mod trust;
 pub mod tui;
 pub mod version;
 pub mod watch;

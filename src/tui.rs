@@ -28,10 +28,13 @@ use crate::history::History;
 use crate::key::Key;
 use crate::list::List;
 use crate::notes::{self, Note};
-use crate::preview::{Preview, compared, config_effects, visible_line, visible_path, wrap};
+use crate::preview::{
+    Preview, compared, config_effects, signer_effects, visible_line, visible_path, wrap,
+};
 use crate::record::{self, Body, Kind, Pin};
 use crate::signers::today;
 use crate::text::{ROOM, Text};
+use crate::trust::Memory;
 use crate::version;
 use crate::watch::{self, Watch};
 
@@ -44,6 +47,7 @@ mod panes;
 mod search;
 mod signers;
 mod tier;
+mod trust;
 mod versions;
 
 use history::View;
@@ -53,6 +57,7 @@ use panes::Aside;
 use search::Search;
 use signers::Board;
 use tier::{Choice, Confirm};
+use trust::{Known, Shown};
 use versions::Versions;
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
@@ -85,7 +90,7 @@ H              who audited it when, and compare versions
 r              read the checkout again now
 e              open your editor at the file
 M              all notes
-S              who may sign, and for what
+S              who may sign, and whether you trust them
 V              the version, and how it was built
 pgup pgdn      scroll the file beside the tree
 
@@ -201,6 +206,8 @@ enum Mode {
     Confirm(Confirm),
     /// Who may sign for what.
     Signers(Board),
+    /// Whether these are the signers this computer knows.
+    Trust(Shown),
     /// What to compare the selected file with.
     Versions(Versions),
     Search(Search),
@@ -217,6 +224,8 @@ pub enum Flow {
     Reload,
     /// This control file was edited. Read the repository again, and say so.
     Configured(&'static str),
+    /// The signers are trusted from now on. Read the repository again, and say so.
+    Trusted,
     /// Open the selected file in an editor, then read the repository again.
     Edit,
 }
@@ -232,6 +241,8 @@ pub struct App {
     /// are there, and cannot be signed.
     uncommitted: BTreeSet<String>,
     report: Report,
+    /// What is remembered of the signers outside the repository, once somebody has looked.
+    known: Option<Known>,
     nodes: Vec<Node>,
     /// The node of each file, by path.
     files: Rc<BTreeMap<String, usize>>,
@@ -305,6 +316,7 @@ impl App {
             is_checkout: false,
             uncommitted: BTreeSet::new(),
             report,
+            known: None,
             nodes,
             files,
             names: Names::default(),
@@ -371,6 +383,11 @@ impl App {
     /// Take over what was open, selected, read and marked in `old`, whose files may be signed or
     /// changed since. Returns how many marks no longer fit.
     pub fn resume(&mut self, mut old: Self) -> usize {
+        // What was said about the signers is said once, as long as it stays the same.
+        let trust = |app: &Self| app.known.as_ref().map(|known| known.trust.clone());
+        if matches!(self.mode, Mode::Trust(_)) && trust(self) == trust(&old) {
+            self.mode = Mode::Browse;
+        }
         let marked = old.marked();
         let place = old.place();
         // The selected row stays where it is on the screen, whatever comes or goes above it.
@@ -708,6 +725,7 @@ impl App {
                 self.signers_key(board, key.code, ctrl);
                 return Flow::Stay;
             }
+            Mode::Trust(shown) => return self.trust_key(shown, key.code, ctrl),
             Mode::History(view) => {
                 self.history_key(view, key.code);
                 return Flow::Stay;
@@ -839,6 +857,7 @@ impl App {
                     self.mode = Mode::Reason(Kind::Withdraw, String::new());
                 }
             }
+            KeyCode::Char('s') if !self.trusts() => self.open_trust(),
             KeyCode::Char('s') if self.marked() == 0 => {
                 self.message = Some((AMBER, "Mark files with `a` first.".to_owned()));
             }
@@ -1065,6 +1084,10 @@ impl App {
                 confirm.scroll(by);
                 return Flow::Stay;
             }
+            Mode::Trust(shown) => {
+                shown.scroll(by);
+                return Flow::Stay;
+            }
             Mode::Help(top) if by != 0 => {
                 *top = top.saturating_add_signed(by as i16);
                 return Flow::Stay;
@@ -1149,6 +1172,9 @@ impl App {
     /// Sign everything that is marked with the key in the file `key`. Returns how many files that were.
     pub fn sign(&self, key: &Path) -> Result<usize> {
         let fingerprint = Key::read(key)?.fingerprint().to_owned();
+        if !self.trusts() {
+            bail!("nobody here trusts the signers of this repository, so nothing was signed");
+        }
         let bodies = self.bodies();
         self.may_sign(&fingerprint, &bodies)?;
         // What this key signed just now.
@@ -1161,6 +1187,7 @@ impl App {
             record::sign(&self.repo, key, &body, |key| {
                 self.report.signers.is_active(key)
             })?;
+            self.remember_signed(&body)?;
             signed.push(body.digest()?);
         }
         Ok(self.marked())
@@ -1246,6 +1273,7 @@ impl App {
             Mode::Tier(_) => self.draw_tiers(frame),
             Mode::Confirm(_) => self.draw_confirm(frame),
             Mode::Signers(_) => self.draw_signers(frame),
+            Mode::Trust(_) => self.draw_trust(frame),
             Mode::Versions(_) => self.draw_versions(frame),
             Mode::Browse | Mode::History(_) | Mode::Search(_) | Mode::Leave => {}
         }
@@ -1294,8 +1322,12 @@ impl App {
         let waived = locked()
             .filter(|file| matches!(file.state, State::Waived { .. }))
             .count();
+        let alarm = self.known.as_ref().and_then(|known| known.trust.alarm());
+        let alarm = alarm.map_or(String::new(), |alarm| format!(" ⚠ {alarm} "));
+        let dark = Color::Rgb(17, 17, 27);
         let mut spans = vec![
-            " countersign ".bold().fg(Color::Rgb(17, 17, 27)).bg(ACCENT),
+            " countersign ".bold().fg(dark).bg(ACCENT),
+            alarm.bold().fg(dark).bg(RED),
             format!("  {}  ", self.title).fg(MUTED),
             format!("✓ {} audited  ", locked().count() - waiting - waived).fg(GREEN),
         ];
@@ -1460,7 +1492,15 @@ impl App {
             preview.say_first(config_effects(old.as_deref(), &new, paths));
         }
         if path == SIGNERS {
-            preview.say_first(self.report.frozen_rows());
+            let mut rows = self.report.frozen_rows();
+            if file.needs_review()
+                && let Ok(Some(new)) = self.repo.on_disk(SIGNERS)
+            {
+                let old = self.report.signers_base.as_ref();
+                let old = old.and_then(|base| self.repo.blob(base).ok());
+                rows.splice(0..0, signer_effects(old.as_deref(), &new));
+            }
+            preview.say_first(rows);
         }
         if let Some(text) = preview.text().filter(|_| self.folded) {
             text.fold(true);
@@ -1574,13 +1614,17 @@ impl App {
     fn draw_keys(&mut self, frame: &mut Frame, area: Rect) {
         match &self.mode {
             Mode::Signers(board) if !board.asks() => {
-                let keys =
-                    " a add a key, l limit to areas, u last day, r retire, d drop, esc to leave";
+                let keys = " a add a key, l limit to areas, u last day, r retire, d drop, t trust, esc to leave";
                 frame.render_widget(keys.fg(MUTED), area);
                 return;
             }
             Mode::Reason(..) | Mode::Note(_) | Mode::Signers(_) => {
                 frame.render_widget(" enter to confirm, esc to cancel".fg(MUTED), area);
+                return;
+            }
+            Mode::Trust(_) => {
+                let keys = self.trust_keys().fg(MUTED);
+                frame.render_widget(cut_to(keys.into(), area.width), area);
                 return;
             }
             Mode::Pick(_) => {
@@ -1994,14 +2038,16 @@ fn read(repo: &Repo, rev: Option<&str>) -> Result<Read> {
 
 pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
     let root = repo.root.clone();
+    let memory = Memory::here()?;
     let show = |(report, checkout): Read| {
         let app = App::new(Repo { root: root.clone() }, report, rev.unwrap_or("HEAD"));
-        match checkout {
+        let app = match checkout {
             Some(checkout) => app.on(checkout),
             None => app,
-        }
+        };
+        app.remembering(memory.clone())
     };
-    let open = || read(&Repo { root: root.clone() }, rev).map(show);
+    let open = || read(&Repo { root: root.clone() }, rev).and_then(show);
     let mut app = open()?;
     app.read_names();
     let watch = {
@@ -2051,8 +2097,8 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
             if app.is_idle()
                 && let Some(new) = watch.take()
             {
-                match new {
-                    Ok(new) => app.update(show(new)),
+                match new.and_then(show) {
+                    Ok(new) => app.update(new),
                     Err(err) => app.keep(&err),
                 }
                 break Ok(Flow::Stay);
@@ -2091,6 +2137,11 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                 let (color, read) = reload(&mut app);
                 let text = format!("Wrote {file}. Review and sign it before a release. {read}");
                 app.message = Some((color, text));
+            }
+            Flow::Trusted => {
+                let (_, read) = reload(&mut app);
+                let text = format!("You trust these signers now, on this computer. {read}");
+                app.message = Some((GREEN, text));
             }
             Flow::Edit => {
                 let Some((file, line)) = app.editing() else {

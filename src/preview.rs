@@ -21,6 +21,7 @@ use crate::code::{Code, Name, VARIANT};
 use crate::config::{Config, Row, effects};
 use crate::git::{Entry, Repo, SUBMODULE, sha256};
 use crate::record::Pin;
+use crate::signers::{self, Signers};
 use crate::text::{Shown, Text};
 
 static THEME: LazyLock<Theme> = LazyLock::new(Theme::dark);
@@ -443,6 +444,23 @@ pub fn config_effects<'a>(
         }
         Err(err) => {
             let text = format!("Cannot tell which files change tier: {err:#}");
+            vec![(Row::Removed, text)]
+        }
+    }
+}
+
+/// What a list of signers lets each key do that the `old` one, when there is one, did not. The list has whole
+/// keys, and people compare fingerprints.
+pub fn signer_effects(old: Option<&[u8]>, new: &[u8]) -> Vec<(Row, String)> {
+    let read = |text: &[u8]| Signers::parse(std::str::from_utf8(text)?);
+    let old = old.map_or_else(|| Ok(Signers::default()), read);
+    match old.and_then(|old| Ok(signers::effects(&old, &read(new)?))) {
+        Ok(rows) if rows.is_empty() => {
+            vec![(Row::Heading, "Nobody gains or loses anything.".to_owned())]
+        }
+        Ok(rows) => rows,
+        Err(err) => {
+            let text = format!("Cannot tell who may sign: {err:#}");
             vec![(Row::Removed, text)]
         }
     }

@@ -31,6 +31,7 @@ gh attestation verify countersign-x86_64-unknown-linux-musl.tgz --repo getkono/c
 
 ```sh
 countersign init --key ~/.ssh/countersign --user octocat   # once per clone
+countersign trust                                          # once per computer, when others signed before
 countersign                                                # review and sign
 countersign check                                          # the release gate
 ```
@@ -246,6 +247,42 @@ One signature is enough. `countersign why PATH` names everybody who may give it.
 - Limits hold for what was signed before too. Take a folder out of an area, or an area from a signer, and what
   they signed there needs review again.
 
+### Whose signatures these are
+
+Whoever can push can change everything in a repository, the list of signers and every signature included. Two
+things keep them from making themselves a signer:
+
+- **Adding a key to the list does nothing.** A change of `signers.toml` counts only when a key signed it that could
+  change the list before.
+- **Starting over is noticed.** Somebody could delete every record, write a list of their own and sign that first.
+  So your computer remembers the first signature, and every later change of the list it has seen, in
+  `~/.local/state/countersign/trust/`. Each of them must still count.
+
+| What `check`, `notice` and the review say | `check` exits |
+| --- | --- |
+| The signers were replaced: the first signature is another one | 1 |
+| A change is missing: somebody took back that a key was dropped, or this branch is older than the change | 1 |
+| Nobody on this computer has trusted the signers yet | 2 |
+| Who may sign has changed, with what each key gained or lost. Said once, as the signers approved it | |
+
+The first time, the review shows the number of the first signature, and who may sign. Ask a maintainer for that
+number by another way than the repository, and press `y` when it is the same. Nothing can be signed before. On the
+command line that is `countersign trust`, which also shows a maintainer the number. Whoever signs a list first
+trusts it with that, and another clone on the same computer needs nothing. Signers that were replaced cannot be
+trusted with a single key: that takes the number.
+
+CI remembers nothing between runs, so tell it. `countersign trust` prints the value. Keep it in the settings of the
+host, because a file in the repository could be changed along with the rest:
+
+```yaml
+- run: countersign check
+  env:
+    COUNTERSIGN_TRUST: ${{ vars.COUNTERSIGN_TRUST }}
+```
+
+It stays valid when the list changes. Set it again after you drop or retire a key, so that CI notices when somebody
+takes that back.
+
 ### Keys
 
 | Kind of key | |
@@ -331,10 +368,11 @@ conflict.
   tool where your release is decided. `check` says how many files it left to you.
 - `config.toml` and `signers.toml` are always locked.
 - A change to `signers.toml` counts only when signed by a key that could change the list before it: not retired,
-  and without `only`. The first signature is trusted as it is. A date proves nothing here: when two changes
+  and without `only`. The first signature is trusted by
+  [whoever compared its number](#whose-signatures-these-are). A date proves nothing here: when two changes
   start from the same list and one of them, or a change that follows it, drops, limits or retires the key that
-  signed the other, that one wins. Otherwise the earlier one does. When both sides drop a key that the other one rests on, `check` cannot tell, and exits 2
-  until you remove the one you did not make.
+  signed the other, that one wins. Otherwise the earlier one does. When both sides drop a key that the other
+  one rests on, `check` cannot tell, and exits 2 until you remove the one you did not make.
 - Removing a key drops every audit it signed, removals included. A file that only a dropped key recorded
   still counts as removed once it is gone. What a key saw stays true after it is dropped: a file it
   recorded ends any earlier removal, and a removal it recorded ends any earlier audit. A different
@@ -348,8 +386,10 @@ conflict.
 - **It proves who approved which bytes, not that they were right.**
 - **It cannot protect a key.** Whoever can use the key can sign. Give it a passphrase and keep it out of
   any SSH agent your coding agents can reach.
-- **It is not tamper-proof.** Someone who can push can remove the check from CI. It stops accidents and
-  makes approvals attributable.
+- **It cannot make anybody run it.** Someone who can push can remove the check from CI. Protect the branch and
+  its workflows, and check again on a computer of your own before you release.
+- **It cannot protect your computer.** A program that runs as you can change what is remembered there, or replace
+  `countersign` itself.
 - **It knows a removed file only by its records.** Delete a file together with every record of what
   it held and `check` has nothing left to miss it. `countersign log` does show that a record is gone.
 - **It sees files, not behavior.** Open code can change what locked code does: a

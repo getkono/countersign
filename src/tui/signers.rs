@@ -129,6 +129,7 @@ impl App {
             KeyCode::Char('u') => board.ask = Some((Ask::Until(who), String::new())),
             KeyCode::Char('r') => return self.confirm_step(&Step::Retire(who), board),
             KeyCode::Char('d') => return self.confirm_step(&Step::Drop(who), board),
+            KeyCode::Char('t') => return self.open_trust(),
             _ => {
                 board.list.key(key, board.rows.len());
             }

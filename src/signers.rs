@@ -278,6 +278,29 @@ keys = [\"{key}\"]
         .collect()
     }
 
+    /// Each key with whose it is and what it may do, for the screen.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (name, signer) in &self.people {
+            let name = visible_line(name);
+            let only = signer.only.as_ref();
+            let only = only.map_or("everything".to_owned(), |only| {
+                format!("only {}", visible_line(&only.join(", ")))
+            });
+            for key in &signer.keys {
+                let (kind, key) = (key.kind(), key.fingerprint());
+                let last = self.until(key);
+                let last = last.map_or(String::new(), |last| format!(" until {last}"));
+                lines.push(format!("{name}, {only}{last}: {key} ({kind})"));
+            }
+            for key in &signer.retired {
+                let (kind, key) = (key.kind(), key.fingerprint());
+                lines.push(format!("{name}, retired: {key} ({kind})"));
+            }
+        }
+        lines
+    }
+
     fn limits(&self, key: &str) -> Option<&[String]> {
         let (name, _) = self.keys.get(key)?;
         self.people.get(name)?.only.as_deref()
@@ -312,6 +335,16 @@ keys = [\"{key}\"]
             only.map(|area| (name.as_str(), area.as_str()))
         })
     }
+}
+
+/// What each key may do after `new` that it might not in `old`, and the other way around.
+pub fn effects(old: &Signers, new: &Signers) -> Vec<(Row, String)> {
+    let (old, new) = (old.lines(), new.lines());
+    let gone = old.iter().filter(|line| !new.contains(line));
+    let gone = gone.map(|line| (Row::Removed, format!("- {line}")));
+    let came = new.iter().filter(|line| !old.contains(line));
+    let came = came.map(|line| (Row::Added, format!("+ {line}")));
+    gone.chain(came).collect()
 }
 
 fn allows(only: Option<&[String]>, path: &str, area: Option<&str>) -> bool {

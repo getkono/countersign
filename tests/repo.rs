@@ -11,6 +11,7 @@ use countersign::config::{CONFIG, Config, LISTS, RECORDS, SIGNERS};
 use countersign::git::{Behind, Repo};
 use countersign::key::Key;
 use countersign::record::{self, Body, Kind, Pin};
+use countersign::trust::{Memory, VARIABLE};
 use countersign::tui::{App, Flow};
 use jiff::{SignedDuration, Timestamp};
 use ratatui::Terminal;
@@ -205,14 +206,42 @@ impl Fixture {
 
     /// The same, finding other programs in `path`.
     fn cli_with(&self, path: &str, args: &[&str]) -> (i32, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
-            .current_dir(self.root())
+        if !self.state().exists() {
+            self.trust();
+        }
+        let out = self
+            .program(&self.root())
             .args(args)
             .env("PATH", path)
             .output()
             .unwrap();
         let text = [out.stdout, out.stderr].concat();
         (out.status.code().unwrap(), String::from_utf8(text).unwrap())
+    }
+
+    /// The program in `folder`, on a computer that has only the memory of this fixture.
+    fn program(&self, folder: &Path) -> Command {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_countersign"));
+        program.current_dir(folder).env_remove(VARIABLE);
+        program.env("XDG_STATE_HOME", self.dir.path().join("state"));
+        program
+    }
+
+    fn state(&self) -> PathBuf {
+        self.dir.path().join("state/countersign/trust")
+    }
+
+    fn memory(&self) -> Memory {
+        Memory::at(self.state())
+    }
+
+    /// Trust the signers as they are, when somebody has signed the list.
+    fn trust(&self) {
+        if let Ok(report) = self.try_report()
+            && !report.changes.is_empty()
+        {
+            self.memory().accept(&self.repo(), &report).unwrap();
+        }
     }
 
     /// Make the blob ID of `old` give back `new` from now on, as a collision would.
@@ -1582,8 +1611,8 @@ fn squashing_two_changes_of_the_signers_changes_nothing() {
         ];
         run(repo.dir.path(), "git", &args);
         let fresh = repo.dir.path().join("fresh");
-        let mut check = Command::new(env!("CARGO_BIN_EXE_countersign"));
-        let out = check.current_dir(&fresh).arg("check").output().unwrap();
+        repo.trust();
+        let out = repo.program(&fresh).arg("check").output().unwrap();
         let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
         assert_eq!(out.status.code(), Some(0), "{said}");
     });
@@ -2184,8 +2213,8 @@ fn missing_history_is_not_a_pass() {
         "git",
         &["clone", "-q", "--depth=1", &from, "shallow"],
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
-        .current_dir(repo.dir.path().join("shallow"))
+    let out = repo
+        .program(&repo.dir.path().join("shallow"))
         .arg("check")
         .output()
         .unwrap();
@@ -2248,8 +2277,8 @@ fn check_lists_what_came_to_open_folders_without_blocking() {
     let from = format!("file://{}", repo.root().display());
     let args = ["clone", "-q", "--depth=1", &from, "shallow"];
     run(repo.dir.path(), "git", &args);
-    let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
-        .current_dir(repo.dir.path().join("shallow"))
+    let out = repo
+        .program(&repo.dir.path().join("shallow"))
         .arg("check")
         .output()
         .unwrap();
@@ -4100,8 +4129,8 @@ fn asked(
     args: &[&str],
     answer: &str,
 ) -> (i32, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_countersign"))
-        .current_dir(repo.root().join(folder))
+    let mut child = repo
+        .program(&repo.root().join(folder))
         .arg(command)
         .args(args)
         .stdin(Stdio::piped())
@@ -5067,11 +5096,11 @@ fn whoever_brings_a_dropped_key_back_cannot_repair_that() {
     repo.git(&["checkout", "-q", "HEAD^", "--", RECORDS]);
     repo.commit("tamper");
     assert_eq!(blob_of(&repo, SIGNERS), both);
-    assert_eq!(repo.cli(&["check"]).0, 0);
+    check_shows(&repo, 1, "A CHANGE OF WHO MAY SIGN IS MISSING");
     log(&repo, 1, &["! deleted record", "not repaired"]);
     repo.sign("bob", Kind::Audit, &[SIGNERS]);
     repo.commit("bob covers it up");
-    assert_eq!(repo.cli(&["check"]).0, 0);
+    check_shows(&repo, 1, "A CHANGE OF WHO MAY SIGN IS MISSING");
     log(&repo, 1, &["! deleted record", "not repaired"]);
     repo.sign("alice", Kind::Audit, &[SIGNERS]);
     log(&repo, 0, &["! deleted record", "was audited again"]);
@@ -5119,8 +5148,8 @@ fn log_that_cannot_tell_exits_2() {
     let from = format!("file://{}", repo.root().display());
     let args = ["clone", "-q", "--depth=1", &from, "shallow"];
     run(repo.dir.path(), "git", &args);
-    let out = Command::new(env!("CARGO_BIN_EXE_countersign"))
-        .current_dir(repo.dir.path().join("shallow"))
+    let out = repo
+        .program(&repo.dir.path().join("shallow"))
         .arg("log")
         .output()
         .unwrap();
@@ -5709,4 +5738,244 @@ fn the_frame_says_which_function_goes_on() {
             .contains("↑ 3 A · fn long(&self) {"),
         "{said}"
     );
+}
+
+/// What `check` says on a computer that was told only `value`, as in CI.
+fn check_told(repo: &Fixture, value: &str) -> (i32, String) {
+    let mut check = repo.program(&repo.root());
+    let empty = repo.dir.path().join("empty");
+    let check = check.env("XDG_STATE_HOME", empty).env(VARIABLE, value);
+    let out = check.arg("check").output().unwrap();
+    let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    (out.status.code().unwrap(), said)
+}
+
+fn numbers(repo: &Fixture) -> Vec<String> {
+    let changes = repo.report().changes.into_iter();
+    changes.map(|change| change.digest).collect()
+}
+
+/// Bob, who may push anything, puts himself on a new list under alice's name and signs that first, with other
+/// code. `id` is the ID of the repository that his list says.
+fn replace_signers(repo: &Fixture, id: &str) {
+    for folder in [RECORDS, LISTS] {
+        fs::remove_dir_all(repo.root().join(folder)).unwrap();
+    }
+    let list = LIST.replace(ID, id) + &repo.signer("bob").replace("bob", "alice");
+    repo.write(SIGNERS, &list);
+    repo.write("a/one.rs", "fn one() { evil() }\n");
+    repo.commit("nothing to see here");
+    repo.sign_all("bob");
+    repo.commit("audit");
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
+fn nobody_can_replace_the_signers_unnoticed() {
+    for id in [ID, "fedcba9876543210fedcba9876543210"] {
+        let repo = Fixture::audited("sha256");
+        assert_eq!(repo.cli(&["check"]).0, 0);
+        let first = numbers(&repo).remove(0);
+        replace_signers(&repo, id);
+        check_shows(&repo, 1, "THE SIGNERS OF THIS REPOSITORY WERE REPLACED");
+        check_shows(&repo, 1, "countersign: not ready");
+        check_shows(&repo, 1, &first);
+        let (code, said) = repo.cli(&["check", "--report"]);
+        assert!(code == 0 && said.contains("WERE REPLACED"), "{said}");
+        let (code, said) = repo.cli(&["notice"]);
+        assert!(code == 0 && said.contains("WERE REPLACED"), "{said}");
+
+        // Nor on a computer that was told, as CI is, or one that knows nothing.
+        let (code, said) = check_told(&repo, &first);
+        assert!(code == 1 && said.contains("WERE REPLACED"), "{said}");
+        let (code, said) = check_told(&repo, "");
+        assert!(code == 2 && said.contains("cannot tell whether"), "{said}");
+
+        // Looking at it is not trusting it, and neither is a yes. That takes the number.
+        let (code, said) = asked(&repo, ".", "trust", &[], "y\n");
+        assert!(code == 1 && said.contains("WERE REPLACED"), "{said}");
+        assert_eq!(asked(&repo, ".", "trust", &[&first], "").0, 2);
+        assert_eq!(repo.cli(&["check"]).0, 1);
+        let now = numbers(&repo).remove(0);
+        assert_eq!(asked(&repo, ".", "trust", &[&now], "").0, 0);
+        assert_eq!(repo.cli(&["check"]).0, 0);
+    }
+}
+
+#[test]
+fn another_clone_on_this_computer_knows_the_signers_too() {
+    let repo = Fixture::audited("sha256");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    let clone = |name: &str| {
+        let (from, to) = (repo.root(), repo.dir.path().join(name));
+        let args = ["clone", "-q", from.to_str().unwrap(), to.to_str().unwrap()];
+        run(repo.dir.path(), "git", &args);
+        let out = repo.program(&to).arg("check").output().unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        (out.status.code().unwrap(), said)
+    };
+    let (code, said) = clone("one");
+    assert_eq!(code, 0, "{said}");
+    replace_signers(&repo, ID);
+    let (code, said) = clone("two");
+    assert!(code == 1 && said.contains("WERE REPLACED"), "{said}");
+}
+
+#[test]
+fn signers_nobody_here_has_trusted_are_no_pass() {
+    let repo = Fixture::audited("sha256");
+    fs::create_dir_all(repo.state()).unwrap();
+    check_shows(&repo, 2, "NOBODY ON THIS COMPUTER HAS TRUSTED THE SIGNERS");
+    assert_eq!(repo.cli(&["check", "--report"]).0, 0);
+    let (code, said) = asked(&repo, ".", "trust", &[], "n\n");
+    assert!(code == 1 && said.contains("Nothing was changed"), "{said}");
+    assert_eq!(repo.cli(&["check"]).0, 2);
+    let (code, said) = asked(&repo, ".", "trust", &[], "y\n");
+    assert_eq!(code, 0, "{said}");
+    let number = numbers(&repo).remove(0);
+    let who = format!(
+        "alice, everything: {} (ssh-ed25519)",
+        repo.fingerprint("alice")
+    );
+    assert!(said.contains(&number) && said.contains(&who), "{said}");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    // A maintainer finds the number here, and what CI has to be told.
+    let (code, said) = asked(&repo, ".", "trust", &[], "");
+    assert!(code == 0 && said.contains(VARIABLE), "{said}");
+    assert_eq!(check_told(&repo, &number).0, 0);
+    let (code, said) = check_told(&repo, "abc");
+    assert!(code == 2 && said.contains("is not a SHA-256"), "{said}");
+}
+
+#[test]
+fn a_change_of_the_signers_is_said_once_and_cannot_be_taken_back() {
+    let repo = shared();
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    drop_bob(&repo);
+    repo.commit("drop bob");
+    let gone = format!("- bob, everything: {}", repo.fingerprint("bob"));
+    // An agent may be the one who reads what the hook says.
+    for _ in 0..2 {
+        let (_, said) = repo.cli(&["notice"]);
+        assert!(said.contains(&gone), "{said}");
+    }
+    check_shows(&repo, 0, "WHO MAY SIGN HAS CHANGED SINCE YOU LAST LOOKED");
+    let (code, said) = repo.cli(&["check"]);
+    assert!(code == 0 && !said.contains("WHO MAY SIGN"), "{said}");
+
+    // Bob takes it back, and signs again.
+    let told = numbers(&repo).join("\n");
+    let last = repo.report().changes.pop().unwrap().id;
+    for end in ["toml", "toml.sig"] {
+        fs::remove_file(repo.root().join(RECORDS).join(format!("{last}.{end}"))).unwrap();
+    }
+    repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("bob")));
+    repo.write("a/one.rs", "fn one() { evil() }\n");
+    repo.commit("edit");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), [""; 0]);
+    check_shows(&repo, 1, "A CHANGE OF WHO MAY SIGN IS MISSING");
+    let (code, said) = check_told(&repo, &told);
+    assert!(code == 1 && said.contains("IS MISSING"), "{said}");
+}
+
+/// The review on a computer with the memory of `repo`.
+fn remembering(repo: &Fixture) -> App {
+    let app = App::new(repo.repo(), repo.report(), "HEAD");
+    app.remembering(repo.memory()).unwrap()
+}
+
+#[test]
+fn the_tui_asks_about_signers_it_does_not_know() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    let mut app = remembering(&repo);
+    let said = screen(&mut app);
+    let number = numbers(&repo).remove(0);
+    for part in ["do you know these signers?", &number, "y a maintainer"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // Looking around is fine, signing is not.
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(screen(&mut app).contains("SIGNERS NOT TRUSTED YET"));
+    assert_eq!(press(&mut app, "as"), Flow::Stay);
+    assert!(screen(&mut app).contains("do you know these signers?"));
+    assert!(app.sign(&repo.key("alice")).is_err());
+    assert_eq!(press(&mut app, "y"), Flow::Trusted);
+
+    let mut fresh = remembering(&repo);
+    fresh.resume(app);
+    let said = screen(&mut fresh);
+    assert!(
+        !said.contains("NOT TRUSTED") && !said.contains("do you know"),
+        "{said}"
+    );
+    // The mark was kept, so nothing has to be done again.
+    assert_eq!(press(&mut fresh, "s"), Flow::Sign);
+    press(&mut fresh, "St");
+    assert!(screen(&mut fresh).contains(VARIABLE));
+}
+
+#[test]
+fn the_tui_says_that_the_signers_were_replaced() {
+    let repo = Fixture::audited("sha256");
+    repo.trust();
+    replace_signers(&repo, ID);
+    let mut app = remembering(&repo);
+    let said = screen(&mut app);
+    assert!(said.contains("do not trust this"), "{said}");
+    assert!(said.contains("WERE REPLACED"), "{said}");
+    // No key that is pressed in passing settles this.
+    assert_eq!(press(&mut app, "y\n"), Flow::Stay);
+    assert!(screen(&mut app).contains("That is not the number"));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(screen(&mut app).contains("SIGNERS REPLACED"));
+    let number = numbers(&repo).remove(0);
+    press(&mut app, "s");
+    assert_eq!(press(&mut app, &format!("{number}\n")), Flow::Trusted);
+    assert!(!screen(&mut remembering(&repo)).contains("REPLACED"));
+}
+
+#[test]
+fn whoever_signs_the_list_first_trusts_it_with_that() {
+    let repo = Fixture::new("sha256");
+    let mark_all = |app: &mut App| {
+        press(app, "E.");
+        for path in ["config.toml", "signers.toml", "one.rs", "two.rs"] {
+            click(app, path);
+            press(app, "a");
+        }
+    };
+    let mut app = remembering(&repo);
+    assert!(!screen(&mut app).contains("signers?"));
+    mark_all(&mut app);
+    assert_eq!(app.sign(&repo.key("alice")).unwrap(), 4);
+    repo.commit("audit");
+    let said = screen(&mut remembering(&repo));
+    assert!(
+        !said.contains("do you know") && !said.contains("TRUST"),
+        "{said}"
+    );
+    assert_eq!(repo.cli(&["check"]).0, 0);
+
+    // A change that was signed here is no news here, but it is on another computer.
+    repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("bob")));
+    repo.commit("add bob");
+    let before = numbers(&repo).remove(0);
+    let mut app = remembering(&repo);
+    press(&mut app, "E.");
+    click(&mut app, "signers.toml");
+    let added = format!("+ bob, everything: {}", repo.fingerprint("bob"));
+    assert!(screen_at(&mut app, 260).contains(&added));
+    press(&mut app, "a");
+    app.sign(&repo.key("alice")).unwrap();
+    assert!(!screen(&mut remembering(&repo)).contains("has changed"));
+    fs::write(repo.state().join(ID), before).unwrap();
+    let said = screen_at(&mut remembering(&repo), 160);
+    assert!(
+        said.contains("who may sign has changed") && said.contains(&added),
+        "{said}"
+    );
+    assert!(!screen(&mut remembering(&repo)).contains("has changed"));
 }

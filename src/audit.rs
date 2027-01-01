@@ -99,6 +99,8 @@ pub struct Report {
     pub added: std::result::Result<Added, String>,
     /// Who may sign the next record.
     pub signers: Signers,
+    /// Every change of that list that counts, the first signature and then the oldest first.
+    pub changes: Vec<ListChange>,
     /// What a record that approves the list of signers as written has to say about the keys it retires.
     pub frozen: Vec<Frozen>,
     /// The ID of each record in `frozen`, by its SHA-256.
@@ -207,15 +209,31 @@ impl Report {
     }
 }
 
+/// A change of the list of signers that counts.
+pub struct ListChange {
+    /// The record, and the SHA-256 of what was signed.
+    pub id: String,
+    pub digest: String,
+    pub by: String,
+    pub on: String,
+    /// The list it approved.
+    pub signers: Signers,
+}
+
 /// The signers a person has approved, followed from the first record to the last.
 struct Trust {
     /// The approved list, with who approved it and when.
     approved: Option<Approval>,
-    /// The records whose change of the list counts, oldest first.
-    changes: Vec<String>,
+    changes: Vec<ListChange>,
     /// The list the first of them approved.
     first: Roll,
     roll: Roll,
+}
+
+impl Trust {
+    fn is_change(&self, record: &Record) -> bool {
+        self.changes.iter().any(|change| change.id == record.id)
+    }
 }
 
 struct Approval {
@@ -470,9 +488,19 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
             let Step { record, pin, roll } = &steps[steps.len() - 1];
             // Whoever signed it was on the list before, and may have left it with this change.
             let before = &steps[steps.len().saturating_sub(2)].roll.signers;
+            let changes = steps.iter().enumerate().map(|(at, step)| {
+                let before = &steps[at.saturating_sub(1)].roll.signers;
+                ListChange {
+                    id: step.record.id.clone(),
+                    digest: step.record.digest.clone(),
+                    by: name(before, &step.record.key),
+                    on: day(step.record),
+                    signers: step.roll.signers.clone(),
+                }
+            });
             Ok(Trust {
                 approved: Some(Approval::new(record, pin, before)),
-                changes: steps.iter().map(|step| step.record.id.clone()).collect(),
+                changes: changes.collect(),
                 first: steps[0].roll.clone(),
                 roll: roll.clone(),
             })
@@ -532,7 +560,7 @@ pub fn versions(repo: &Repo, path: &str) -> Result<Vec<Version>> {
                 on: day(record),
                 counts: match path {
                     // A change of signers counts by the list it started from.
-                    SIGNERS => trust.changes.contains(&record.id),
+                    SIGNERS => trust.is_change(record),
                     _ => may_sign && pin.is_none_or(Pin::is_whole),
                 },
                 pin: pin.cloned(),
@@ -605,7 +633,7 @@ fn judge(
         // A change of the signers counts by the list it started from, whoever it took off.
         let only_signers = record.body.removed.is_empty()
             && record.body.files.iter().all(|pin| pin.path == SIGNERS);
-        if only_signers && trust.changes.contains(&record.id) {
+        if only_signers && trust.is_change(record) {
             // It did all it was for.
         } else if partial > 0 {
             refused.push(format!(
@@ -810,6 +838,7 @@ fn judge(
         refused,
         added: Err("nobody asked".to_owned()),
         signers: trust.roll.signers,
+        changes: trust.changes,
         ids: records
             .iter()
             .filter(|record| frozen.iter().any(|f| f.records.contains(&record.digest)))
@@ -1038,6 +1067,8 @@ pub struct Touched {
     pub undecided: Vec<(String, usize)>,
     /// The same for files it added that nobody has to read.
     pub open: Vec<(String, usize)>,
+    /// How things are now.
+    pub now: Report,
 }
 
 /// `None` when there is no commit before `HEAD` to compare with.
@@ -1073,6 +1104,7 @@ pub fn touched(repo: &Repo, config: &Config) -> Result<Option<Touched>> {
         audited: audited.map(|file| file.entry.path.clone()).collect(),
         undecided: added(Tier::Undecided),
         open: added(Tier::Open),
+        now: after,
     }))
 }
 
