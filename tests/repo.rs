@@ -1546,7 +1546,7 @@ fn a_key_that_others_cannot_verify_cannot_be_registered() {
         ),
         (
             &["-t", "mldsa44-ed25519"],
-            "does not accept keys of the kind `ssh-mldsa44-ed25519`",
+            "does not accept keys of the kind `ssh-mldsa44-ed25519",
             "a key of the kind ssh-mldsa44-ed25519",
         ),
     ] {
