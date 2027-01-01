@@ -9,8 +9,9 @@ use std::time::Duration;
 use countersign::audit::{self, Report, State};
 use countersign::config::{CONFIG, Config, LISTS, RECORDS, SIGNERS};
 use countersign::git::{Behind, Repo};
-use countersign::key::Key;
+use countersign::key::{self, Key};
 use countersign::record::{self, Body, Kind, Pin};
+use countersign::signers::today;
 use countersign::trust::{Memory, VARIABLE};
 use countersign::tui::{App, Flow};
 use jiff::{SignedDuration, Timestamp};
@@ -72,7 +73,9 @@ impl Fixture {
             &format!("--object-format={format}"),
         ]);
         for key in ["alice", "bob"] {
-            let args = ["-q", "-t", "ed25519", "-N", "", "-C", key, "-f", key];
+            let args = [
+                "-q", "-t", "ecdsa", "-b", "384", "-N", "", "-C", key, "-f", key,
+            ];
             run(new.dir.path(), "ssh-keygen", &args);
         }
         new.write("a/one.rs", "fn one() {}\n");
@@ -1503,7 +1506,7 @@ fn a_certificate_is_no_key() {
     let (code, said) = repo.cli(&["init", "--key", key.to_str().unwrap(), "--user", "alice"]);
     assert_eq!(code, 2, "{said}");
     assert!(
-        said.contains("of the kind `ssh-ed25519-cert-v01@openssh.com`"),
+        said.contains("of the kind `ecdsa-sha2-nistp384-cert-v01@openssh.com`"),
         "{said}"
     );
 }
@@ -1523,12 +1526,76 @@ fn a_key_of_every_plain_kind_counts() {
         let key = repo.key("carol");
         let args = ["init", "--key", key.to_str().unwrap(), "--user", "carol"];
         let (code, said) = repo.cli(&args);
+        let rule = key::Kind::of(kind).unwrap();
+        if rule.last < today() {
+            assert_eq!(code, 2, "{said}");
+            assert!(said.contains("sign nothing new since"), "{said}");
+            continue;
+        }
         assert_eq!(code, 0, "{said}");
+        let is_deprecated = rule.is_deprecated(today());
+        assert_eq!(
+            said.contains("are deprecated and sign until"),
+            is_deprecated
+        );
         let list = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
         assert!(list.contains(&format!("{kind} AAAA")), "{list}");
         assert!(!list.contains("laptop"), "{list}");
         repo.sign_all("carol");
         assert!(repo.waiting().is_empty(), "{:?}", repo.waiting());
+
+        // It is said wherever somebody looks, but blocks nothing yet.
+        repo.commit("audit");
+        let last = format!("until {}", rule.last);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(
+            said.contains(&format!("signs {last}, because")),
+            is_deprecated
+        );
+        let marked = format!("{last}, deprecated");
+        let said = repo.cli(&["signer"]).1;
+        assert!(said.contains(&last), "{said}");
+        assert_eq!(said.contains(&marked), is_deprecated, "{said}");
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        let said = screen_at(&mut app, 250);
+        assert_eq!(
+            said.contains(&format!("signs {last}, because")),
+            is_deprecated
+        );
+        press(&mut app, "S");
+        let said = screen_at(&mut app, 250);
+        assert!(said.contains(&last), "{said}");
+        assert_eq!(said.contains(&marked), is_deprecated, "{said}");
+    }
+}
+
+#[test]
+fn nothing_counts_from_after_the_last_day_of_a_kind() {
+    let repo = shared();
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    let end = |time: &str| format!("2032-12-31T{time}Z").parse::<Timestamp>().unwrap();
+    repo.sign_as("bob", end("23:59:59") + SignedDuration::from_secs(1));
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    check_shows(&repo, 1, "made after the last day of SHA256:");
+    repo.sign_as("bob", end("23:59:59"));
+    assert_eq!(repo.waiting(), [""; 0]);
+
+    // Nor can anybody give a key a later day than its kind has.
+    for (args, why) in [
+        (
+            ["signer", "until", "bob", "2033-01-01", "--yes"],
+            "none can have a later last day",
+        ),
+        (
+            ["signer", "until", "bob", "2032-12-31", "--yes"],
+            "2032-12-31",
+        ),
+    ] {
+        let (code, said) = repo.cli(&args);
+        assert_eq!(code == 2, args[3] == "2033-01-01", "{said}");
+        assert!(said.contains(why), "{said}");
     }
 }
 
@@ -1767,7 +1834,7 @@ fn a_last_day_is_given_in_every_way_there_is() {
         "--user",
         "alice",
         "--until",
-        "2999-01-31",
+        "2032-01-31",
     ];
     assert_eq!(repo.cli(&init).0, 0);
     let add = [
@@ -1776,16 +1843,16 @@ fn a_last_day_is_given_in_every_way_there_is() {
         "bob",
         bob,
         "--until",
-        "2999-02-28",
+        "2032-02-28",
         "--yes",
     ];
     assert_eq!(repo.cli(&add).0, 0);
     let said = repo.cli(&["signer"]).1;
-    for day in ["2999-01-31", "2999-02-28"] {
+    for day in ["2032-01-31", "2032-02-28"] {
         assert!(said.contains(&format!("  until {day}")), "{said}");
     }
     assert_eq!(repo.cli(&["signer", "until", "bob", "never", "--yes"]).0, 0);
-    assert!(!repo.cli(&["signer"]).1.contains("2999-02-28"));
+    assert!(!repo.cli(&["signer"]).1.contains("2032-02-28"));
     assert_eq!(repo.cli(&["signer", "until", "bob", "soon", "--yes"]).0, 2);
 
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
@@ -1794,10 +1861,10 @@ fn a_last_day_is_given_in_every_way_there_is() {
     for _ in 0..2 {
         app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
     }
-    press(&mut app, "2998-12-31\n");
-    assert!(screen_at(&mut app, 200).contains("sign until 2998-12-31"));
+    press(&mut app, "2031-12-31\n");
+    assert!(screen_at(&mut app, 200).contains("sign until 2031-12-31"));
     assert_eq!(press(&mut app, "y"), Flow::Configured(SIGNERS));
-    assert!(list_of(&repo).contains("= 2998-12-31 }"));
+    assert!(list_of(&repo).contains("= 2031-12-31 }"));
 }
 
 #[test]
@@ -2005,7 +2072,7 @@ fn two_changes_that_drop_each_others_key_are_an_error() {
 fn changes_that_drop_each_others_keys_never_bring_back_the_list_before_them() {
     let repo = Fixture::new("sha256");
     let args = [
-        "-q", "-t", "ed25519", "-N", "", "-C", "carol", "-f", "carol",
+        "-q", "-t", "ecdsa", "-b", "384", "-N", "", "-C", "carol", "-f", "carol",
     ];
     run(repo.dir.path(), "ssh-keygen", &args);
     let all = ["alice", "bob", "carol"].map(|key| repo.signer(key));
@@ -4390,7 +4457,9 @@ fn the_list_of_signers_is_changed_from_the_command_line() {
     let (code, said) = repo.cli(&["signer"]);
     assert_eq!(code, 0, "{said}");
     assert!(
-        said.ends_with(&format!("bob: two\n  {bob}  ssh-ed25519\n")),
+        said.ends_with(&format!(
+            "bob: two\n  {bob}  ecdsa-sha2-nistp384  until 2032-12-31\n"
+        )),
         "{said}"
     );
 
@@ -4420,7 +4489,7 @@ fn the_list_of_signers_is_changed_from_the_command_line() {
     }
     assert_eq!(list_of(&repo), before);
 
-    let args = ["-q", "-t", "ed25519", "-N", "", "-f", "carol"];
+    let args = ["-q", "-t", "ecdsa", "-b", "384", "-N", "", "-f", "carol"];
     run(repo.dir.path(), "ssh-keygen", &args);
     let key = repo.key("carol.pub");
     let add = [
@@ -5023,11 +5092,14 @@ fn an_audit_from_before_the_deletion_repairs_nothing() {
 #[test]
 fn an_altered_record_is_shown_until_it_is_put_right() {
     for signature in [false, true] {
-        let (repo, _, second) = audited_twice();
+        let (repo, first, second) = audited_twice();
         let [record, sig] = record_files(&repo, &second);
-        let file = if signature { sig } else { record };
-        let text = fs::read_to_string(&file).unwrap();
-        fs::write(&file, text.replacen('2', "3", 9)).unwrap();
+        if signature {
+            fs::copy(&record_files(&repo, &first)[1], sig).unwrap();
+        } else {
+            let text = fs::read_to_string(&record).unwrap();
+            fs::write(&record, text.replacen('2', "3", 9)).unwrap();
+        }
         repo.commit("tamper");
         let altered = format!("! altered record {second}, audited");
         let said = log(&repo, 1, &[&altered, "missing or invalid signature"]);
@@ -5881,7 +5953,7 @@ fn signers_nobody_here_has_trusted_are_no_pass() {
     assert_eq!(code, 0, "{said}");
     let number = numbers(&repo).remove(0);
     let who = format!(
-        "alice, everything: {} (ssh-ed25519)",
+        "alice, everything: {} (ecdsa-sha2-nistp384)",
         repo.fingerprint("alice")
     );
     assert!(said.contains(&number) && said.contains(&who), "{said}");

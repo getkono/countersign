@@ -218,12 +218,12 @@ version = 2
 repository = "9f2c…"                 # made by `init`, never changes
 
 [signer.octocat]             # signs for everything, this list and the config included
-keys    = ["ssh-ed25519 AAAA…"]        # from a `.pub` file, without the name at its end
-retired = ["ssh-ed25519 AAAB…"]        # signs nothing new
-until   = { "ssh-ed25519 AAAA…" = 2027-03-31 }   # the last day of a key, if it has one
+keys    = ["ecdsa-sha2-nistp384 AAAA…"]  # from a `.pub` file, without the name at its end
+retired = ["ssh-ed25519 AAAB…"]          # signs nothing new
+until   = { "ecdsa-sha2-nistp384 AAAA…" = 2027-03-31 }   # the last day of a key, if it has one
 
 [signer.hubot]
-keys = ["ecdsa-sha2-nistp256 AAAA…"]
+keys = ["ecdsa-sha2-nistp521 AAAA…"]
 only = ["net"]               # an area of config.toml
 ```
 
@@ -285,24 +285,33 @@ takes that back.
 
 ### Keys
 
-| Kind of key | |
-| --- | --- |
-| `ssh-ed25519` | |
-| `sk-ssh-ed25519@openssh.com` | Held by a security key |
-| `ecdsa-sha2-nistp256` | What most TPMs hold |
-| `ecdsa-sha2-nistp384` | |
-| `ecdsa-sha2-nistp521` | |
-| `sk-ecdsa-sha2-nistp256@openssh.com` | Held by a security key |
-| `ssh-rsa` | From 2048 to 4096 bits, and never signed with SHA-1 |
+| Kind of key | | Deprecated from | Signs until |
+| --- | --- | --- | --- |
+| `ecdsa-sha2-nistp384` | | 2029-01-01 | 2032-12-31 |
+| `ecdsa-sha2-nistp521` | | 2029-01-01 | 2032-12-31 |
+| `ssh-rsa` | From 2048 to 4096 bits, and never signed with SHA-1 | 2029-01-01 | 2032-12-31 |
+| `ssh-ed25519` | | 2026-12-30 | 2027-12-31 |
+| `sk-ssh-ed25519@openssh.com` | Held by a security key | 2026-12-30 | 2027-12-31 |
+| `ecdsa-sha2-nistp256` | What most TPMs hold | 2026-12-30 | 2027-12-31 |
+| `sk-ecdsa-sha2-nistp256@openssh.com` | Held by a security key | 2026-12-30 | 2027-12-31 |
 
 `countersign` verifies these signatures itself, so they count the same on every computer, whichever OpenSSH it has.
 `ssh-keygen` only signs. No other kind can get on the list: `init` and `signer add` refuse it, and so does everything
 that reads a list somebody edited by hand. `init` also has your key sign something and verifies that, before it
 writes anything.
 
-What is accepted once stays accepted, by every later version, until a kind is broken, and then it is deprecated first.
-A new kind does not change the `version` of `signers.toml`: an older `countersign` exits 2 over a kind that it does not
-know and says to update, and never calls a good signature wrong. Post-quantum keys wait until
+The days are those of [NIST](https://csrc.nist.gov/projects/crypto-transitions/timelines), in UTC, and built in, so
+each comes by the clock without an update:
+
+- **Deprecated:** the key still signs. `check`, `signer` and the review say how long, and which kind to change to.
+- **After the last day:** it is as if every key of that kind had that day as its `until`, below. `init` and
+  `signer add` refuse such a key, `check` exits 1 until the ones in use are retired, and no record dated later
+  counts. What they signed before still counts, and every later version can verify it.
+
+Add a key of another kind before that, and retire the old one.
+
+A new kind does not change the `version` of `signers.toml`: an older `countersign` exits 2 over a kind that it does
+not know and says to update, and never calls a good signature wrong. Post-quantum keys wait until
 [their format is final](https://github.com/getkono/countersign/issues/48).
 
 The list has whole public keys. One of `version = 1` has fingerprints, which hide the kind: it counts where it was
@@ -325,8 +334,8 @@ A retired key signs nothing new, and what it signed before still counts. A date 
 approves this change names each of those records, and the review lists them before you sign. A record that comes in
 later, from a branch for example, does not count: audit those files again.
 
-`until` gives a key its last day, in UTC, for keys that are changed regularly. `check` says so 14 days ahead. After
-that day it exits 1 until somebody retires the key or gives it a later day, so nobody can forget to. The key signs
+`until` gives a key its last day, in UTC, for keys that are changed regularly. It cannot be later than that of its
+kind. `check` says so 14 days ahead. After that day it exits 1 until somebody retires the key or gives it a later day, so nobody can forget to. The key signs
 nothing more then, except a change of this list or a withdrawal. A record dated after the last day does not count, and
 before you sign the retirement you see all the others, so look for any you do not know: whoever has the key can write
 an earlier date. This also means that an old release can fail when you check it again later.

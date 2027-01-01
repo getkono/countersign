@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use jiff::civil::{Date, date};
 use ssh_encoding::pem::PemLabel;
 use ssh_encoding::{Decode, DecodePem, Reader};
 use ssh_key::public::KeyData;
@@ -16,19 +17,85 @@ use ssh_key::{HashAlg, PrivateKey, PublicKey, SshSig};
 
 use crate::preview::visible_line;
 
-/// Every kind of key that may sign, as OpenSSH writes it in a public key.
+/// A kind of key that may sign, and for how long.
+///
+/// The days are in UTC and come from NIST, whose page says that they supersede those in SP 800-131A and IR 8547:
+/// <https://csrc.nist.gov/projects/crypto-transitions/timelines>, as of 2026-12-30.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Kind {
+    /// As OpenSSH writes it in a public key.
+    pub name: &'static str,
+    /// The first day on which it is deprecated: it still signs, and should be replaced.
+    pub deprecated: Date,
+    /// The last day on which it signs. What it signed until then can still be verified.
+    pub last: Date,
+}
+
+impl Kind {
+    /// On an elliptic curve of less than 384 bits.
+    const fn small(name: &'static str) -> Self {
+        Self {
+            name,
+            deprecated: date(2026, 12, 30),
+            last: date(2027, 12, 31),
+        }
+    }
+
+    /// Any other that a quantum computer could break.
+    const fn large(name: &'static str) -> Self {
+        Self {
+            name,
+            deprecated: date(2029, 1, 1),
+            last: date(2032, 12, 31),
+        }
+    }
+
+    pub fn of(name: &str) -> Option<&'static Self> {
+        KINDS.iter().find(|kind| kind.name == name)
+    }
+
+    pub fn is_deprecated(&self, today: Date) -> bool {
+        self.deprecated <= today
+    }
+
+    /// An error when a key of this kind cannot be put on a list `today`, to sign until `until`. Otherwise what to
+    /// say about it, if anything.
+    pub fn admit(&self, today: Date, until: Option<Date>) -> Result<Option<String>> {
+        let Self { name, last, .. } = self;
+        let better = better(today);
+        if *last < today {
+            bail!("keys of the kind `{name}` sign nothing new since {last}{better}");
+        }
+        if until.is_some_and(|until| until > *last) {
+            bail!("keys of the kind `{name}` sign until {last}, so none can have a later last day");
+        }
+        Ok(self.is_deprecated(today).then(|| {
+            format!("Keys of the kind `{name}` are deprecated and sign until {last}{better}.")
+        }))
+    }
+}
+
+/// Which kind to change to on `today`, to put after something about one that ends.
+pub fn better(today: Date) -> String {
+    let kind = KINDS.iter().find(|kind| !kind.is_deprecated(today));
+    kind.map_or(String::new(), |kind| {
+        format!(". Use another kind, like `{}`", kind.name)
+    })
+}
+
+/// Every kind of key that may sign.
 ///
 /// What is here must be verified from now on, by every later version: records are kept for years. A new kind needs
 /// no new format of the list of signers, because an older countersign exits 2 over a kind that it does not know,
 /// and says to update. Any OpenSSH from 8.2 on signs with these.
-pub const KINDS: [&str; 7] = [
-    "ssh-ed25519",
-    "sk-ssh-ed25519@openssh.com",
-    "ecdsa-sha2-nistp256",
-    "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp521",
-    "sk-ecdsa-sha2-nistp256@openssh.com",
-    "ssh-rsa",
+pub static KINDS: [Kind; 7] = [
+    Kind::small("ssh-ed25519"),
+    Kind::small("sk-ssh-ed25519@openssh.com"),
+    Kind::small("ecdsa-sha2-nistp256"),
+    Kind::large("ecdsa-sha2-nistp384"),
+    Kind::large("ecdsa-sha2-nistp521"),
+    Kind::small("sk-ecdsa-sha2-nistp256@openssh.com"),
+    Kind::large("ssh-rsa"),
 ];
 
 /// How many bits an RSA key may have. Shorter ones are weak, and the library here takes no longer ones.
@@ -59,7 +126,7 @@ impl Key {
     pub fn parse(text: &str) -> Result<Self> {
         let mut words = text.split_ascii_whitespace();
         let kind = words.next().unwrap_or_default();
-        if !KINDS.contains(&kind) {
+        if Kind::of(kind).is_none() {
             bail!(unknown(kind));
         }
         let code = words.next().unwrap_or_default();
@@ -102,7 +169,7 @@ impl Key {
             _ => None,
         };
         let line = key.to_openssh().ok()?.trim_end().to_owned();
-        KINDS.contains(&line.split(' ').next()?).then(|| Self {
+        Kind::of(line.split(' ').next()?).map(|_| Self {
             line,
             fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
             application: application
@@ -162,6 +229,11 @@ impl Key {
         }
     }
 
+    /// How long keys like this one sign. Nothing when only its fingerprint is known.
+    pub fn rule(&self) -> Option<&'static Kind> {
+        Kind::of(self.kind())
+    }
+
     /// The SHA-256 of the key, as OpenSSH writes it.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
@@ -175,9 +247,12 @@ impl Key {
     /// A key that nobody has, for tests about lists.
     #[cfg(test)]
     pub(crate) fn fake(name: &str) -> Self {
-        let mut bytes = [0; 32];
-        bytes[..name.len()].copy_from_slice(name.as_bytes());
-        Self::new(&KeyData::Ed25519(ssh_key::public::Ed25519PublicKey(bytes))).unwrap()
+        // Not a point on the curve, which nothing looks at before there is a signature.
+        let mut bytes = [0; 97];
+        bytes[0] = 4;
+        bytes[1..=name.len()].copy_from_slice(name.as_bytes());
+        let key = ssh_key::public::EcdsaPublicKey::from_sec1_bytes(&bytes).unwrap();
+        Self::new(&KeyData::Ecdsa(key)).unwrap()
     }
 }
 
@@ -200,10 +275,10 @@ fn unknown(kind: &str) -> String {
     format!(
         "countersign {} does not accept keys of the kind `{}`, only {}. If the kind is new, update \
          countersign: when the newest version does not know it either, others could not verify what it signs. \
-         `ssh-keygen -t ed25519` makes a key that works, and `-t ed25519-sk` one on a security key",
+         `ssh-keygen -t ecdsa -b 384` makes a key that works, and `-t ed25519-sk` one on a security key",
         env!("CARGO_PKG_VERSION"),
         visible_line(kind),
-        KINDS.join(", ")
+        KINDS.each_ref().map(|kind| kind.name).join(", ")
     )
 }
 
@@ -225,7 +300,7 @@ pub fn check(namespace: &str, bytes: &[u8], sig: &[u8]) -> Checked {
     if version != SshSig::VERSION {
         return Checked::Unknown(format!("a signature of format {version}"));
     }
-    if !KINDS.contains(&kind.as_str()) {
+    if Kind::of(&kind).is_none() {
         return Checked::Unknown(format!("a key of the kind {kind}"));
     }
     let Ok(sig) = SshSig::from_pem(sig) else {
@@ -376,7 +451,10 @@ mod tests {
 
     #[test]
     fn what_was_signed_once_is_good_forever() {
-        assert_eq!(GOOD.map(|(kind, ..)| kind), KINDS);
+        assert_eq!(
+            GOOD.map(|(kind, ..)| kind),
+            KINDS.each_ref().map(|kind| kind.name)
+        );
         for (kind, fingerprint, sig) in GOOD {
             let Checked::Good(key) = check("countersign", MESSAGE, sig) else {
                 panic!("{kind}");
@@ -459,6 +537,32 @@ mod tests {
         for bits in [2048, 3000, 4096] {
             assert!(Key::new(&of(bits)).is_some(), "{bits}");
         }
+    }
+
+    #[test]
+    fn a_kind_is_deprecated_first_and_then_signs_nothing_new() {
+        let on = |name: &str, day: &str, until: Option<&str>| {
+            let until = until.map(|day| day.parse().unwrap());
+            let said = Kind::of(name).unwrap().admit(day.parse().unwrap(), until);
+            said.map_err(|err| err.to_string())
+        };
+        let (small, large) = ("ssh-ed25519", "ecdsa-sha2-nistp384");
+        assert_eq!(on(small, "2026-12-29", None), Ok(None));
+        let said = on(small, "2027-12-31", Some("2027-12-31"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            said.contains("sign until 2027-12-31. Use another kind, like `ecdsa-sha2-nistp384`")
+        );
+        let said = on(small, "2028-01-01", None).unwrap_err();
+        assert!(said.contains("sign nothing new since 2027-12-31"), "{said}");
+        let said = on(small, "2027-01-01", Some("2028-01-01")).unwrap_err();
+        assert!(said.contains("none can have a later last day"), "{said}");
+
+        assert_eq!(on(large, "2028-12-31", Some("2032-12-31")), Ok(None));
+        let said = on(large, "2029-01-01", None).unwrap().unwrap();
+        assert!(said.ends_with("sign until 2032-12-31."), "{said}");
+        assert!(on(large, "2033-01-01", None).is_err());
     }
 
     #[test]

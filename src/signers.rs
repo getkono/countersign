@@ -11,7 +11,7 @@ use toml_edit::{Array, InlineTable, Item, Table, TableLike};
 use crate::audit;
 use crate::config::{CONFIG, Change, Config, Edit, Row, SIGNERS, Written, from_toml, quoted};
 use crate::git::Repo;
-use crate::key::Key;
+use crate::key::{Key, better};
 use crate::preview::visible_line;
 use crate::record::{self, Frozen, Record};
 
@@ -137,7 +137,7 @@ pub struct Signers {
     people: BTreeMap<String, Signer>,
     /// Whose each key is, and whether it is retired.
     keys: BTreeMap<String, (String, bool)>,
-    /// The last day of each key that has one.
+    /// The last day of each key in use that has one: its own, or that of its kind when that is earlier.
     until: BTreeMap<String, Date>,
 }
 
@@ -161,7 +161,7 @@ impl Signers {
 #   keys     public keys, without the comment that follows them in a `.pub` file
 #   retired  keys that sign nothing new; what they signed before still counts
 #   only     areas from config.toml they may sign for, instead of everything
-#   until    the last day of a key, in UTC, like {{ \"ssh-ed25519 AAAA…\" = 2027-03-31 }}
+#   until    the last day of a key, in UTC, like {{ \"ecdsa-sha2-nistp384 AAAA…\" = 2027-03-31 }}
 version = {VERSION}
 # Every record names this, so that none counts in another repository. It never changes.
 repository = \"{id}\"
@@ -224,7 +224,13 @@ keys = [\"{key}\"]
                     bail!("the key {} is on the list twice", key.fingerprint());
                 }
             }
-            until.extend(signer.until.clone());
+            for key in &signer.keys {
+                let own = signer.until.get(key.fingerprint()).copied();
+                let days = own.into_iter().chain(key.rule().map(|kind| kind.last));
+                if let Some(last) = days.min() {
+                    until.insert(key.fingerprint().to_owned(), last);
+                }
+            }
         }
         let new = Self {
             version: VERSION,
@@ -273,7 +279,7 @@ keys = [\"{key}\"]
         self.keys.get(key).is_some_and(|(_, retired)| *retired)
     }
 
-    /// The last day of a key, when it has one.
+    /// The last day of a key in use, when it or its kind has one.
     pub fn until(&self, key: &str) -> Option<Date> {
         self.until.get(key).copied()
     }
@@ -283,21 +289,37 @@ keys = [\"{key}\"]
         self.until(key).is_some_and(|last| last < day)
     }
 
-    /// What to say on `today` about keys whose last day is over or near, each with whether it is over.
+    /// What to say on `today` about keys whose last day is over or near, or whose kind is deprecated, each with
+    /// whether it is over.
     pub fn endings(&self, today: Date) -> Vec<(bool, String)> {
         let soon = today.saturating_add(jiff::Span::new().days(NOTICE));
-        let near = self.until.iter().filter(|(_, last)| **last <= soon);
-        near.map(|(key, last)| {
-            let name = visible_line(self.name(key).unwrap_or_default());
-            let over = *last < today;
-            let text = if over {
-                format!(
+        let keys = self.people().flat_map(|(name, signer)| {
+            signer.keys.iter().map(move |key| (visible_line(name), key))
+        });
+        keys.filter_map(|(name, key)| {
+            let (rule, key) = (key.rule(), key.fingerprint());
+            let last = self.until(key)?;
+            let over = last < today;
+            let text = match rule.filter(|kind| kind.last == last) {
+                Some(kind) if over => format!(
+                    "the last day of {key} of {name} was {last}, as of every `{}` key. Retire it{}",
+                    kind.name,
+                    better(today)
+                ),
+                None if over => format!(
                     "the last day of {key} of {name} was {last}. Retire it, or give it a later day"
-                )
-            } else {
-                format!("{key} of {name} signs until {last}")
+                ),
+                None if last <= soon => format!("{key} of {name} signs until {last}"),
+                _ => {
+                    let kind = rule.filter(|kind| kind.is_deprecated(today))?;
+                    format!(
+                        "{key} of {name} signs until {last}, because `{}` is deprecated{}",
+                        kind.name,
+                        better(today)
+                    )
+                }
             };
-            (over, text)
+            Some((over, text))
         })
         .collect()
     }
@@ -313,7 +335,7 @@ keys = [\"{key}\"]
             });
             for key in &signer.keys {
                 let (kind, key) = (key.kind(), key.fingerprint());
-                let last = self.until(key);
+                let last = signer.until.get(key);
                 let last = last.map_or(String::new(), |last| format!(" until {last}"));
                 lines.push(format!("{name}, {only}{last}: {key} ({kind})"));
             }
@@ -546,6 +568,11 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
                     set_only(&mut edit, name, only.as_deref())?;
                 }
             }
+            if let Some(kind) = key.rule()
+                && let Some(text) = kind.admit(today(), *until)?
+            {
+                after.push((Row::Heading, text));
+            }
             list(&mut edit, name, "keys")?.push(key.line());
             if until.is_some() {
                 set_until(&mut edit, name, key, *until)?;
@@ -568,6 +595,11 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
         }
         Step::Until { who, last } => {
             let (name, key) = before.one_key(who)?;
+            if let Some(kind) = key.rule()
+                && let Some(text) = kind.admit(today(), *last)?
+            {
+                after.push((Row::Heading, text));
+            }
             set_until(&mut edit, &name, &key, *last)?;
             let key = key.fingerprint();
             match last {
@@ -925,6 +957,56 @@ only = ['net'] # for now
         assert_eq!(on("2027-03-17"), Some(false));
         assert_eq!(on("2027-03-31"), Some(false));
         assert_eq!(on("2027-04-01"), Some(true));
+    }
+
+    #[test]
+    fn a_key_ends_with_its_kind() {
+        let small =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH";
+        let list = |until: &str| {
+            let text = format!("{START}[signer.ann]\nkeys = ['KEY:a', '{small}']\n{until}");
+            Signers::parse(&whole(&text)).unwrap()
+        };
+        let on = |list: &Signers, day: &str| list.endings(day.parse().unwrap());
+        let key = Key::parse(small).unwrap();
+        let key = key.fingerprint();
+
+        let plain = list("");
+        assert_eq!(on(&plain, "2026-12-29"), []);
+        let said = on(&plain, "2026-12-30");
+        assert!(!said[0].0 && said.len() == 1, "{said:?}");
+        assert!(
+            said[0]
+                .1
+                .contains("signs until 2027-12-31, because `ssh-ed25519` is deprecated")
+        );
+        assert_eq!(on(&plain, "2027-12-31").len(), 1);
+        let said = on(&plain, "2028-01-01");
+        assert!(said[0].0 && said.len() == 1, "{said:?}");
+        assert!(
+            said[0]
+                .1
+                .ends_with("Retire it. Use another kind, like `ecdsa-sha2-nistp384`")
+        );
+        assert!(plain.is_over(key, "2028-01-01".parse().unwrap()));
+        assert_eq!(
+            on(&plain, "2033-01-01")
+                .iter()
+                .filter(|(over, _)| *over)
+                .count(),
+            2
+        );
+
+        // Its own last day can only be earlier.
+        let early = list(&format!("until = {{ '{small}' = 2027-03-31 }}\n"));
+        assert_eq!(early.until(key), Some("2027-03-31".parse().unwrap()));
+        let said = on(&early, "2027-01-01");
+        assert!(
+            said[0].1.contains("signs until 2027-03-31, because"),
+            "{said:?}"
+        );
+        let late = list(&format!("until = {{ '{small}' = 2999-03-31 }}\n"));
+        assert_eq!(late.until(key), Some("2027-12-31".parse().unwrap()));
     }
 
     #[test]

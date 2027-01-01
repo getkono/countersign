@@ -13,7 +13,7 @@ use countersign::history::History;
 use countersign::key::{self, Key};
 use countersign::preview::{Side, difference, visible_line, visible_path};
 use countersign::record::Kind;
-use countersign::signers::{self, Signers, Step};
+use countersign::signers::{self, Signers, Step, today};
 use countersign::trust::{Memory, Standing, Trust};
 use countersign::{notes, tui, version};
 use jiff::civil::Date;
@@ -396,9 +396,11 @@ fn list_signers(repo: &Repo) -> Result<()> {
         let only = only.map_or("everything".to_owned(), |only| visible_line(&only));
         println!("{}: {only}", visible_line(name));
         for key in &signer.keys {
+            let old = key.rule().is_some_and(|kind| kind.is_deprecated(today()));
+            let old = if old { ", deprecated" } else { "" };
             let (key, kind) = (key.fingerprint(), key.kind());
             match signers.until(key) {
-                Some(last) => println!("  {key}  {kind}  until {last}"),
+                Some(last) => println!("  {key}  {kind}  until {last}{old}"),
                 None => println!("  {key}  {kind}"),
             }
         }
@@ -681,6 +683,10 @@ fn notice(repo: &Repo) -> Result<()> {
 
 fn init(repo: &Repo, key: &Path, user: &str, until: Option<Date>) -> Result<()> {
     let signer = key::try_out(key)?;
+    let notice = match signer.rule() {
+        Some(kind) => kind.admit(today(), until)?,
+        None => None,
+    };
     let write = |path: &str, text: &str| -> Result<()> {
         let file = repo.root.join(path);
         if file.exists() {
@@ -697,6 +703,9 @@ fn init(repo: &Repo, key: &Path, user: &str, until: Option<Date>) -> Result<()> 
     let key = std::path::absolute(key)?;
     let key = key.to_str().context("the key's path is not UTF-8")?;
     repo.run(&["config", "countersign.key", key])?;
+    if let Some(notice) = notice {
+        println!("\n{notice}");
+    }
     println!(
         "\nEverything here is open now. Lock what a person must read with `countersign tier PATH locked`,\nthen run `countersign` to audit and sign."
     );

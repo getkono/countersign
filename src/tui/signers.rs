@@ -68,11 +68,14 @@ impl App {
             rows.push((name.to_owned(), None, line));
             let active = signer.keys.iter().map(|key| (key, false));
             for (key, retired) in active.chain(signer.retired.iter().map(|key| (key, true))) {
+                let old = key.rule().is_some_and(|kind| kind.is_deprecated(today()));
                 let (key, kind) = (key.fingerprint(), key.kind());
                 let line = if let Some(last) = signers.until(key) {
                     let text = format!("   {key}  {kind}  until {last}");
                     if signers.is_over(key, today()) {
                         text.fg(RED)
+                    } else if old {
+                        format!("{text}, deprecated").fg(AMBER)
                     } else {
                         text.into()
                     }
@@ -154,8 +157,11 @@ impl App {
         };
         let screen = frame.area();
         let rows = board.rows.len() as u16;
+        // The last day comes at the end of a line, so it must not be cut off while there is room.
+        let widest = board.rows.iter().map(|(.., line)| line.width() as u16 + 2);
+        let width = widest.max().unwrap_or_default().max(90);
         let area = screen.centered(
-            Constraint::Length(screen.width.min(90)),
+            Constraint::Length(screen.width.min(width)),
             Constraint::Length((rows + 2).min(screen.height.saturating_sub(2))),
         );
         frame.render_widget(Clear, area);
