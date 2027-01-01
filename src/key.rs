@@ -62,6 +62,25 @@ impl Key {
         key.with_context(|| format!("`{}` is not a whole public key", visible_line(text)))
     }
 
+    /// A key of which a list of format 1 has only the fingerprint, as OpenSSH writes it.
+    pub(crate) fn printed(fingerprint: &str) -> Result<Self> {
+        let code = fingerprint.strip_prefix("SHA256:").unwrap_or_default();
+        let is_digit = |c: u8| c.is_ascii_alphanumeric() || c == b'+' || c == b'/';
+        // Of the last digit only four bits belong to the 256.
+        let is_whole = code.len() == 43
+            && code.bytes().all(is_digit)
+            && code.ends_with(|c| "AEIMQUYcgkosw048".contains(c));
+        if !is_whole {
+            let shown = visible_line(fingerprint);
+            bail!("expected a key like `SHA256:<fingerprint>`, found `{shown}`");
+        }
+        Ok(Self {
+            line: fingerprint.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+            application: None,
+        })
+    }
+
     fn new(data: &KeyData) -> Option<Self> {
         let key = PublicKey::from(data.clone());
         let application = match data {
@@ -124,7 +143,10 @@ impl Key {
     }
 
     pub fn kind(&self) -> &str {
-        self.line.split(' ').next().unwrap_or_default()
+        match self.line.split_once(' ') {
+            Some((kind, _)) => kind,
+            None => "only its fingerprint is known",
+        }
     }
 
     /// The SHA-256 of the key, as OpenSSH writes it.

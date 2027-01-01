@@ -25,7 +25,7 @@ const FILES: &str =
     "version = 1\n\n[files]\n'a/' = 'locked'\n'a/Cargo.toml' = 'warn'\n'b/' = 'open'\n";
 
 /// What a list of signers starts with.
-const LIST: &str = "version = 1\nrepository = '0123456789abcdef0123456789abcdef'\n";
+const LIST: &str = "version = 2\nrepository = '0123456789abcdef0123456789abcdef'\n";
 const ID: &str = "0123456789abcdef0123456789abcdef";
 
 struct Fixture {
@@ -1453,6 +1453,43 @@ fn a_key_that_others_cannot_verify_cannot_be_registered() {
 fn first_record(repo: &Fixture) -> PathBuf {
     let is_toml = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "toml");
     repo.records().into_iter().find(is_toml).unwrap()
+}
+
+#[test]
+fn a_list_with_fingerprints_counts_only_where_it_was_signed_first() {
+    let repo = Fixture::new("sha256");
+    let old = |names: &[&str]| {
+        let lines = names.iter().map(|name| {
+            let key = repo.fingerprint(name);
+            format!("[signer.{name}]\nkeys = ['{key}']\n")
+        });
+        LIST.replace("version = 2", "version = 1") + &lines.collect::<String>()
+    };
+    repo.write(SIGNERS, &old(&["alice"]));
+    check_shows(&repo, 1, "the list of signers has only fingerprints");
+    repo.sign_all("alice");
+    repo.commit("audit");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+
+    // It cannot be changed as it is, by a command or by hand.
+    let bob = repo.key("bob");
+    let args = ["signer", "add", "bob", bob.to_str().unwrap(), "--yes"];
+    let (code, said) = repo.cli(&args);
+    assert!(
+        code == 2 && said.contains("has only fingerprints"),
+        "{said}"
+    );
+    repo.write(SIGNERS, &old(&["alice", "bob"]));
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.commit("add bob");
+    check_shows(&repo, 1, "the list of signers has only fingerprints");
+
+    // With whole keys it can, and every audit from before still counts.
+    repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("bob")));
+    assert_eq!(repo.waiting(), [SIGNERS]);
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.commit("whole keys");
+    assert_eq!(repo.cli(&["check"]).0, 0);
 }
 
 #[test]

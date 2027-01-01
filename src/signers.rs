@@ -17,7 +17,16 @@ use crate::record::{self, Frozen, Record};
 
 /// The format of the list read and written here. Every list that was ever signed is read again, so a format
 /// that is out must stay readable. A new kind of key needs the next one, as `key::KINDS` says.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
+
+/// Has fingerprints, which hide the kind of a key. Such a list counts where it was signed first, and no other can
+/// be signed.
+const PRINTS: i64 = 1;
+
+/// What to do about a list of format 1.
+pub(crate) const NEEDS_KEYS: &str = "the list of signers has only fingerprints, which do not tell whether everybody \
+    can verify a key. Write `version = 2` in signers.toml, and for each fingerprint the whole key, which is the \
+    first two words in its `.pub` file";
 
 /// How many days ahead `check` says that the last day of a key is near.
 const NOTICE: i64 = 14;
@@ -35,8 +44,7 @@ fn day_of(time: jiff::Timestamp) -> Date {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
-    #[serde(rename = "version")]
-    _version: i64,
+    version: i64,
     repository: String,
     #[serde(default)]
     signer: BTreeMap<String, RawSigner>,
@@ -67,9 +75,13 @@ pub struct Signer {
 }
 
 impl RawSigner {
-    fn read(self) -> Result<Signer> {
+    fn read(self, version: i64) -> Result<Signer> {
+        let read = match version {
+            PRINTS => Key::printed,
+            _ => written_key,
+        };
         let keys = |lines: &[String]| -> Result<Vec<Key>> {
-            lines.iter().map(|line| written_key(line)).collect()
+            lines.iter().map(|line| read(line)).collect()
         };
         let (keys, retired) = (keys(&self.keys)?, keys(&self.retired)?);
         let mut until = BTreeMap::new();
@@ -119,6 +131,7 @@ fn written_key(line: &str) -> Result<Key> {
 /// Everybody on the list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Signers {
+    version: i64,
     /// What tells this repository from others. Every record names it.
     repository: String,
     people: BTreeMap<String, Signer>,
@@ -163,7 +176,7 @@ keys = [\"{key}\"]
     fn read(text: &str) -> Result<Self> {
         let table: toml::Table = from_toml(text)?;
         match table.get("version").map(toml::Value::as_integer) {
-            Some(Some(VERSION)) => {}
+            Some(Some(PRINTS | VERSION)) => {}
             Some(Some(version)) => {
                 bail!("format {version}; this countersign is too old to read it")
             }
@@ -180,11 +193,16 @@ keys = [\"{key}\"]
             );
         }
         let people = raw.signer.into_iter().map(|(name, signer)| {
-            let signer = signer.read();
+            let signer = signer.read(raw.version);
             let signer = signer.with_context(|| format!("signer `{}`", visible_line(&name)))?;
             Ok((name, signer))
         });
-        Self::new(raw.repository, people.collect::<Result<_>>()?)
+        let people = people.collect::<Result<_>>()?;
+        let list = Self::new(raw.repository, people)?;
+        Ok(Self {
+            version: raw.version,
+            ..list
+        })
     }
 
     pub(crate) fn new(repository: String, people: BTreeMap<String, Signer>) -> Result<Self> {
@@ -209,6 +227,7 @@ keys = [\"{key}\"]
             until.extend(signer.until.clone());
         }
         let new = Self {
+            version: VERSION,
             repository,
             people,
             keys,
@@ -220,6 +239,11 @@ keys = [\"{key}\"]
             );
         }
         Ok(new)
+    }
+
+    /// Whether it has only fingerprints, so that a key of a kind that is not accepted could be on it.
+    pub(crate) fn hides_kinds(&self) -> bool {
+        self.version == PRINTS
     }
 
     pub fn repository(&self) -> &str {
@@ -490,6 +514,9 @@ pub fn plan(repo: &Repo, step: &Step) -> Result<Change> {
 /// The edit of the list `text` that `step` asks for, and what comes of it. `records` are all there are.
 fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Result<Change> {
     let before = Signers::parse(text)?;
+    if before.hides_kinds() {
+        bail!("{NEEDS_KEYS}");
+    }
     let mut edit = Edit::new(SIGNERS, text)?;
     let shown = |name: &str| visible_line(name);
     let limit = |only: &Option<Vec<String>>| match only {
@@ -750,7 +777,7 @@ fn set_only(edit: &mut Edit, name: &str, only: Option<&[String]>) -> Result<()> 
 mod tests {
     use super::*;
 
-    const START: &str = "version = 1\nrepository = '0123456789abcdef0123456789abcdef'\n";
+    const START: &str = "version = 2\nrepository = '0123456789abcdef0123456789abcdef'\n";
 
     /// `text` with a whole key for each `KEY:name`.
     fn whole(text: &str) -> String {
@@ -805,7 +832,7 @@ mod tests {
     #[test]
     fn each_step_edits_only_what_it_is_about() {
         let text = "\
-version = 1
+version = 2
 repository = '0123456789abcdef0123456789abcdef'
 
 # Everybody.
@@ -948,12 +975,12 @@ only = ['net'] # for now
             assert!(said.contains(why), "{text}: {said}");
         }
         for (text, why) in [
-            ("[a]\nkeys = ['KEY:a']\n", "it has no `version = 1`"),
-            ("version = 2\n", "too old to read it"),
+            ("[a]\nkeys = ['KEY:a']\n", "it has no `version = 2`"),
+            ("version = 3\n", "too old to read it"),
             ("KEY:abc  octocat\n", "TOML parse error"),
-            ("version = 1\n", "missing field `repository`"),
+            ("version = 2\n", "missing field `repository`"),
             (
-                "version = 1\nrepository = 'ABC'\n",
+                "version = 2\nrepository = 'ABC'\n",
                 "not an ID of 32 digits",
             ),
         ] {

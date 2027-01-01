@@ -2,7 +2,7 @@
 #   keys     public keys, without the comment that follows them in a `.pub` file
 #   retired  keys that sign nothing new; what they signed before still counts
 #   only     areas from config.toml they may sign for, instead of everything
-version = 1
+version = 2
 # Every record names this, so that none counts in another repository. It never changes.
 repository = "d507d27865a0a8bfb84fe5561cc5ff16"
 

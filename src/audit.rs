@@ -8,7 +8,7 @@ use crate::config::{CONFIG, Config, Row, SIGNERS, Tier, together};
 use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
 use crate::preview::{visible_line, visible_path};
 use crate::record::{self, Body, Frozen, Kind, Pin, Record, Removal};
-use crate::signers::{Roll, Signers, today};
+use crate::signers::{NEEDS_KEYS, Roll, Signers, today};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -711,6 +711,15 @@ fn judge(
         Some(_) => Some(Signers::parse(&read(repo, SIGNERS)?)?),
         None => None,
     };
+    // One that was signed before there was another format goes on counting until somebody changes it.
+    let is_first = trust.changes.len() == 1
+        && signers_entry.as_ref().is_some_and(|entry| {
+            let approved = trust.approved.as_ref();
+            approved.is_some_and(|ok| ok.pin.holds(entry))
+        });
+    if written.as_ref().is_some_and(Signers::hides_kinds) && !is_first {
+        problems.push(NEEDS_KEYS.to_owned());
+    }
     for (who, area) in written.iter().flat_map(Signers::areas) {
         if !config.has_area(area) {
             let (who, area) = (visible_line(who), visible_line(area));

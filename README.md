@@ -214,7 +214,7 @@ table like `[signer.octocat]` in `signers.toml`.
 
 ```toml
 # signers.toml
-version = 1
+version = 2
 repository = "9f2c…"                 # made by `init`, never changes
 
 [signer.octocat]             # signs for everything, this list and the config included
@@ -302,7 +302,8 @@ A new kind comes with a new `version` of `signers.toml`, so that an older `count
 old, and never calls a good signature wrong. Post-quantum keys wait until
 [their format is final](https://github.com/getkono/countersign/issues/48).
 
-The list has whole public keys. What follows the key in a `.pub` file is often the name of a computer, so it is never
+The list has whole public keys. One of `version = 1` has fingerprints, which hide the kind: it counts where it was
+signed first, and the next change has to write whole keys. What follows the key in a `.pub` file is often the name of a computer, so it is never
 written, and a list that has it is refused. A security key made with `-O application=ssh:NAME` has that name in the key
 itself, and `signer add` says so.
 
