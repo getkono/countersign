@@ -156,14 +156,14 @@ impl Fixture {
         record::sign(&self.repo(), &self.key(key), &body, |_| true).unwrap();
     }
 
-    /// An audit of `a/one.rs` by alice, whose clock says `created`.
-    fn sign_at(&self, created: Timestamp) {
+    /// An audit of `a/one.rs` by `key`, whose clock says `created`.
+    fn sign_as(&self, key: &str, created: Timestamp) {
         let report = self.report();
         let mut files = report.files.iter();
         let file = files.find(|file| file.entry.path == "a/one.rs").unwrap();
         let mut body = report.body(Kind::Audit, None, &[file]);
         body.created = created;
-        record::sign(&self.repo(), &self.key("alice"), &body, |_| true).unwrap();
+        record::sign(&self.repo(), &self.key(key), &body, |_| true).unwrap();
     }
 
     /// A record countersign itself would not write, with a valid signature.
@@ -759,7 +759,7 @@ fn withdrawing_what_is_there_now_blocks_at_once() {
 #[test]
 fn a_clock_that_runs_behind_does_not_reorder_records() {
     let repo = Fixture::audited("sha256");
-    repo.sign_at(Timestamp::now() + SignedDuration::from_hours(24));
+    repo.sign_as("alice", Timestamp::now() + SignedDuration::from_hours(24));
     repo.sign("alice", Kind::Withdraw, &["a/one.rs"]);
     assert_eq!(repo.waiting(), ["a/one.rs"]);
     repo.sign("alice", Kind::Audit, &["a/one.rs"]);
@@ -770,7 +770,7 @@ fn a_clock_that_runs_behind_does_not_reorder_records() {
 fn a_withdrawal_at_the_same_instant_as_an_audit_blocks() {
     let repo = Fixture::audited("sha256");
     // Nothing can be dated later than this.
-    repo.sign_at(Timestamp::MAX);
+    repo.sign_as("alice", Timestamp::MAX);
     // Named to sort after the withdrawal, so that only the kinds can put them in order.
     let mut records = repo.records().into_iter();
     let latest = |path: &PathBuf| path.to_str().unwrap().contains("/9999");
@@ -1462,6 +1462,99 @@ fn a_retired_key_keeps_what_it_signed_and_signs_nothing_new() {
     repo.commit("undo");
     assert_eq!(repo.waiting(), [""; 0]);
     log(&repo, 1, &["bob"]);
+}
+
+/// Bob may sign until this many days from now, says alice.
+fn bob_until(days: i64) -> Fixture {
+    let repo = shared();
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    let last = (Timestamp::now() + SignedDuration::from_hours(24 * days)).strftime("%Y-%m-%d");
+    let (code, said) = repo.cli(&["signer", "until", "bob", &last.to_string(), "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.commit("bob until");
+    repo
+}
+
+#[test]
+fn a_key_that_is_over_blocks_until_it_is_retired() {
+    check_shows(&bob_until(3), 0, "  ending   SHA256:");
+    assert!(!bob_until(30).cli(&["check"]).1.contains("ending"));
+    assert_eq!(bob_until(0).cli(&["check"]).0, 0);
+
+    let repo = bob_until(-1);
+    // No file changes state: what bob signed today is from after his last day, though.
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    check_shows(&repo, 1, "  problem  the last day of SHA256:");
+    check_shows(&repo, 1, "made after the last day of SHA256:");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    assert!(screen_at(&mut app, 200).contains("Retire it, or give it a later day"));
+    press(&mut app, "a");
+    let bob = repo.fingerprint("bob");
+    let said = app.may_sign(&bob, &app.bodies()).unwrap_err().to_string();
+    assert!(said.contains("Now it only withdraws"), "{said}");
+
+    // An earlier date is taken at its word, but the key still blocks.
+    repo.sign_as("bob", hours_ago(72));
+    assert_eq!(repo.waiting(), [""; 0]);
+    check_shows(&repo, 1, "  problem  the last day of SHA256:");
+    assert_eq!(repo.cli(&["signer", "retire", "bob", "--yes"]).0, 0);
+    assert!(!list_of(&repo).contains("until"));
+    // Whoever retires it sees that record, and not the one from after the last day.
+    let said = screen_at(&mut App::new(repo.repo(), repo.report(), "HEAD"), 200);
+    assert!(said.contains("Its last day is"), "{said}");
+    let frozen = repo.report().frozen;
+    assert_eq!(frozen[0].records.len(), 1);
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    assert_eq!(repo.cli(&["check"]).0, 0);
+}
+
+#[test]
+fn a_last_day_is_given_in_every_way_there_is() {
+    let repo = Fixture::new("sha256");
+    fs::remove_file(repo.root().join(SIGNERS)).unwrap();
+    let (key, bob) = (repo.key("alice"), repo.key("bob"));
+    let (key, bob) = (key.to_str().unwrap(), bob.to_str().unwrap());
+    let init = [
+        "init",
+        "--key",
+        key,
+        "--user",
+        "alice",
+        "--until",
+        "2999-01-31",
+    ];
+    assert_eq!(repo.cli(&init).0, 0);
+    let add = [
+        "signer",
+        "add",
+        "bob",
+        bob,
+        "--until",
+        "2999-02-28",
+        "--yes",
+    ];
+    assert_eq!(repo.cli(&add).0, 0);
+    let said = repo.cli(&["signer"]).1;
+    for day in ["2999-01-31", "2999-02-28"] {
+        assert!(said.contains(&format!("  until {day}")), "{said}");
+    }
+    assert_eq!(repo.cli(&["signer", "until", "bob", "never", "--yes"]).0, 0);
+    assert!(!repo.cli(&["signer"]).1.contains("2999-02-28"));
+    assert_eq!(repo.cli(&["signer", "until", "bob", "soon", "--yes"]).0, 2);
+
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "Sjuno\n");
+    assert!(screen(&mut app).contains("type a day like 2027-03-31"));
+    for _ in 0..2 {
+        app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    press(&mut app, "2998-12-31\n");
+    assert!(screen_at(&mut app, 200).contains("sign until 2998-12-31"));
+    assert_eq!(press(&mut app, "y"), Flow::Configured(SIGNERS));
+    assert!(list_of(&repo).contains("= 2998-12-31 }"));
 }
 
 #[test]
@@ -2520,7 +2613,7 @@ fn the_tui_withdraws_the_last_audit_along_with_signing_the_fix() {
 fn content_audited_and_withdrawn_together_blocks() {
     let repo = Fixture::audited("sha256");
     // A clock ahead of this one, so that only the order they are signed in can tell the two apart.
-    repo.sign_at(Timestamp::now() + SignedDuration::from_hours(24));
+    repo.sign_as("alice", Timestamp::now() + SignedDuration::from_hours(24));
     repo.git(&["rm", "-q", "a/one.rs"]);
     repo.commit("delete");
     repo.sign("alice", Kind::Audit, &["a/one.rs"]);
@@ -4340,7 +4433,7 @@ fn diff_that_cannot_tell_exits_2() {
         assert!(said.contains(why), "{said}");
     }
     let id = signed_id(&repo, || {
-        repo.sign_at(hours_ago(-1));
+        repo.sign_as("alice", hours_ago(-1));
     });
     let (code, said) = repo.cli(&["diff", "a/one.rs", &id[..2]]);
     assert_eq!(code, 2, "{said}");

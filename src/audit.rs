@@ -8,7 +8,7 @@ use crate::config::{CONFIG, Config, Row, SIGNERS, Tier, together};
 use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
 use crate::preview::{visible_line, visible_path};
 use crate::record::{self, Body, Frozen, Kind, Pin, Record, Removal};
-use crate::signers::{Roll, Signers};
+use crate::signers::{Roll, Signers, today};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -89,6 +89,8 @@ pub struct Report {
     pub gone_unreviewed: Vec<String>,
     /// Reasons to block that belong to no file.
     pub problems: Vec<String>,
+    /// Keys whose last day is over or near, each with whether it is over. One that is over is in `problems`.
+    pub endings: Vec<(bool, String)>,
     /// Entries of the config that cover no file, although a file missing from them would not be locked.
     pub unused: Vec<String>,
     /// Records that do not count, because their key may not sign or they lack a SHA-256.
@@ -176,6 +178,10 @@ impl Report {
                 many => format!("{key} of {name} is retired. These {many} records still count:"),
             };
             rows.push((Row::Heading, text));
+            if let Some(last) = self.signers.until(key).filter(|_| !records.is_empty()) {
+                let text = "Its last day is {}. The date in a record is only what it says itself.";
+                rows.push((Row::Text, text.replace("{}", &last.to_string())));
+            }
             for digest in records {
                 let id = self.ids.get(digest).map_or(digest, |id| id);
                 rows.push((Row::Text, format!("  {}", visible_path(id))));
@@ -688,6 +694,10 @@ fn judge(
             "{SIGNERS} is for another repository. Put back `repository = \"{id}\"`, which never changes"
         ));
     }
+    // No file changes state by the clock. Somebody has to say what still counts of a key that is over.
+    let endings = trust.roll.signers.endings(today());
+    let over = endings.iter().filter(|(over, _)| *over);
+    problems.extend(over.map(|(_, text)| text.clone()));
     let frozen = written.map_or(Vec::new(), |written| trust.roll.freeze(&written, records));
     let mut unused = Vec::new();
     for rule in config.unused(&paths) {
@@ -790,6 +800,7 @@ fn judge(
         files,
         gone_unreviewed: gone_unreviewed.collect(),
         problems,
+        endings,
         unused,
         refused,
         added: Err("nobody asked".to_owned()),
@@ -1150,6 +1161,7 @@ mod tests {
                     keys,
                     retired,
                     only,
+                    until: BTreeMap::new(),
                 },
             )
         };

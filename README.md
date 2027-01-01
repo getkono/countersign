@@ -218,6 +218,7 @@ repository = "9f2c…"                 # made by `init`, never changes
 [signer.octocat]             # signs for everything, this list and the config included
 keys    = ["SHA256:jYl7…"]
 retired = ["SHA256:p0Qa…"]   # signs nothing new
+until   = { "SHA256:jYl7…" = 2027-03-31 }   # the last day of a key, if it has one
 
 [signer.hubot]
 keys = ["SHA256:Zk3b…"]
@@ -255,7 +256,15 @@ new, and what it signed before still counts. A date could be made up, so the rec
 names each of those records, and the review lists them before you sign. A record that comes in later, from a
 branch for example, does not count: audit those files again.
 
-`countersign signer` prints the list, and `signer add`, `limit`, `retire` and `drop` change it after showing the
+`until` gives a key its last day, in UTC, for keys that are changed regularly. `check` says so 14 days ahead. After
+that day it exits 1 until somebody retires the key or gives it a later day, so nobody can forget to. The key signs
+nothing more then, except a change of this list or a withdrawal. A record dated after the last day does not count, and
+before you sign the retirement you see all the others, so look for any you do not know: whoever has the key can write
+an earlier date. This also means that an old release can fail when you check it again later.
+
+An end date does not stop a thief. A key without `only` may change this list, its own last day included.
+
+`countersign signer` prints the list, and `signer add`, `until`, `limit`, `retire` and `drop` change it after showing the
 edit. In the review, `S` does the same. Commit a signed list before you change it again: each change is checked
 against the one before.
 

@@ -14,6 +14,7 @@ use countersign::preview::{Side, difference, visible_line, visible_path};
 use countersign::record::Kind;
 use countersign::signers::{self, Signers, Step};
 use countersign::{notes, record, tui, version};
+use jiff::civil::Date;
 
 /// Signed human audits of source files. With no command, opens the review.
 #[derive(Parser)]
@@ -101,6 +102,9 @@ enum Command {
         /// Your GitHub username, or another name to be known by
         #[arg(long)]
         user: String,
+        /// The last day on which the key signs, in UTC, like 2027-03-31
+        #[arg(long, value_name = "DATE")]
+        until: Option<Date>,
     },
 }
 
@@ -114,6 +118,9 @@ enum SignerCommand {
         /// The areas somebody new may sign for, instead of everything
         #[arg(long, value_delimiter = ',')]
         only: Option<Vec<String>>,
+        /// The last day on which the key signs, in UTC, like 2027-03-31
+        #[arg(long, value_name = "DATE")]
+        until: Option<Date>,
         /// Write the edit without asking
         #[arg(long)]
         yes: bool,
@@ -125,6 +132,17 @@ enum SignerCommand {
         areas: Vec<String>,
         #[arg(long)]
         everything: bool,
+        /// Write the edit without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Say until when a key signs. After that day `check` exits 1 until it is retired or gets a later one
+    Until {
+        /// The fingerprint, or the name of somebody with one key
+        who: String,
+        /// The last day in UTC, like 2027-03-31, or `never`
+        #[arg(value_name = "DATE", value_parser = last_day)]
+        last: LastDay,
         /// Write the edit without asking
         #[arg(long)]
         yes: bool,
@@ -145,6 +163,20 @@ enum SignerCommand {
         #[arg(long)]
         yes: bool,
     },
+}
+
+/// What `signer until` takes: a day, or `None` for `never`.
+#[derive(Clone, Copy)]
+struct LastDay(Option<Date>);
+
+fn last_day(text: &str) -> Result<LastDay, String> {
+    match text {
+        "never" => Ok(LastDay(None)),
+        day => day
+            .parse()
+            .map(|day| LastDay(Some(day)))
+            .map_err(|_| "expected a day like 2027-03-31, or `never`".to_owned()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -186,7 +218,7 @@ fn run(cli: Cli) -> Result<bool> {
         Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier, yes),
         Some(Command::Signer { step: None }) => list_signers(&repo).map(|()| true),
         Some(Command::Signer { step: Some(step) }) => change_signers(&repo, step),
-        Some(Command::Init { key, user }) => init(&repo, &key, &user).map(|()| true),
+        Some(Command::Init { key, user, until }) => init(&repo, &key, &user, until).map(|()| true),
     }
 }
 
@@ -337,12 +369,16 @@ fn set_tier(repo: &Repo, path: &Path, to: Tier, yes: bool) -> Result<bool> {
 }
 
 fn list_signers(repo: &Repo) -> Result<()> {
-    for (name, signer) in Signers::parse(&read(repo, SIGNERS)?)?.people() {
+    let signers = Signers::parse(&read(repo, SIGNERS)?)?;
+    for (name, signer) in signers.people() {
         let only = signer.only.as_ref().map(|only| only.join(", "));
         let only = only.map_or("everything".to_owned(), |only| visible_line(&only));
         println!("{}: {only}", visible_line(name));
         for key in &signer.keys {
-            println!("  {key}");
+            match signers.until(key) {
+                Some(last) => println!("  {key}  until {last}"),
+                None => println!("  {key}"),
+            }
         }
         for key in &signer.retired {
             println!("  {key}  retired");
@@ -357,11 +393,23 @@ fn change_signers(repo: &Repo, step: SignerCommand) -> Result<bool> {
             name,
             key,
             only,
+            until,
             yes,
         } => {
             let key = record::key_named(&key)?;
-            (Step::Add { name, key, only }, yes)
+            let step = Step::Add {
+                name,
+                key,
+                only,
+                until,
+            };
+            (step, yes)
         }
+        SignerCommand::Until {
+            who,
+            last: LastDay(last),
+            yes,
+        } => (Step::Until { who, last }, yes),
         SignerCommand::Limit {
             name,
             areas,
@@ -427,6 +475,9 @@ fn print(report: &Report) {
     };
     for problem in &report.problems {
         println!("  problem  {problem}");
+    }
+    for (_, text) in report.endings.iter().filter(|(over, _)| !over) {
+        println!("  ending   {text}");
     }
     for file in &report.files {
         let path = visible_path(&file.entry.path);
@@ -546,7 +597,7 @@ fn notice(repo: &Repo) -> Result<()> {
     Ok(())
 }
 
-fn init(repo: &Repo, key: &Path, user: &str) -> Result<()> {
+fn init(repo: &Repo, key: &Path, user: &str, until: Option<Date>) -> Result<()> {
     let fingerprint = record::signing_key(key)?;
     let write = |path: &str, text: &str| -> Result<()> {
         let file = repo.root.join(path);
@@ -560,7 +611,7 @@ fn init(repo: &Repo, key: &Path, user: &str) -> Result<()> {
         Ok(())
     };
     write(CONFIG, &starter(&repo.files()?))?;
-    write(SIGNERS, &Signers::starter(user, &fingerprint)?)?;
+    write(SIGNERS, &Signers::starter(user, &fingerprint, until)?)?;
     let key = std::path::absolute(key)?;
     let key = key.to_str().context("the key's path is not UTF-8")?;
     repo.run(&["config", "countersign.key", key])?;

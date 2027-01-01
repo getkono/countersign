@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
+use jiff::civil::Date;
 use serde::Deserialize;
-use toml_edit::{Array, Item, Table, TableLike};
+use toml::value::Datetime;
+use toml_edit::{Array, InlineTable, Item, Table, TableLike};
 
 use crate::audit;
 use crate::config::{CONFIG, Change, Config, Edit, Row, SIGNERS, Written, from_toml, quoted};
@@ -15,6 +17,18 @@ use crate::record::{self, Frozen, Record};
 /// The format of the list read and written here. Every list that was ever signed is read again, so a format
 /// that is out must stay readable.
 const VERSION: i64 = 1;
+
+/// How many days ahead `check` says that the last day of a key is near.
+const NOTICE: i64 = 14;
+
+/// Today in UTC, like every day here.
+pub fn today() -> Date {
+    day_of(jiff::Timestamp::now())
+}
+
+fn day_of(time: jiff::Timestamp) -> Date {
+    jiff::tz::TimeZone::UTC.to_datetime(time).date()
+}
 
 /// The list as it is written.
 #[derive(Deserialize)]
@@ -38,6 +52,9 @@ pub struct Signer {
     pub retired: Vec<String>,
     /// The areas they may sign for, instead of everything.
     pub only: Option<Vec<String>>,
+    /// The last day of a key in `keys`, in UTC, for each that has one.
+    #[serde(default)]
+    pub until: BTreeMap<String, Datetime>,
 }
 
 /// Everybody on the list.
@@ -48,6 +65,8 @@ pub struct Signers {
     people: BTreeMap<String, Signer>,
     /// Whose each key is, and whether it is retired.
     keys: BTreeMap<String, (String, bool)>,
+    /// The last day of each key that has one.
+    until: BTreeMap<String, Date>,
 }
 
 impl Signers {
@@ -56,9 +75,12 @@ impl Signers {
     }
 
     /// The list `init` writes.
-    pub fn starter(user: &str, key: &str) -> Result<String> {
+    pub fn starter(user: &str, key: &str, until: Option<Date>) -> Result<String> {
         let mut random = [0; 16];
         getrandom::fill(&mut random).context("could not make an ID for this repository")?;
+        let until = until.map_or(String::new(), |last| {
+            format!("until = {{ \"{key}\" = {last} }}\n")
+        });
         let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         Ok(format!(
             "\
@@ -66,13 +88,14 @@ impl Signers {
 #   keys     fingerprints, from `ssh-keygen -lf KEY`
 #   retired  keys that sign nothing new; what they signed before still counts
 #   only     areas from config.toml they may sign for, instead of everything
+#   until    the last day of a key, in UTC, like {{ \"SHA256:…\" = 2027-03-31 }}
 version = {VERSION}
 # Every record names this, so that none counts in another repository. It never changes.
 repository = \"{id}\"
 
 [signer.{}]
 keys = [\"{key}\"]
-",
+{until}",
             quoted(user)
         ))
     }
@@ -100,7 +123,7 @@ keys = [\"{key}\"]
     }
 
     pub(crate) fn new(repository: String, people: BTreeMap<String, Signer>) -> Result<Self> {
-        let mut keys = BTreeMap::new();
+        let (mut keys, mut until) = (BTreeMap::new(), BTreeMap::new());
         for (name, signer) in &people {
             let shown = visible_line(name);
             if name.trim().is_empty() {
@@ -121,11 +144,28 @@ keys = [\"{key}\"]
                     bail!("the key {} is on the list twice", visible_line(key));
                 }
             }
+            for (key, last) in &signer.until {
+                let key_shown = visible_line(key);
+                if !signer.keys.contains(key) {
+                    bail!(
+                        "`until` of `{shown}` is about {key_shown}, which is not in `keys` there"
+                    );
+                }
+                let day = last
+                    .date
+                    .filter(|_| last.time.is_none() && last.offset.is_none());
+                let day = day.and_then(|_| last.to_string().parse().ok());
+                let day = day.with_context(|| {
+                    format!("`until` of `{shown}`: expected a day like 2027-03-31, found {last}")
+                })?;
+                until.insert(key.clone(), day);
+            }
         }
         let new = Self {
             repository,
             people,
             keys,
+            until,
         };
         if !new.keys.keys().any(|key| new.governs(key)) {
             bail!(
@@ -160,6 +200,35 @@ keys = [\"{key}\"]
 
     pub fn is_retired(&self, key: &str) -> bool {
         self.keys.get(key).is_some_and(|(_, retired)| *retired)
+    }
+
+    /// The last day of a key, when it has one.
+    pub fn until(&self, key: &str) -> Option<Date> {
+        self.until.get(key).copied()
+    }
+
+    /// Whether the last day of a key is before `day`.
+    pub fn is_over(&self, key: &str, day: Date) -> bool {
+        self.until(key).is_some_and(|last| last < day)
+    }
+
+    /// What to say on `today` about keys whose last day is over or near, each with whether it is over.
+    pub fn endings(&self, today: Date) -> Vec<(bool, String)> {
+        let soon = today.saturating_add(jiff::Span::new().days(NOTICE));
+        let near = self.until.iter().filter(|(_, last)| **last <= soon);
+        near.map(|(key, last)| {
+            let name = visible_line(self.name(key).unwrap_or_default());
+            let over = *last < today;
+            let text = if over {
+                format!(
+                    "the last day of {key} of {name} was {last}. Retire it, or give it a later day"
+                )
+            } else {
+                format!("{key} of {name} signs until {last}")
+            };
+            (over, text)
+        })
+        .collect()
     }
 
     fn limits(&self, key: &str) -> Option<&[String]> {
@@ -260,6 +329,9 @@ impl Roll {
         if !self.signers.is_for(record) {
             return Some("made for another repository".to_owned());
         }
+        if self.signers.is_over(key, day_of(record.body.created)) {
+            return Some(format!("made after the last day of {key}"));
+        }
         if self.signers.is_active(key) {
             return None;
         }
@@ -302,7 +374,10 @@ pub enum Step {
         key: String,
         /// Only for somebody new.
         only: Option<Vec<String>>,
+        until: Option<Date>,
     },
+    /// Give this key, or the one key of this person, a last day, or none.
+    Until { who: String, last: Option<Date> },
     /// Limit this person to areas, or let them sign for everything.
     Limit {
         name: String,
@@ -349,7 +424,12 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
     let count = |key: &str| ours().filter(|record| record.key == key).count();
     let mut after = Vec::new();
     let about = match step {
-        Step::Add { name, key, only } => {
+        Step::Add {
+            name,
+            key,
+            only,
+            until,
+        } => {
             match before.people.get(name) {
                 Some(_) if only.is_some() => bail!(
                     "{} is on the list already. Change the limit on its own",
@@ -364,9 +444,25 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
                 }
             }
             list(&mut edit, name, "keys")?.push(key.as_str());
+            if until.is_some() {
+                set_until(&mut edit, name, key, *until)?;
+            }
             let signer = before.people.get(name);
             let only = signer.map_or(only, |signer| &signer.only);
-            format!("Let {key} of {} sign for {}.", shown(name), limit(only))
+            let last = until.map_or(String::new(), |last| format!(" until {last}"));
+            format!(
+                "Let {key} of {} sign for {}{last}.",
+                shown(name),
+                limit(only)
+            )
+        }
+        Step::Until { who, last } => {
+            let (name, key) = before.one_key(who)?;
+            set_until(&mut edit, &name, &key, *last)?;
+            match last {
+                Some(last) => format!("Let {key} of {} sign until {last}.", shown(&name)),
+                None => format!("Let {key} of {} sign without a last day.", shown(&name)),
+            }
         }
         Step::Limit { name, only } => {
             before.known(name)?;
@@ -512,6 +608,25 @@ fn take(edit: &mut Edit, name: &str, field: &str, key: &str) -> Result<()> {
     if array.is_empty() {
         person(edit, name)?.remove(field);
     }
+    set_until(edit, name, key, None)
+}
+
+fn set_until(edit: &mut Edit, name: &str, key: &str, last: Option<Date>) -> Result<()> {
+    let table = person(edit, name)?;
+    let Some(last) = last else {
+        let days = table.get_mut("until").and_then(Item::as_table_like_mut);
+        let Some(days) = days else { return Ok(()) };
+        days.remove(key);
+        if days.is_empty() {
+            table.remove("until");
+        }
+        return Ok(());
+    };
+    let empty = || toml_edit::value(InlineTable::new());
+    let days = table.entry("until").or_insert_with(empty);
+    let days = days.as_table_like_mut().context("`until` is not a table")?;
+    let last: toml_edit::Datetime = last.to_string().parse()?;
+    days.insert(key, toml_edit::value(last));
     Ok(())
 }
 
@@ -584,6 +699,7 @@ only = ['net'] # for now
             name: name.to_owned(),
             key: "SHA256:n".to_owned(),
             only,
+            until: None,
         };
         let limit = |name: &str, only| Step::Limit {
             name: name.to_owned(),
@@ -613,6 +729,19 @@ only = ['net'] # for now
         let edited = changed(text, Step::Drop("ben".to_owned())).unwrap();
         assert!(edited.contains("# Knows the network."), "{edited}");
 
+        let until = |who: &str, last: Option<&str>| Step::Until {
+            who: who.to_owned(),
+            last: last.map(|last| last.parse().unwrap()),
+        };
+        let edited = changed(text, until("ann", Some("2027-03-31"))).unwrap();
+        let day = "keys = ['SHA256:a']\nuntil = { \"SHA256:a\" = 2027-03-31 }\n";
+        assert_eq!(edited, text.replace("keys = ['SHA256:a']\n", day));
+        assert_eq!(changed(&edited, until("ann", None)).unwrap(), text);
+        // A day goes with its key.
+        let edited = changed(text, until("SHA256:b", Some("2027-03-31"))).unwrap();
+        let edited = changed(&edited, ben("SHA256:b")).unwrap();
+        assert!(!edited.contains("until"), "{edited}");
+
         for (step, why) in [
             (ben("ben"), "more than one key"),
             (ben("ann"), "nobody could change it"),
@@ -626,6 +755,28 @@ only = ['net'] # for now
             let said = format!("{:#}", changed(text, step.clone()).unwrap_err());
             assert!(said.contains(why), "{step:?}: {said}");
         }
+    }
+
+    #[test]
+    fn a_key_signs_through_its_last_day() {
+        let text = format!(
+            "{START}[signer.ann]\nkeys = ['SHA256:a', 'SHA256:b']\nuntil = {{ 'SHA256:a' = 2027-03-31 }}\n"
+        );
+        let list = Signers::parse(&text).unwrap();
+        let on = |day: &str| {
+            let day = day.parse().unwrap();
+            let said = list.endings(day);
+            assert!(
+                said.iter()
+                    .all(|(over, _)| *over == list.is_over("SHA256:a", day))
+            );
+            assert!(!list.is_over("SHA256:b", day));
+            said.first().map(|(over, _)| *over)
+        };
+        assert_eq!(on("2027-03-16"), None);
+        assert_eq!(on("2027-03-17"), Some(false));
+        assert_eq!(on("2027-03-31"), Some(false));
+        assert_eq!(on("2027-04-01"), Some(true));
     }
 
     #[test]
@@ -654,6 +805,14 @@ only = ['net'] # for now
             ),
             ("[signer.a]\nkey = ['SHA256:a']\n", "unknown field"),
             ("[a]\n", "unknown field"),
+            (
+                "[signer.a]\nkeys = ['SHA256:a']\nuntil = { 'SHA256:b' = 2027-03-31 }\n",
+                "not in `keys`",
+            ),
+            (
+                "[signer.a]\nkeys = ['SHA256:a']\nuntil = { 'SHA256:a' = 2027-03-31T10:00:00Z }\n",
+                "expected a day",
+            ),
         ] {
             let said = refused(&format!("{START}{text}"));
             assert!(said.contains(why), "{text}: {said}");

@@ -10,6 +10,8 @@ pub(super) enum Ask {
     Add,
     /// The areas of this person.
     Limit(String),
+    /// The last day of this key.
+    Until(String),
 }
 
 /// The list while it is open.
@@ -27,6 +29,10 @@ Whoever is on the list already gets one more key.";
 const LIMITING: &str = "\
 The areas of config.toml they may sign for, with commas between them.
 Leave it empty to let them sign for everything.";
+
+const ENDING: &str = "\
+The last day on which this key signs, in UTC, like 2027-03-31.
+Leave it empty for none.";
 
 impl Board {
     /// Whether it waits for something to be typed.
@@ -62,7 +68,14 @@ impl App {
             rows.push((name.to_owned(), None, line));
             let active = signer.keys.iter().map(|key| (key, false));
             for (key, retired) in active.chain(signer.retired.iter().map(|key| (key, true))) {
-                let line = if retired {
+                let line = if let Some(last) = signers.until(key) {
+                    let text = format!("   {key}  until {last}");
+                    if signers.is_over(key, today()) {
+                        text.fg(RED)
+                    } else {
+                        text.into()
+                    }
+                } else if retired {
                     format!("   {key}  retired").fg(MUTED)
                 } else {
                     format!("   {key}").into()
@@ -112,6 +125,7 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q' | 'h' | 'S') | KeyCode::Left => return,
             KeyCode::Char('a') => board.ask = Some((Ask::Add, String::new())),
             KeyCode::Char('l') => board.ask = Some((Ask::Limit(name), String::new())),
+            KeyCode::Char('u') => board.ask = Some((Ask::Until(who), String::new())),
             KeyCode::Char('r') => return self.confirm_step(&Step::Retire(who), board),
             KeyCode::Char('d') => return self.confirm_step(&Step::Drop(who), board),
             _ => {
@@ -162,6 +176,7 @@ impl App {
                     let title = format!(" What {} signs for ", visible_line(name));
                     (title, LIMITING, "Areas? ")
                 }
+                Ask::Until(_) => (" The last day of a key ".to_owned(), ENDING, "Until? "),
             };
             draw_question(frame, title, ACCENT, about, asks, typed);
         }
@@ -180,6 +195,15 @@ fn answer(ask: &Ask, typed: &str) -> Result<Step> {
                 name: name.to_owned(),
                 key: record::key_named(key.trim())?,
                 only: None,
+                until: None,
+            })
+        }
+        Ask::Until(who) => {
+            let typed = typed.trim();
+            let last = (!typed.is_empty()).then(|| typed.parse());
+            Ok(Step::Until {
+                who: who.clone(),
+                last: last.transpose().context("type a day like 2027-03-31")?,
             })
         }
         Ask::Limit(name) => {

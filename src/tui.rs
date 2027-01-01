@@ -29,6 +29,7 @@ use crate::list::List;
 use crate::notes::{self, Note};
 use crate::preview::{Preview, compared, config_effects, visible_line, visible_path, wrap};
 use crate::record::{self, Body, Kind, Pin};
+use crate::signers::today;
 use crate::text::{ROOM, Text};
 use crate::version;
 use crate::watch::{self, Watch};
@@ -292,6 +293,10 @@ impl App {
         let files = files.filter(|(_, node)| node.file.is_some());
         let files = files.map(|(index, node)| (node.path.clone(), index));
         let files = Rc::new(files.collect());
+        // One that is over is the first thing to know, as it blocks the release.
+        let ending = report.endings.iter().max_by_key(|(over, _)| *over);
+        let ending =
+            ending.map(|(over, text)| (if *over { RED } else { AMBER }, format!("{text}.")));
         let mut app = Self {
             repo,
             title,
@@ -323,7 +328,7 @@ impl App {
             follow: true,
             every: false,
             mode: Mode::Browse,
-            message: None,
+            message: ending,
             unseen: false,
             is_stale: false,
             tree_area: Rect::default(),
@@ -1149,6 +1154,17 @@ impl App {
         let Some(name) = signers.name(key) else {
             bail!("{key} is not in {SIGNERS}");
         };
+        let is_about_signers = |body: &Body| body.files.iter().all(|pin| pin.path == SIGNERS);
+        let may = |body: &Body| {
+            body.kind == Kind::Withdraw || body.removed.is_empty() && is_about_signers(body)
+        };
+        if let Some(last) = signers.until(key).filter(|last| *last < today())
+            && !bodies.iter().all(may)
+        {
+            bail!(
+                "the last day of {key} was {last}. Now it only withdraws, or changes {SIGNERS} alone"
+            );
+        }
         for body in bodies {
             let removed = body.removed.iter().map(|removal| &removal.path);
             for path in body.files.iter().map(|pin| &pin.path).chain(removed) {
@@ -1537,7 +1553,8 @@ impl App {
     fn draw_keys(&mut self, frame: &mut Frame, area: Rect) {
         match &self.mode {
             Mode::Signers(board) if !board.asks() => {
-                let keys = " a add a key, l limit to areas, r retire, d drop, esc to leave";
+                let keys =
+                    " a add a key, l limit to areas, u last day, r retire, d drop, esc to leave";
                 frame.render_widget(keys.fg(MUTED), area);
                 return;
             }
