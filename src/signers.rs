@@ -119,6 +119,13 @@ keys = [\"{key}\"]
                 "`repository` is not an ID of 32 digits from 0 to f, as `countersign init` makes it"
             );
         }
+        for (name, signer) in &raw.signer {
+            let mut keys = signer.keys.iter().chain(&signer.retired);
+            if let Some(key) = keys.find(|key| !record::is_fingerprint(key)) {
+                let (name, key) = (visible_line(name), visible_line(key));
+                bail!("`{name}`: expected a key like `SHA256:<fingerprint>`, found `{key}`");
+            }
+        }
         Self::new(raw.repository, raw.signer)
     }
 
@@ -136,10 +143,6 @@ keys = [\"{key}\"]
             }
             let active = signer.keys.iter().map(|key| (key, false));
             for (key, retired) in active.chain(signer.retired.iter().map(|key| (key, true))) {
-                if !key.starts_with("SHA256:") {
-                    let key = visible_line(key);
-                    bail!("`{shown}`: expected a key like `SHA256:<fingerprint>`, found `{key}`");
-                }
                 if keys.insert(key.clone(), (name.clone(), retired)).is_some() {
                     bail!("the key {} is on the list twice", visible_line(key));
                 }
@@ -375,6 +378,8 @@ pub enum Step {
         /// Only for somebody new.
         only: Option<Vec<String>>,
         until: Option<Date>,
+        /// Whether its key file was there, so that its kind is known to be accepted.
+        seen: bool,
     },
     /// Give this key, or the one key of this person, a last day, or none.
     Until { who: String, last: Option<Date> },
@@ -429,6 +434,7 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
             key,
             only,
             until,
+            seen,
         } => {
             match before.people.get(name) {
                 Some(_) if only.is_some() => bail!(
@@ -449,6 +455,11 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
             }
             let signer = before.people.get(name);
             let only = signer.map_or(only, |signer| &signer.only);
+            if !seen {
+                let text = "Only its fingerprint was given, which does not tell the kind of key. It must be \
+                            an Ed25519 key, or one on a security key.";
+                after.push((Row::Heading, text.to_owned()));
+            }
             let last = until.map_or(String::new(), |last| format!(" until {last}"));
             format!(
                 "Let {key} of {} sign for {}{last}.",
@@ -532,6 +543,16 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
     if let Some((_, area)) = list.areas().find(|(_, area)| !config.has_area(area)) {
         let area = visible_line(area);
         bail!("{CONFIG} has no area `{area}`. Put it under `[areas]` first");
+    }
+    // A key that signed something is there and of a kind that counts. Of others nobody knows.
+    let proven = |list: &Signers| {
+        let mut ours = ours().filter(|record| record.is_strong());
+        ours.any(|record| list.governs(&record.key))
+    };
+    if proven(&before) && !proven(&list) {
+        let text = "No key that could still change this list ever signed here. Sign something with one of them \
+                    first: if none of them works, nobody can change the list again.";
+        after.push((Row::Removed, text.to_owned()));
     }
     let edit = Written::new(SIGNERS, text, new);
     Ok(Change::new(edit, about, after))
@@ -650,32 +671,47 @@ mod tests {
 
     const START: &str = "version = 1\nrepository = '0123456789abcdef0123456789abcdef'\n";
 
+    /// `text` with each fingerprint, of which it has only the first letters, filled up to be a whole one.
+    fn whole(text: &str) -> String {
+        let mut parts = text.split("SHA256:");
+        let mut whole = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let end = part.find(|c: char| !c.is_ascii_lowercase());
+            let (key, rest) = part.split_at(end.unwrap_or(part.len()));
+            whole += &format!("SHA256:{key:A<43}{rest}");
+        }
+        whole
+    }
+
     fn refused(text: &str) -> String {
-        format!("{:#}", Signers::parse(text).unwrap_err())
+        format!("{:#}", Signers::parse(&whole(text)).unwrap_err())
     }
 
     #[test]
     fn a_list_says_who_may_sign_for_what() {
         let text = "[signer.ann]\nkeys = ['SHA256:a']\nretired = ['SHA256:old']\n\
                     [signer.ben]\nkeys = ['SHA256:b']\nonly = ['net']\n[signer.cat]\nretired = ['SHA256:c']\n";
-        let list = Signers::parse(&format!("{START}{text}")).unwrap();
-        assert!(list.governs("SHA256:a") && !list.governs("SHA256:old"));
-        assert!(list.is_active("SHA256:b") && !list.governs("SHA256:b"));
-        assert_eq!(list.name("SHA256:old"), Some("ann"));
-        assert!(list.reaches("SHA256:b", "x", Some("net")));
-        assert!(!list.reaches("SHA256:b", "x", None) && !list.reaches("SHA256:b", "x", Some("a")));
-        assert!(!list.reaches("SHA256:b", CONFIG, Some("net")));
-        assert!(!list.reaches("SHA256:none", "x", Some("net")));
+        let list = Signers::parse(&whole(&format!("{START}{text}"))).unwrap();
+        assert!(list.governs(&whole("SHA256:a")) && !list.governs(&whole("SHA256:old")));
+        assert!(list.is_active(&whole("SHA256:b")) && !list.governs(&whole("SHA256:b")));
+        assert_eq!(list.name(&whole("SHA256:old")), Some("ann"));
+        assert!(list.reaches(&whole("SHA256:b"), "x", Some("net")));
+        assert!(
+            !list.reaches(&whole("SHA256:b"), "x", None)
+                && !list.reaches(&whole("SHA256:b"), "x", Some("a"))
+        );
+        assert!(!list.reaches(&whole("SHA256:b"), CONFIG, Some("net")));
+        assert!(!list.reaches(&whole("SHA256:none"), "x", Some("net")));
         assert_eq!(list.who("x", Some("net")), ["ann", "ben"]);
         assert_eq!(list.who(SIGNERS, None), ["ann"]);
     }
 
     fn changed(text: &str, step: Step) -> Result<String> {
         let config = Config::parse("version = 1\n[areas]\nnet = ['a/']\nweb = ['b/']\n")?;
-        let found = change(text, &config, &[], &step)?;
+        let found = change(&whole(text), &config, &[], &step)?;
         let rows: Vec<String> = found.rows().into_iter().map(|(_, row)| row).collect();
         assert!(rows.len() > 1, "{rows:?}");
-        Ok(found.new_text().to_owned())
+        Ok(found.new_text().replace(&"A".repeat(42), ""))
     }
 
     #[test]
@@ -693,13 +729,14 @@ keys = ['SHA256:a']
 keys = ['SHA256:b', 'SHA256:c']
 only = ['net'] # for now
 ";
-        let ben = |key: &str| Step::Retire(key.to_owned());
+        let ben = |key: &str| Step::Retire(whole(key));
         let names = |only: &[&str]| Some(only.iter().map(|name| (*name).to_owned()).collect());
         let add = |name: &str, only| Step::Add {
             name: name.to_owned(),
-            key: "SHA256:n".to_owned(),
+            key: whole("SHA256:n"),
             only,
             until: None,
+            seen: true,
         };
         let limit = |name: &str, only| Step::Limit {
             name: name.to_owned(),
@@ -730,7 +767,7 @@ only = ['net'] # for now
         assert!(edited.contains("# Knows the network."), "{edited}");
 
         let until = |who: &str, last: Option<&str>| Step::Until {
-            who: who.to_owned(),
+            who: whole(who),
             last: last.map(|last| last.parse().unwrap()),
         };
         let edited = changed(text, until("ann", Some("2027-03-31"))).unwrap();
@@ -762,15 +799,15 @@ only = ['net'] # for now
         let text = format!(
             "{START}[signer.ann]\nkeys = ['SHA256:a', 'SHA256:b']\nuntil = {{ 'SHA256:a' = 2027-03-31 }}\n"
         );
-        let list = Signers::parse(&text).unwrap();
+        let list = Signers::parse(&whole(&text)).unwrap();
         let on = |day: &str| {
             let day = day.parse().unwrap();
             let said = list.endings(day);
             assert!(
                 said.iter()
-                    .all(|(over, _)| *over == list.is_over("SHA256:a", day))
+                    .all(|(over, _)| *over == list.is_over(&whole("SHA256:a"), day))
             );
-            assert!(!list.is_over("SHA256:b", day));
+            assert!(!list.is_over(&whole("SHA256:b"), day));
             said.first().map(|(over, _)| *over)
         };
         assert_eq!(on("2027-03-16"), None);

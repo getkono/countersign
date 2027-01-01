@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{LISTS, RECORDS, SIGNERS, from_toml};
 use crate::git::{Entry, Repo, SUBMODULE, sha256};
 use crate::parallel;
-use crate::preview::visible_path;
+use crate::preview::{visible_line, visible_path};
 
 /// Keeps a signature made for anything else from counting here.
 const NAMESPACE: &str = "countersign";
@@ -418,9 +418,27 @@ pub fn signing_key(file: &Path) -> Result<String> {
     Ok(key)
 }
 
+/// Whether `text` is a whole fingerprint, as OpenSSH writes the SHA-256 of a key.
+pub(crate) fn is_fingerprint(text: &str) -> bool {
+    let Some(code) = text.strip_prefix("SHA256:") else {
+        return false;
+    };
+    let is_digit = |c: u8| c.is_ascii_alphanumeric() || c == b'+' || c == b'/';
+    // Of the last digit only four bits belong to the 256.
+    code.len() == 43
+        && code.bytes().all(is_digit)
+        && code.ends_with(|c| "AEIMQUYcgkosw048".contains(c))
+}
+
 /// The fingerprint that `named` is, or that of the key file it names.
 pub fn key_named(named: &str) -> Result<String> {
     if named.starts_with("SHA256:") {
+        if !is_fingerprint(named) {
+            bail!(
+                "`{}` is not a whole fingerprint. Name the key file, or take it from `ssh-keygen -lf KEY`",
+                visible_line(named)
+            );
+        }
         return Ok(named.to_owned());
     }
     signing_key(Path::new(named))

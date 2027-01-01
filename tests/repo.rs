@@ -1535,6 +1535,34 @@ fn squashing_two_changes_of_the_signers_changes_nothing() {
     });
 }
 
+#[test]
+fn a_key_that_may_not_work_is_pointed_out() {
+    let repo = Fixture::audited("sha256");
+    let (alice, bob) = (repo.fingerprint("alice"), repo.fingerprint("bob"));
+    for key in ["SHA256:oops", &bob[..bob.len() - 1], &format!("{bob}=")] {
+        let (code, said) = repo.cli(&["signer", "add", "bob", key, "--yes"]);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("is not a whole fingerprint"), "{said}");
+    }
+    let (_, said) = repo.cli(&["signer", "add", "bob", &bob, "--yes"]);
+    assert!(said.contains("Only its fingerprint was given"), "{said}");
+    let warns = |said: &str| said.contains("No key that could still change this list ever signed");
+    assert!(!warns(&said), "{said}");
+
+    // Bob never signed, so nobody knows whether he can.
+    let (code, said) = asked(&repo, ".", "signer", &["retire", &alice], "n\n");
+    assert_eq!(code, 1, "{said}");
+    assert!(warns(&said), "{said}");
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.commit("add bob");
+    repo.sign("bob", Kind::Audit, &["a/Cargo.toml"]);
+    let (code, said) = repo.cli(&["signer", "retire", &alice, "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(!warns(&said), "{said}");
+    repo.sign("bob", Kind::Audit, &[SIGNERS]);
+    assert_eq!(repo.cli(&["check"]).0, 0);
+}
+
 /// Bob may sign until this many days from now, says alice.
 fn bob_until(days: i64) -> Fixture {
     let repo = shared();

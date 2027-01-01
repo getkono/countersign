@@ -396,12 +396,13 @@ fn change_signers(repo: &Repo, step: SignerCommand) -> Result<bool> {
             until,
             yes,
         } => {
-            let key = record::key_named(&key)?;
+            let (seen, key) = (Path::new(&key).exists(), record::key_named(&key)?);
             let step = Step::Add {
                 name,
                 key,
                 only,
                 until,
+                seen,
             };
             (step, yes)
         }

@@ -193,6 +193,7 @@ fn answer(ask: &Ask, typed: &str) -> Result<Step> {
                 .context("type a name and a key")?;
             Ok(Step::Add {
                 name: name.to_owned(),
+                seen: Path::new(key.trim()).exists(),
                 key: record::key_named(key.trim())?,
                 only: None,
                 until: None,

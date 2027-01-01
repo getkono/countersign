@@ -251,10 +251,16 @@ Only Ed25519 keys and keys on a security key (`ed25519-sk`, `ecdsa-sk`) count. R
 there is no reason to take an older kind. A security key that wants a touch for each signature is the best
 protection from programs that run as you, but `countersign` does not check that it asked for one.
 
-To change to a new key, add the new one to `keys` and move the old one to `retired`. The old one signs nothing
-new, and what it signed before still counts. A date could be made up, so the record that approves this change
-names each of those records, and the review lists them before you sign. A record that comes in later, from a
-branch for example, does not count: audit those files again.
+To rotate a key, which takes two signatures and no new audit:
+
+1. `countersign signer add octocat ~/.ssh/new.pub`, then sign the list with the old key.
+2. `git config countersign.key ~/.ssh/new`, and sign with the new one from now on.
+3. Once every branch with audits by the old key is merged, `countersign signer retire SHA256:…`, and sign the list
+   with the new key. If that one does not work, you find out while the old one still does.
+
+A retired key signs nothing new, and what it signed before still counts. A date could be made up, so the record that
+approves this change names each of those records, and the review lists them before you sign. A record that comes in
+later, from a branch for example, does not count: audit those files again.
 
 `until` gives a key its last day, in UTC, for keys that are changed regularly. `check` says so 14 days ahead. After
 that day it exits 1 until somebody retires the key or gives it a later day, so nobody can forget to. The key signs
