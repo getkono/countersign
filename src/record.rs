@@ -284,7 +284,7 @@ pub fn sign(
     allowed: impl Fn(&str) -> bool,
 ) -> Result<String> {
     // Before anything is written, as a record without a signature blocks.
-    let mut signer = Signer::find(key)?;
+    let mut signer = Signer::find(repo, key)?;
     let dir = repo.root.join(RECORDS);
     fs::create_dir_all(&dir)?;
     let text = body.text()?;

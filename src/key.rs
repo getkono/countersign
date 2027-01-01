@@ -17,6 +17,7 @@ use ssh_key::{HashAlg, PrivateKey, PublicKey, SshSig};
 
 #[cfg(unix)]
 use crate::agent::Agent;
+use crate::git::Repo;
 use crate::preview::visible_line;
 
 /// A kind of key that may sign, and for how long.
@@ -374,15 +375,19 @@ pub struct Signer {
 enum By {
     #[cfg(unix)]
     Agent(Agent),
-    /// `ssh-keygen`, with the private half in a file.
-    Program,
+    /// `ssh-keygen`, or another program that takes the same arguments.
+    Program(PathBuf),
 }
 
 impl Signer {
-    /// The SSH agent when it holds the key in `file`, or else `ssh-keygen` when it can read the private half.
-    pub fn find(file: &Path) -> Result<Self> {
+    /// The SSH agent when it holds the key in `file`. Or else the program that git signs with, which is
+    /// `ssh-keygen` unless somebody chose another, and that one has to have the private half in a file.
+    pub fn find(repo: &Repo, file: &Path) -> Result<Self> {
         let key = Key::read(file)?;
-        let by = By::find(file, &key)?;
+        let program = repo.line(&["config", "--type=path", "--get", "gpg.ssh.program"]);
+        let program = program.ok().filter(|program| !program.is_empty());
+        let program = PathBuf::from(program.as_deref().unwrap_or("ssh-keygen"));
+        let by = By::find(file, &key, program)?;
         Ok(Self {
             file: file.to_owned(),
             key,
@@ -401,19 +406,25 @@ impl Signer {
             By::Agent(agent) => {
                 let signed = agent.sign(&self.key.blob()?, namespace, &fs::read(file)?)?;
                 fs::write(&sig, signed)?;
-                "the SSH agent"
+                "the SSH agent".to_owned()
             }
-            By::Program => {
-                let status = Command::new("ssh-keygen")
-                    .args(["-q", "-Y", "sign", "-n", namespace, "-f"])
+            By::Program(program) => {
+                let name = program.display().to_string();
+                let mut command = Command::new(&*program);
+                // Others may know only what git asks for.
+                if is_ssh_keygen(program) {
+                    command.arg("-q");
+                }
+                let status = command
+                    .args(["-Y", "sign", "-n", namespace, "-f"])
                     .arg(&self.file)
                     .arg(file)
                     .status()
-                    .context("could not run ssh-keygen")?;
+                    .with_context(|| format!("could not run {name}"))?;
                 if !status.success() {
-                    bail!("ssh-keygen did not sign with {}", self.file.display());
+                    bail!("{name} did not sign with {}", self.file.display());
                 }
-                "ssh-keygen"
+                name
             }
         };
         match check(namespace, &fs::read(file)?, &fs::read(sig)?) {
@@ -430,7 +441,7 @@ impl Signer {
 
 impl By {
     #[cfg(unix)]
-    fn find(file: &Path, key: &Key) -> Result<Self> {
+    fn find(file: &Path, key: &Key, program: PathBuf) -> Result<Self> {
         let blob = key.blob()?;
         let held = Agent::here().and_then(|agent| match agent {
             Some(mut agent) => agent.keys().map(|keys| Some((agent, keys))),
@@ -446,8 +457,8 @@ impl By {
             Ok(None) => "$SSH_AUTH_SOCK names no SSH agent".to_owned(),
             Err(err) => format!("{err:#}"),
         };
-        if has_private_half(file) {
-            return Ok(Self::Program);
+        if !is_ssh_keygen(&program) || has_private_half(file) {
+            return Ok(Self::Program(program));
         }
         bail!(
             "{why}, and no file beside {} has a private half that ssh-keygen can read. Add the key to the \
@@ -458,9 +469,13 @@ impl By {
 
     /// There `ssh-keygen` finds the agent, which has no socket.
     #[cfg(not(unix))]
-    fn find(_: &Path, _: &Key) -> Result<Self> {
-        Ok(Self::Program)
+    fn find(_: &Path, _: &Key, program: PathBuf) -> Result<Self> {
+        Ok(Self::Program(program))
     }
+}
+
+fn is_ssh_keygen(program: &Path) -> bool {
+    program.file_stem().is_some_and(|name| name == "ssh-keygen")
 }
 
 /// Whether `ssh-keygen` can read the private half of the key in `file`, which may be the public one.
@@ -480,7 +495,7 @@ fn has_private_half(file: &Path) -> bool {
 }
 
 /// The key in the file `key`, after it signed something here that this countersign could verify.
-pub fn try_out(key: &Path) -> Result<Key> {
+pub fn try_out(repo: &Repo, key: &Path) -> Result<Key> {
     let known = Key::read(key)?;
     let folder = tempfile::tempdir().context("could not make a temporary folder")?;
     let file = folder.path().join("test");
@@ -488,7 +503,7 @@ pub fn try_out(key: &Path) -> Result<Key> {
     getrandom::fill(&mut random).context("could not make something to sign")?;
     fs::write(&file, random)?;
     // For nothing else, so it can never count as a record.
-    let signer = Signer::find(key)
+    let signer = Signer::find(repo, key)
         .and_then(|mut signer| signer.sign("countersign-test", &file))
         .with_context(|| format!("{} cannot sign here, so nothing was written", key.display()))?;
     if signer != known {
@@ -604,11 +619,13 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(made.success());
-            let known = try_out(&key).unwrap();
+            let root = folder.path().to_owned();
+            let repo = Repo { root };
+            let known = try_out(&repo, &key).unwrap();
             assert_eq!(known.kind(), name);
             for round in 0..40 {
                 fs::write(&file, [round]).unwrap();
-                let signer = Signer::find(&key)
+                let signer = Signer::find(&repo, &key)
                     .and_then(|mut signer| signer.sign("countersign", &file))
                     .unwrap();
                 assert_eq!(signer, known, "{name}, {bits}, {round}");

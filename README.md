@@ -303,8 +303,9 @@ writes anything.
 #### What signs
 
 Any SSH agent will do: that of OpenSSH, a desktop, a password manager, a TPM or a security key. `countersign` asks the
-one in `$SSH_AUTH_SOCK`, and only the public half has to be in a file. When the agent does not hold the key,
-`ssh-keygen` signs with the private half beside it. When neither can, nothing is written and you are told why:
+one in `$SSH_AUTH_SOCK`, and only the public half has to be in a file. When the agent does not hold the key, the
+program in `git config gpg.ssh.program` signs, if you chose one for git, and otherwise `ssh-keygen` with the private
+half beside it. When none of them can, nothing is written and you are told why:
 
 - An agent often reads its keys when it starts, so one you made since has to be added, with `ssh-add` or the tool that
   came with the agent, like `ssh-tpm-add`. `ssh-add -L` lists what it holds.

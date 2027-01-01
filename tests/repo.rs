@@ -1416,6 +1416,35 @@ fn a_private_half_in_a_file_signs_when_no_agent_answers() {
     assert!(said.contains("could not reach the SSH agent at"), "{said}");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_program_that_git_signs_with_signs_here_too() {
+    let repo = Fixture::new("sha256");
+    fs::rename(repo.key("alice"), repo.key("vault")).unwrap();
+    // It has the private half somewhere else, and takes only what git gives it.
+    let vault = repo.key("vault");
+    let script = format!(
+        "[ \"$1 $2 $3 $5\" = '-Y sign -n -f' ] || exit 1\nPATH='{}' exec ssh-keygen -q -Y sign -n \"$4\" -f '{}' \"$7\"",
+        std::env::var("PATH").unwrap(),
+        vault.display()
+    );
+    let folder = programs(&repo, "own", &[("vault-sign", script)]);
+    let key = repo.key("alice.pub");
+    let args = ["init", "--key", key.to_str().unwrap(), "--user", "alice"];
+    assert_eq!(repo.cli(&args).0, 2);
+    let program = format!("{folder}/vault-sign");
+    repo.git(&["config", "gpg.ssh.program", &program]);
+    let (code, said) = repo.cli(&args);
+    assert_eq!(code, 0, "{said}");
+    repo.sign("alice.pub", Kind::Audit, &["a/one.rs"]);
+
+    fs::remove_file(&vault).unwrap();
+    let (code, said) = repo.cli(&args);
+    assert_eq!(code, 2, "{said}");
+    let why = format!("{program} did not sign with");
+    assert!(said.contains(&why), "{said}");
+}
+
 #[test]
 fn a_key_off_the_list_does_not_count() {
     let repo = Fixture::audited("sha256");

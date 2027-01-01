@@ -682,7 +682,7 @@ fn notice(repo: &Repo) -> Result<()> {
 }
 
 fn init(repo: &Repo, key: &Path, user: &str, until: Option<Date>) -> Result<()> {
-    let signer = key::try_out(key)?;
+    let signer = key::try_out(repo, key)?;
     let notice = match signer.rule() {
         Some(kind) => kind.admit(today(), until)?,
         None => None,
