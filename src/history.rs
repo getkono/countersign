@@ -538,22 +538,13 @@ fn read_records(
         .flat_map(|t| t.records.values().copied())
         .collect();
     let versions: Vec<Version> = versions.into_iter().collect();
-    // ssh-keygen reads a signature only from a file.
-    let folder = tempfile::tempdir().context("could not make a temporary folder")?;
-    let file = |signature: Option<usize>| match signature {
-        Some(at) => folder.path().join(at.to_string()),
-        None => folder.path().join("none"),
-    };
-    let signatures: BTreeSet<usize> = versions.iter().filter_map(|v| v.signature).collect();
-    for at in signatures {
-        fs::write(file(Some(at)), &contents[at])?;
-    }
     let judged = parallel::map(
         &versions,
         || (),
         |(), version| {
             let id = &names.all[version.name];
-            record::judge(id, &contents[version.record], &file(version.signature))
+            let signature = version.signature.map(|at| &contents[at][..]);
+            record::judge(id, &contents[version.record], signature)
         },
     )?;
     Ok(versions.into_iter().zip(judged).collect())

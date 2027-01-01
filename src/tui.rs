@@ -25,6 +25,7 @@ use crate::code::Name;
 use crate::config::{CONFIG, Config, SIGNERS, Tier};
 use crate::git::{Behind, Checkout, Repo, SUBMODULE};
 use crate::history::History;
+use crate::key::Key;
 use crate::list::List;
 use crate::notes::{self, Note};
 use crate::preview::{Preview, compared, config_effects, visible_line, visible_path, wrap};
@@ -1147,7 +1148,7 @@ impl App {
 
     /// Sign everything that is marked with the key in the file `key`. Returns how many files that were.
     pub fn sign(&self, key: &Path) -> Result<usize> {
-        let fingerprint = record::signing_key(key)?;
+        let fingerprint = Key::read(key)?.fingerprint().to_owned();
         let bodies = self.bodies();
         self.may_sign(&fingerprint, &bodies)?;
         // What this key signed just now.

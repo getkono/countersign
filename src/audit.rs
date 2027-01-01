@@ -269,7 +269,7 @@ pub(crate) fn follow<'a>(
 ) -> Result<Followed<'a>> {
     let mut changes: Vec<(&Record, &Pin)> = records
         .iter()
-        .filter(|record| record.body.kind == Kind::Audit && record.is_strong())
+        .filter(|record| record.body.kind == Kind::Audit)
         .flat_map(|record| record.body.files.iter().map(move |pin| (*record, pin)))
         .filter(|(_, pin)| pin.path == SIGNERS && pin.sha256.is_some())
         .collect();
@@ -1132,6 +1132,7 @@ pub fn read(repo: &Repo, path: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key::Key;
     use crate::signers::Signer;
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
@@ -1154,7 +1155,7 @@ mod tests {
         let keys = blob.chars().filter(char::is_ascii_alphabetic);
         let signer = |key: char| {
             let name = key.to_ascii_lowercase().to_string();
-            let fingerprint = vec![format!("SHA256:{name}")];
+            let fingerprint = vec![Key::fake(&name)];
             let (keys, retired, only) = match key {
                 'A' | 'B' => (Vec::new(), fingerprint, None),
                 'C' | 'D' => (fingerprint, Vec::new(), Some(vec!["net".to_owned()])),
@@ -1185,8 +1186,7 @@ mod tests {
         body.created = jiff::Timestamp::from_second(second).unwrap();
         Record {
             id: format!("{second}-{key}-{to}"),
-            key: format!("SHA256:{key}"),
-            algorithm: "ED25519".to_owned(),
+            key: Key::fake(key).fingerprint().to_owned(),
             digest: String::new(),
             body,
         }

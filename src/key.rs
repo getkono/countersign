@@ -1,0 +1,382 @@
+//! Public keys and what they signed. All of it is checked here, so that it does not depend on which OpenSSH
+//! somebody has. `ssh-keygen` only signs.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use ssh_encoding::pem::PemLabel;
+use ssh_encoding::{Decode, DecodePem, Reader};
+use ssh_key::public::KeyData;
+use ssh_key::{HashAlg, PrivateKey, PublicKey, SshSig};
+
+use crate::preview::visible_line;
+
+/// Every kind of key that may sign, as OpenSSH writes it in a public key.
+///
+/// What is here must be verified from now on, by every later version: records are kept for years. So a new kind
+/// needs the next format of the list of signers, for an older countersign to say that it is too old instead of
+/// misjudging a signature. Any OpenSSH from 8.2 on signs with these.
+pub const KINDS: [&str; 4] = [
+    "ssh-ed25519",
+    "sk-ssh-ed25519@openssh.com",
+    "ecdsa-sha2-nistp256",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
+/// What a security key calls its keys, unless somebody chose another name.
+const APPLICATION: &str = "ssh:";
+
+/// A public key of a kind in `KINDS`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Key {
+    /// As the list of signers has it: the kind and the key, without the comment.
+    line: String,
+    fingerprint: String,
+    /// The name a security key has for it, when that is not the usual one.
+    application: Option<String>,
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.fingerprint)
+    }
+}
+
+impl Key {
+    /// The key in a line like those of `.pub` files. What follows the key, often the name of a computer, is left
+    /// out.
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut words = text.split_ascii_whitespace();
+        let kind = words.next().unwrap_or_default();
+        if !KINDS.contains(&kind) {
+            bail!(unknown(kind));
+        }
+        let code = words.next().unwrap_or_default();
+        let key = PublicKey::from_openssh(&format!("{kind} {code}"));
+        let key = key.ok().and_then(|key| Self::new(key.key_data()));
+        let key = key.filter(|key| key.line.split(' ').nth(1) == Some(code));
+        key.with_context(|| format!("`{}` is not a whole public key", visible_line(text)))
+    }
+
+    fn new(data: &KeyData) -> Option<Self> {
+        let key = PublicKey::from(data.clone());
+        let application = match data {
+            KeyData::SkEd25519(key) => Some(key.application()),
+            KeyData::SkEcdsaSha2NistP256(key) => Some(key.application()),
+            _ => None,
+        };
+        let line = key.to_openssh().ok()?.trim_end().to_owned();
+        KINDS.contains(&line.split(' ').next()?).then(|| Self {
+            line,
+            fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+            application: application
+                .filter(|name| *name != APPLICATION)
+                .map(str::to_owned),
+        })
+    }
+
+    /// The key in a file, which may be the public or the private half.
+    pub fn read(file: &Path) -> Result<Self> {
+        let text = fs::read(file).with_context(|| format!("could not read {}", file.display()))?;
+        let text = String::from_utf8_lossy(&text);
+        let named = || format!("{} cannot sign here", file.display());
+        if !text.starts_with("-----BEGIN ") && !text.starts_with("PuTTY") {
+            return Self::parse(&text).with_context(named);
+        }
+        // The public half is not encrypted.
+        if let Ok(key) = PrivateKey::from_openssh(text.as_bytes()) {
+            let kind = key.algorithm().to_string();
+            return Self::new(key.public_key().key_data())
+                .with_context(|| unknown(&kind))
+                .with_context(named);
+        }
+        // Another format, as of a TPM, or a kind that is not known here.
+        let mut public = OsString::from(file);
+        public.push(".pub");
+        let text = fs::read_to_string(&public).with_context(|| {
+            let public = PathBuf::from(&public);
+            format!("could not read the public half in {}", public.display())
+        })?;
+        Self::parse(&text).with_context(named)
+    }
+
+    /// The key that `named` is or, when it is none, the one in the file it names.
+    pub fn named(named: &str) -> Result<Self> {
+        let named = named.trim();
+        if named.starts_with("SHA256:") {
+            bail!(
+                "a fingerprint does not say which key it is of. Name the `.pub` file, or paste what is in it"
+            );
+        }
+        let file = Path::new(named);
+        if named.contains(' ') && !file.exists() {
+            return Self::parse(named);
+        }
+        Self::read(file)
+    }
+
+    pub fn line(&self) -> &str {
+        &self.line
+    }
+
+    pub fn kind(&self) -> &str {
+        self.line.split(' ').next().unwrap_or_default()
+    }
+
+    /// The SHA-256 of the key, as OpenSSH writes it.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// A name in the key itself that says more than it has to. Everybody who has the key can read it.
+    pub fn application(&self) -> Option<&str> {
+        self.application.as_deref()
+    }
+
+    /// A key that nobody has, for tests about lists.
+    #[cfg(test)]
+    pub(crate) fn fake(name: &str) -> Self {
+        let mut bytes = [0; 32];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Self::new(&KeyData::Ed25519(ssh_key::public::Ed25519PublicKey(bytes))).unwrap()
+    }
+}
+
+/// What to say about a kind that is not in `KINDS`.
+fn unknown(kind: &str) -> String {
+    format!(
+        "countersign {} does not accept keys of the kind `{}`, only {}. If the kind is new, update \
+         countersign: when the newest version does not know it either, others could not verify what it signs. \
+         `ssh-keygen -t ed25519` makes a key that works, and `-t ed25519-sk` one on a security key",
+        env!("CARGO_PKG_VERSION"),
+        visible_line(kind),
+        KINDS.join(", ")
+    )
+}
+
+/// What a signature says about some bytes.
+pub enum Checked {
+    /// This key signed them.
+    Good(Key),
+    /// No key did, or for another purpose.
+    Wrong,
+    /// It is of this kind, which only a later version may be able to check.
+    Unknown(String),
+}
+
+/// Check the signature `sig`, as `ssh-keygen -Y sign` writes it for `namespace`.
+pub fn check(namespace: &str, bytes: &[u8], sig: &[u8]) -> Checked {
+    let Ok(Start { version, kind }) = Start::from_pem(sig) else {
+        return Checked::Wrong;
+    };
+    if version != SshSig::VERSION {
+        return Checked::Unknown(format!("a signature of format {version}"));
+    }
+    if !KINDS.contains(&kind.as_str()) {
+        return Checked::Unknown(format!("a key of the kind {kind}"));
+    }
+    let Ok(sig) = SshSig::from_pem(sig) else {
+        return Checked::Wrong;
+    };
+    let data = sig.public_key();
+    match PublicKey::from(data.clone()).verify(namespace, bytes, &sig) {
+        Ok(()) => Key::new(data).map_or(Checked::Wrong, Checked::Good),
+        Err(_) => Checked::Wrong,
+    }
+}
+
+/// The start of a signature, which has the same form for every kind of key.
+struct Start {
+    version: u32,
+    kind: String,
+}
+
+impl Start {
+    fn from_pem(sig: &[u8]) -> ssh_key::Result<Self> {
+        Self::decode_pem(sig)
+    }
+}
+
+impl PemLabel for Start {
+    const PEM_LABEL: &'static str = "SSH SIGNATURE";
+}
+
+impl Decode for Start {
+    type Error = ssh_key::Error;
+
+    fn decode(reader: &mut impl Reader) -> ssh_key::Result<Self> {
+        let mut magic = [0; 6];
+        reader.read(&mut magic)?;
+        if magic != *b"SSHSIG" {
+            return Err(ssh_key::Error::FormatEncoding);
+        }
+        let version = u32::decode(reader)?;
+        let kind = if version == SshSig::VERSION {
+            reader.read_prefixed(|key| -> ssh_key::Result<String> {
+                let kind = String::decode(key)?;
+                key.drain(key.remaining_len())?;
+                Ok(kind)
+            })?
+        } else {
+            String::new()
+        };
+        reader.drain(reader.remaining_len())?;
+        Ok(Self { version, kind })
+    }
+}
+
+/// Sign `file` with the key in the file `key`, beside it with `.sig` at the end, and return the key that did.
+///
+/// `ssh-keygen` may ask for a passphrase or a touch, so the terminal must be in its normal state.
+pub fn sign(key: &Path, namespace: &str, file: &Path) -> Result<Key> {
+    let status = Command::new("ssh-keygen")
+        .args(["-q", "-Y", "sign", "-n", namespace, "-f"])
+        .arg(key)
+        .arg(file)
+        .status()
+        .context("could not run ssh-keygen")?;
+    if !status.success() {
+        bail!("ssh-keygen did not sign with {}", key.display());
+    }
+    let mut sig = OsString::from(file);
+    sig.push(".sig");
+    match check(namespace, &fs::read(file)?, &fs::read(sig)?) {
+        Checked::Good(key) => Ok(key),
+        Checked::Unknown(what) => bail!(
+            "ssh-keygen signed with {what}, which countersign {} cannot verify. Update countersign. When the \
+             newest version cannot either, sign with another key",
+            env!("CARGO_PKG_VERSION")
+        ),
+        Checked::Wrong => bail!("ssh-keygen wrote a signature that does not verify"),
+    }
+}
+
+/// The key in the file `key`, after it signed something here that this countersign could verify.
+pub fn try_out(key: &Path) -> Result<Key> {
+    let known = Key::read(key)?;
+    let folder = tempfile::tempdir().context("could not make a temporary folder")?;
+    let file = folder.path().join("test");
+    let mut random = [0; 32];
+    getrandom::fill(&mut random).context("could not make something to sign")?;
+    fs::write(&file, random)?;
+    // For nothing else, so it can never count as a record.
+    let signer = sign(key, "countersign-test", &file)
+        .with_context(|| format!("{} cannot sign here, so nothing was written", key.display()))?;
+    if signer != known {
+        bail!(
+            "{} signs with {}, but its public half is {}",
+            key.display(),
+            signer.fingerprint,
+            known.fingerprint
+        );
+    }
+    Ok(known)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MESSAGE: &[u8] = include_bytes!("../tests/signatures/message");
+
+    /// OpenSSH made these, or agreed with them. None may ever stop being good, unless its kind is banned.
+    const GOOD: [(&str, &str, &[u8]); 4] = [
+        (
+            "ssh-ed25519",
+            "SHA256:VkxgkNgIBHMNYJ99OUpllX33VB2hEkJhO80nHSpKjPM",
+            include_bytes!("../tests/signatures/ed25519.sig"),
+        ),
+        (
+            "sk-ssh-ed25519@openssh.com",
+            "SHA256:svhOpUij17dhRiC/h4q5797ff107QzQlewK6VlBUMEI",
+            include_bytes!("../tests/signatures/sk-ed25519.sig"),
+        ),
+        (
+            "ecdsa-sha2-nistp256",
+            "SHA256:/tfuKAN/MwkQZFyU6vlIPmrcPj9U2dHtjEIId+zdXtE",
+            include_bytes!("../tests/signatures/ecdsa.sig"),
+        ),
+        (
+            "sk-ecdsa-sha2-nistp256@openssh.com",
+            "SHA256:IfcnHJv2TrasIHrkhhhYXA68GsVpZapVKI3gYjOaAJQ",
+            include_bytes!("../tests/signatures/sk-ecdsa.sig"),
+        ),
+    ];
+
+    #[test]
+    fn what_was_signed_once_is_good_forever() {
+        assert_eq!(GOOD.map(|(kind, ..)| kind), KINDS);
+        for (kind, fingerprint, sig) in GOOD {
+            let Checked::Good(key) = check("countersign", MESSAGE, sig) else {
+                panic!("{kind}");
+            };
+            assert_eq!((key.kind(), key.fingerprint()), (kind, fingerprint));
+            assert_eq!(
+                Key::parse(&format!("{} me@laptop\n", key.line())).unwrap(),
+                key
+            );
+            assert_eq!(key.application(), None);
+
+            let wrong = |namespace: &str, bytes: &[u8], sig: &[u8]| {
+                matches!(check(namespace, bytes, sig), Checked::Wrong)
+            };
+            assert!(wrong("file", MESSAGE, sig), "{kind}");
+            assert!(wrong("countersign", &MESSAGE[1..], sig), "{kind}");
+            assert!(
+                wrong("countersign", MESSAGE, &sig[..sig.len() / 2]),
+                "{kind}"
+            );
+            assert!(wrong("countersign", MESSAGE, b""), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_signature_of_another_kind_is_not_called_wrong() {
+        for (kind, sig) in [
+            (
+                "ssh-rsa",
+                &include_bytes!("../tests/signatures/rsa.sig")[..],
+            ),
+            (
+                "ssh-mldsa44-ed25519",
+                include_bytes!("../tests/signatures/mldsa44-ed25519.sig"),
+            ),
+        ] {
+            let Checked::Unknown(what) = check("countersign", MESSAGE, sig) else {
+                panic!("{kind}");
+            };
+            assert_eq!(what, format!("a key of the kind {kind}"));
+        }
+    }
+
+    /// The two numbers in such a signature come in different lengths.
+    #[test]
+    fn every_ecdsa_signature_of_this_openssh_is_good() {
+        let folder = tempfile::tempdir().unwrap();
+        let (key, file) = (folder.path().join("key"), folder.path().join("file"));
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ecdsa", "-b", "256", "-N", "", "-C", "", "-f"])
+            .arg(&key)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let known = try_out(&key).unwrap();
+        for round in 0..40 {
+            fs::write(&file, [round]).unwrap();
+            assert_eq!(sign(&key, "countersign", &file).unwrap(), known, "{round}");
+            fs::remove_file(folder.path().join("file.sig")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_name_that_somebody_gave_a_security_key_is_noticed() {
+        let data = ssh_key::public::Ed25519PublicKey([7; 32]);
+        let data = ssh_key::public::SkEd25519::new(data, "ssh:laptop".to_owned());
+        let key = Key::new(&KeyData::SkEd25519(data)).unwrap();
+        assert_eq!(key.application(), Some("ssh:laptop"));
+    }
+}

@@ -23,7 +23,7 @@ pub(super) struct Board {
 }
 
 const ADDING: &str = "\
-A name, a space, and a key: the path of its file, or its fingerprint.
+A name, a space, and a key: the path of its file, or all of its `.pub` line.
 Whoever is on the list already gets one more key.";
 
 const LIMITING: &str = "\
@@ -68,19 +68,20 @@ impl App {
             rows.push((name.to_owned(), None, line));
             let active = signer.keys.iter().map(|key| (key, false));
             for (key, retired) in active.chain(signer.retired.iter().map(|key| (key, true))) {
+                let (key, kind) = (key.fingerprint(), key.kind());
                 let line = if let Some(last) = signers.until(key) {
-                    let text = format!("   {key}  until {last}");
+                    let text = format!("   {key}  {kind}  until {last}");
                     if signers.is_over(key, today()) {
                         text.fg(RED)
                     } else {
                         text.into()
                     }
                 } else if retired {
-                    format!("   {key}  retired").fg(MUTED)
+                    format!("   {key}  {kind}  retired").fg(MUTED)
                 } else {
-                    format!("   {key}").into()
+                    format!("   {key}  {kind}").into()
                 };
-                rows.push((name.to_owned(), Some(key.clone()), line.into()));
+                rows.push((name.to_owned(), Some(key.to_owned()), line.into()));
             }
         }
         self.mode = Mode::Signers(Board {
@@ -193,8 +194,7 @@ fn answer(ask: &Ask, typed: &str) -> Result<Step> {
                 .context("type a name and a key")?;
             Ok(Step::Add {
                 name: name.to_owned(),
-                seen: Path::new(key.trim()).exists(),
-                key: record::key_named(key.trim())?,
+                key: Key::named(key)?,
                 only: None,
                 until: None,
             })

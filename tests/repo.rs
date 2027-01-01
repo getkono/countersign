@@ -9,6 +9,7 @@ use std::time::Duration;
 use countersign::audit::{self, Report, State};
 use countersign::config::{CONFIG, Config, LISTS, RECORDS, SIGNERS};
 use countersign::git::{Behind, Repo};
+use countersign::key::Key;
 use countersign::record::{self, Body, Kind, Pin};
 use countersign::tui::{App, Flow};
 use jiff::{SignedDuration, Timestamp};
@@ -105,11 +106,16 @@ impl Fixture {
 
     /// The lines about one signer who may sign everything.
     fn signer(&self, name: &str) -> String {
-        format!("[signer.{name}]\nkeys = ['{}']\n", self.fingerprint(name))
+        format!("[signer.{name}]\nkeys = ['{}']\n", self.public(name))
+    }
+
+    /// The key as the list has it.
+    fn public(&self, name: &str) -> String {
+        Key::read(&self.key(name)).unwrap().line().to_owned()
     }
 
     fn fingerprint(&self, name: &str) -> String {
-        record::fingerprint(&self.key(name)).unwrap().key
+        Key::read(&self.key(name)).unwrap().fingerprint().to_owned()
     }
 
     fn git(&self, args: &[&str]) {
@@ -1232,40 +1238,20 @@ fn real(program: &str) -> String {
 
 #[cfg(unix)]
 #[test]
-fn each_record_is_verified_once() {
+fn only_signing_needs_ssh_keygen() {
     let repo = Fixture::audited("sha256");
-    for _ in 0..5 {
-        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
-    }
     repo.write("a/one.rs", "fn one() { 1 }\n");
     repo.commit("edit");
-    let log = repo.dir.path().join("log");
-    let keygen = format!("echo run >> '{}'\n{}", log.display(), real("ssh-keygen"));
-    let path = programs(
-        &repo,
-        "counted",
-        &[("git", real("git")), ("ssh-keygen", keygen)],
-    );
-    for (command, code) in [("notice", 0), ("check", 1)] {
-        fs::write(&log, "").unwrap();
+    let path = programs(&repo, "lacking", &[("git", real("git"))]);
+    for (command, code) in [("check", 1), ("notice", 0), ("log", 0)] {
         let (exit, said) = repo.cli_with(&path, &[command]);
         assert_eq!(exit, code, "{said}");
-        assert!(said.contains("a/one.rs"), "{said}");
-        let runs = fs::read_to_string(&log).unwrap().lines().count();
-        assert_eq!(runs, 6, "{command}");
+        assert!(said.contains("a/one.rs"), "{command}: {said}");
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn without_ssh_keygen_nothing_is_known() {
-    let repo = Fixture::audited("sha256");
-    let path = programs(&repo, "lacking", &[("git", real("git"))]);
-    let (code, said) = repo.cli_with(&path, &["check"]);
+    let key = repo.key("alice");
+    let args = ["init", "--key", key.to_str().unwrap(), "--user", "alice"];
+    let (code, said) = repo.cli_with(&path, &args);
     assert_eq!(code, 2, "{said}");
-    assert!(said.contains("could not run ssh-keygen"), "{said}");
-    let (code, said) = repo.cli_with(&path, &["notice"]);
-    assert_eq!(code, 0, "{said}");
     assert!(said.contains("could not run ssh-keygen"), "{said}");
 }
 
@@ -1375,67 +1361,99 @@ fn the_tui_says_who_may_sign_instead_of_signing_for_nothing() {
     );
 }
 
-#[test]
-fn old_kinds_of_key_do_not_count() {
-    let repo = Fixture::new("sha256");
-    let args = ["-q", "-N", "", "-f", "carol", "-t", "rsa", "-b", "3072"];
-    run(repo.dir.path(), "ssh-keygen", &args);
-    // A certificate has the fingerprint of its key, but is a kind of its own.
-    let args = [
-        "-q",
-        "-s",
-        "carol",
-        "-I",
-        "carol",
-        "-n",
-        "carol",
-        "carol.pub",
-    ];
-    run(repo.dir.path(), "ssh-keygen", &args);
-    for file in ["carol", "carol-cert.pub"] {
-        let key = repo.key(file);
-        let (code, said) = repo.cli(&["init", "--key", key.to_str().unwrap(), "--user", "carol"]);
-        assert_eq!(code, 2, "{said}");
-        assert!(said.contains("not accepted"), "{said}");
+/// Make the key `carol`, or say that this OpenSSH cannot.
+fn make_carol(repo: &Fixture, args: &[&str]) -> bool {
+    let made = Command::new("ssh-keygen")
+        .current_dir(repo.dir.path())
+        .args(["-q", "-N", "", "-C", "carol@laptop", "-f", "carol"])
+        .args(args)
+        .output()
+        .unwrap();
+    if !made.status.success() {
+        eprintln!("skipped {args:?}: this ssh-keygen cannot make one");
     }
-    // Not as the first signature either, nor when the list has it.
-    repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("carol")));
-    repo.sign_all("carol");
-    assert_eq!(repo.waiting(), [CONFIG, SIGNERS, "a/one.rs", "a/two.rs"]);
-    repo.sign_all("alice");
-    repo.write("a/one.rs", "fn one() { 1 }\n");
-    repo.commit("edit");
-    repo.sign("carol", Kind::Audit, &["a/one.rs"]);
-    assert_eq!(repo.waiting(), ["a/one.rs"]);
-    let said = repo.cli(&["check"]).1;
+    made.status.success()
+}
+
+#[test]
+fn a_key_that_others_cannot_verify_cannot_be_registered() {
+    for (kind, args) in [
+        ("ssh-rsa", &["-t", "rsa", "-b", "3072"][..]),
+        ("ecdsa-sha2-nistp384", &["-t", "ecdsa", "-b", "384"]),
+        ("ssh-mldsa44-ed25519", &["-t", "mldsa44-ed25519"]),
+    ] {
+        let repo = Fixture::audited("sha256");
+        if !make_carol(&repo, args) {
+            continue;
+        }
+        let refused = format!("does not accept keys of the kind `{kind}`");
+        let line = fs::read_to_string(repo.key("carol.pub")).unwrap();
+        for file in ["carol", "carol.pub"] {
+            let key = repo.key(file);
+            let key = key.to_str().unwrap();
+            for args in [
+                &["init", "--key", key, "--user", "carol"][..],
+                &["signer", "add", "carol", key, "--yes"],
+                &["signer", "add", "carol", line.trim(), "--yes"],
+            ] {
+                let (code, said) = repo.cli(args);
+                assert_eq!(code, 2, "{said}");
+                assert!(said.contains(&refused), "{said}");
+            }
+        }
+        // Nor by hand.
+        let words: Vec<&str> = line.split(' ').take(2).collect();
+        let carol = format!("[signer.carol]\nkeys = ['{}']\n", words.join(" "));
+        let list = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
+        repo.write(SIGNERS, &(list.clone() + &carol));
+        check_shows(&repo, 2, &refused);
+
+        // A record that it signed is not called wrong, because a later version may know better.
+        repo.write(SIGNERS, &list);
+        let text = fs::read_to_string(first_record(&repo)).unwrap();
+        let path = repo.root().join(RECORDS).join("odd.toml");
+        repo.write_record("carol", &path, &text);
+        check_shows(
+            &repo,
+            2,
+            &format!("record odd is signed with a key of the kind {kind}"),
+        );
+    }
+}
+
+fn first_record(repo: &Fixture) -> PathBuf {
+    let is_toml = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "toml");
+    repo.records().into_iter().find(is_toml).unwrap()
+}
+
+#[test]
+fn a_certificate_is_no_key() {
+    let repo = Fixture::new("sha256");
+    let args = ["-q", "-s", "bob", "-I", "alice", "-n", "alice", "alice.pub"];
+    run(repo.dir.path(), "ssh-keygen", &args);
+    let key = repo.key("alice-cert.pub");
+    let (code, said) = repo.cli(&["init", "--key", key.to_str().unwrap(), "--user", "alice"]);
+    assert_eq!(code, 2, "{said}");
     assert!(
-        said.contains("signed with RSA, which is not accepted"),
+        said.contains("of the kind `ssh-ed25519-cert-v01@openssh.com`"),
         "{said}"
     );
 }
 
 #[test]
-fn other_kinds_of_key_count() {
-    for kind in ["ecdsa", "mldsa44-ed25519"] {
-        let repo = Fixture::new("sha256");
-        let made = Command::new("ssh-keygen")
-            .current_dir(repo.dir.path())
-            .args(["-q", "-N", "", "-f", "carol", "-t", kind])
-            .output()
-            .unwrap();
-        // OpenSSH before 10.6 has no post-quantum keys.
-        if !made.status.success() && kind != "ecdsa" {
-            eprintln!("skipped {kind}: this ssh-keygen does not know it");
-            continue;
-        }
-        assert!(made.status.success(), "{made:?}");
-        repo.write(SIGNERS, &repo.signer("carol"));
-        repo.sign_all("carol");
-        assert!(repo.waiting().is_empty(), "{kind}: {:?}", repo.waiting());
-        repo.commit("audit");
-        let (code, said) = repo.cli(&["check"]);
-        assert_eq!(code, 0, "{kind}: {said}");
-    }
+fn a_key_of_a_tpm_counts() {
+    let repo = Fixture::new("sha256");
+    assert!(make_carol(&repo, &["-t", "ecdsa", "-b", "256"]));
+    fs::remove_file(repo.root().join(SIGNERS)).unwrap();
+    let key = repo.key("carol");
+    let args = ["init", "--key", key.to_str().unwrap(), "--user", "carol"];
+    let (code, said) = repo.cli(&args);
+    assert_eq!(code, 0, "{said}");
+    let list = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
+    assert!(list.contains("ecdsa-sha2-nistp256 AAAA"), "{list}");
+    assert!(!list.contains("laptop"), "{list}");
+    repo.sign_all("carol");
+    assert!(repo.waiting().is_empty(), "{:?}", repo.waiting());
 }
 
 /// Bob audited `a/one.rs` with a key that alice retired later.
@@ -1575,13 +1593,27 @@ fn squashing_two_changes_of_the_signers_changes_nothing() {
 fn a_key_that_may_not_work_is_pointed_out() {
     let repo = Fixture::audited("sha256");
     let (alice, bob) = (repo.fingerprint("alice"), repo.fingerprint("bob"));
-    for key in ["SHA256:oops", &bob[..bob.len() - 1], &format!("{bob}=")] {
+    let (code, said) = repo.cli(&["signer", "add", "bob", &bob, "--yes"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(
+        said.contains("a fingerprint does not say which key"),
+        "{said}"
+    );
+    let bob = repo.public("bob");
+    for key in [&bob[..bob.len() - 1], &format!("{bob}=")] {
         let (code, said) = repo.cli(&["signer", "add", "bob", key, "--yes"]);
         assert_eq!(code, 2, "{said}");
-        assert!(said.contains("is not a whole fingerprint"), "{said}");
+        assert!(said.contains("is not a whole public key"), "{said}");
     }
-    let (_, said) = repo.cli(&["signer", "add", "bob", &bob, "--yes"]);
-    assert!(said.contains("Only its fingerprint was given"), "{said}");
+    let (code, said) = repo.cli(&[
+        "signer",
+        "add",
+        "bob",
+        &format!("{bob} bob@laptop"),
+        "--yes",
+    ]);
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains("laptop"), "{said}");
     let warns = |said: &str| said.contains("No key that could still change this list ever signed");
     assert!(!warns(&said), "{said}");
 
@@ -2488,8 +2520,9 @@ fn an_error_spells_out_what_it_quotes() {
     check_shows(&repo, 2, &error);
 
     let repo = Fixture::new("sha256");
-    repo.write(SIGNERS, &format!("[signer.a]\nkeys = [{hidden}]\n"));
-    check_shows(&repo, 2, &format!("found `{SHOWN}`"));
+    let key = r#""x\u001b[2K\u202e AAAA""#;
+    repo.write(SIGNERS, &format!("[signer.a]\nkeys = [{key}]\n"));
+    check_shows(&repo, 2, "of the kind `x⟨U+001B⟩[2K⟨U+202E⟩`");
 }
 
 #[test]
@@ -2511,10 +2544,7 @@ fn init_lists_the_key_and_keeps_an_existing_config() {
     let (code, said) = repo.cli(&["init", "--key", key.to_str().unwrap(), "--user", "bob"]);
     assert_eq!(code, 0, "{said}");
     let signers = fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
-    let list = format!(
-        "[signer.\"bob\"]\nkeys = [\"{}\"]\n",
-        repo.fingerprint("bob")
-    );
+    let list = format!("[signer.\"bob\"]\nkeys = [\"{}\"]\n", repo.public("bob"));
     assert!(signers.ends_with(&list), "{signers}");
     assert_eq!(fs::read_to_string(repo.root().join(CONFIG)).unwrap(), FILES);
 }
@@ -4283,7 +4313,10 @@ fn the_list_of_signers_is_changed_from_the_command_line() {
     let before = list_of(&repo);
     let (code, said) = repo.cli(&["signer"]);
     assert_eq!(code, 0, "{said}");
-    assert!(said.ends_with(&format!("bob: two\n  {bob}\n")), "{said}");
+    assert!(
+        said.ends_with(&format!("bob: two\n  {bob}  ssh-ed25519\n")),
+        "{said}"
+    );
 
     // Without a yes nothing is written.
     let limit = ["limit", "bob", "--everything"];
@@ -4403,7 +4436,7 @@ fn the_tui_changes_who_may_sign() {
     let mut app = configured(&repo, app);
     assert!(screen(&mut app).contains("● 1 to review"));
 
-    let alice = format!("Sadave {}\n", repo.fingerprint("alice"));
+    let alice = format!("Sadave {}\n", repo.public("alice"));
     press(&mut app, &alice);
     let said = screen_at(&mut app, 200);
     assert!(said.contains("is on the list twice"), "{said}");

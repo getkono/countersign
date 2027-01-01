@@ -10,10 +10,11 @@ use countersign::config::{
 };
 use countersign::git::Repo;
 use countersign::history::History;
+use countersign::key::{self, Key};
 use countersign::preview::{Side, difference, visible_line, visible_path};
 use countersign::record::Kind;
 use countersign::signers::{self, Signers, Step};
-use countersign::{notes, record, tui, version};
+use countersign::{notes, tui, version};
 use jiff::civil::Date;
 
 /// Signed human audits of source files. With no command, opens the review.
@@ -113,7 +114,7 @@ enum SignerCommand {
     /// Give somebody a key, and put them on the list when they are not
     Add {
         name: String,
-        /// A key file, public or private half, or the fingerprint of one
+        /// A key file, public or private half, or what is in a `.pub` file
         key: String,
         /// The areas somebody new may sign for, instead of everything
         #[arg(long, value_delimiter = ',')]
@@ -375,13 +376,14 @@ fn list_signers(repo: &Repo) -> Result<()> {
         let only = only.map_or("everything".to_owned(), |only| visible_line(&only));
         println!("{}: {only}", visible_line(name));
         for key in &signer.keys {
+            let (key, kind) = (key.fingerprint(), key.kind());
             match signers.until(key) {
-                Some(last) => println!("  {key}  until {last}"),
-                None => println!("  {key}"),
+                Some(last) => println!("  {key}  {kind}  until {last}"),
+                None => println!("  {key}  {kind}"),
             }
         }
         for key in &signer.retired {
-            println!("  {key}  retired");
+            println!("  {}  {}  retired", key.fingerprint(), key.kind());
         }
     }
     Ok(())
@@ -396,13 +398,12 @@ fn change_signers(repo: &Repo, step: SignerCommand) -> Result<bool> {
             until,
             yes,
         } => {
-            let (seen, key) = (Path::new(&key).exists(), record::key_named(&key)?);
+            let key = Key::named(&key)?;
             let step = Step::Add {
                 name,
                 key,
                 only,
                 until,
-                seen,
             };
             (step, yes)
         }
@@ -599,7 +600,7 @@ fn notice(repo: &Repo) -> Result<()> {
 }
 
 fn init(repo: &Repo, key: &Path, user: &str, until: Option<Date>) -> Result<()> {
-    let fingerprint = record::signing_key(key)?;
+    let signer = key::try_out(key)?;
     let write = |path: &str, text: &str| -> Result<()> {
         let file = repo.root.join(path);
         if file.exists() {
@@ -612,7 +613,7 @@ fn init(repo: &Repo, key: &Path, user: &str, until: Option<Date>) -> Result<()> 
         Ok(())
     };
     write(CONFIG, &starter(&repo.files()?))?;
-    write(SIGNERS, &Signers::starter(user, &fingerprint, until)?)?;
+    write(SIGNERS, &Signers::starter(user, &signer, until)?)?;
     let key = std::path::absolute(key)?;
     let key = key.to_str().context("the key's path is not UTF-8")?;
     repo.run(&["config", "countersign.key", key])?;

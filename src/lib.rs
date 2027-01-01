@@ -6,6 +6,7 @@ pub mod config;
 pub mod git;
 pub mod history;
 pub mod index;
+pub mod key;
 pub mod list;
 pub mod notes;
 pub mod parallel;

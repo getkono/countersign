@@ -1,18 +1,15 @@
 //! Signed records: one TOML file per review, with an SSH signature beside it.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{LISTS, RECORDS, SIGNERS, from_toml};
 use crate::git::{Entry, Repo, SUBMODULE, sha256};
+use crate::key::{self, Checked};
 use crate::parallel;
 use crate::preview::{visible_line, visible_path};
 
@@ -152,25 +149,11 @@ impl Body {
 #[derive(Clone, Debug)]
 pub struct Record {
     pub id: String,
+    /// The fingerprint of the key that signed it.
     pub key: String,
-    /// The kind of the key, as OpenSSH names it.
-    pub algorithm: String,
     /// The SHA-256 of what was signed.
     pub digest: String,
     pub body: Body,
-}
-
-/// Whether keys of this kind are too old to count. Any other kind that `ssh-keygen` verifies does, so a new one
-/// needs no change here. A certificate is named after the key in it, like `RSA-CERT`.
-fn is_old(algorithm: &str) -> bool {
-    matches!(algorithm.split('-').next(), Some("RSA" | "DSA"))
-}
-
-impl Record {
-    /// Whether its key is of a kind that counts here.
-    pub fn is_strong(&self) -> bool {
-        !is_old(&self.algorithm)
-    }
 }
 
 /// Every validly signed record, oldest first, and a line for each one that cannot be read or believed.
@@ -187,7 +170,7 @@ pub fn load(repo: &Repo) -> Result<(Vec<Record>, Vec<String>)> {
             paths.push(path);
         }
     }
-    // Checking a signature runs a program, which is nearly all of the time this takes.
+    // Checking signatures is nearly all of the time this takes.
     for read in parallel::map(&paths, || (), |(), path| read(path))? {
         match read {
             Ok(record) => records.push(record),
@@ -208,25 +191,41 @@ pub(crate) fn order(record: &Record) -> (jiff::Timestamp, bool, String) {
 /// The record at `path`, or a line that says why it cannot be read or believed.
 fn read(path: &Path) -> Result<std::result::Result<Record, String>> {
     let id = path.file_stem().unwrap_or_default().to_string_lossy();
-    judge(&id, &fs::read(path)?, &path.with_extension("toml.sig"))
+    let sig = path.with_extension("toml.sig");
+    let sig = match fs::read(&sig) {
+        Ok(sig) => Some(sig),
+        Err(_) if !sig.is_file() => None,
+        Err(err) => return Err(err).with_context(|| format!("could not read {}", sig.display())),
+    };
+    judge(&id, &fs::read(path)?, sig.as_deref())
 }
 
-/// The record `id` with the content `bytes` and the signature in the file `sig`, or a line that says why
-/// it cannot be read or believed.
+/// The record `id` with the content `bytes` and the signature `sig`, or a line that says why it cannot be read
+/// or believed.
+///
+/// An error when that is unknown, because a later version may know more.
 pub(crate) fn judge(
     id: &str,
     bytes: &[u8],
-    sig: &Path,
+    sig: Option<&[u8]>,
 ) -> Result<std::result::Result<Record, String>> {
     let shown = visible_path(id);
-    let Some(Key { algorithm, key }) = verify(bytes, sig)? else {
-        return Ok(Err(format!("record {shown}: missing or invalid signature")));
+    let key = match sig.map(|sig| key::check(NAMESPACE, bytes, sig)) {
+        Some(Checked::Good(key)) => key.fingerprint().to_owned(),
+        Some(Checked::Unknown(kind)) => bail!(
+            "record {shown} is signed with {}, which countersign {} cannot verify. A newer version may. If \
+             there is none, nobody can, so delete the record",
+            visible_line(&kind),
+            env!("CARGO_PKG_VERSION")
+        ),
+        Some(Checked::Wrong) | None => {
+            return Ok(Err(format!("record {shown}: missing or invalid signature")));
+        }
     };
     match parse(bytes) {
         Ok(Parsed::Body(body)) => Ok(Ok(Record {
             id: id.to_owned(),
             key,
-            algorithm,
             digest: sha256(bytes),
             body,
         })),
@@ -294,22 +293,12 @@ pub fn sign(
     let kept = keep_list(repo, body)?;
     fs::write(&path, &text)?;
 
-    let signed = Command::new("ssh-keygen")
-        .args(["-q", "-Y", "sign", "-n", NAMESPACE, "-f"])
-        .arg(key)
-        .arg(&path)
-        .status()
-        .context("could not run ssh-keygen")
-        .and_then(|status| {
-            if !status.success() {
-                bail!("ssh-keygen did not sign the record");
-            }
-            match verify(text.as_bytes(), &sig)? {
-                Some(Key { key, .. }) if allowed(&key) => Ok(()),
-                Some(Key { key, .. }) => bail!("{key} may not sign this, by {SIGNERS}"),
-                None => bail!("ssh-keygen wrote a signature that does not verify"),
-            }
-        });
+    let signed = key::sign(key, NAMESPACE, &path).and_then(|signer| {
+        if !allowed(signer.fingerprint()) {
+            bail!("{} may not sign this, by {SIGNERS}", signer.fingerprint());
+        }
+        Ok(())
+    });
     if let Err(err) = signed {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&sig);
@@ -342,132 +331,6 @@ fn keep_list(repo: &Repo, body: &Body) -> Result<Option<PathBuf>> {
     fs::create_dir_all(repo.root.join(LISTS))?;
     fs::write(&path, bytes)?;
     Ok(Some(path))
-}
-
-/// A public key, by its fingerprint.
-#[derive(Clone)]
-pub struct Key {
-    /// As OpenSSH names it, like `ED25519`.
-    pub algorithm: String,
-    pub key: String,
-}
-
-/// The key that signed `bytes`, or `None` when the signature is missing or wrong.
-fn verify(bytes: &[u8], sig: &Path) -> Result<Option<Key>> {
-    /// Good signatures by the SHA-256 of what was signed and of the signature. The review reads the same
-    /// records over and over.
-    static GOOD: Mutex<BTreeMap<[String; 2], Key>> = Mutex::new(BTreeMap::new());
-    let good = || GOOD.lock().unwrap_or_else(PoisonError::into_inner);
-
-    if !sig.is_file() {
-        return Ok(None);
-    }
-    let read = || fs::read(sig).with_context(|| format!("could not read {}", sig.display()));
-    let checked = [sha256(bytes), sha256(&read()?)];
-    if let Some(key) = good().get(&checked) {
-        return Ok(Some(key.clone()));
-    }
-    let found = run_verify(bytes, sig)?;
-    // ssh-keygen reads the file itself, so it may have seen another one.
-    if let Some(key) = &found
-        && sha256(&read()?) == checked[1]
-    {
-        good().insert(checked, key.clone());
-    }
-    Ok(found)
-}
-
-fn run_verify(bytes: &[u8], sig: &Path) -> Result<Option<Key>> {
-    let mut child = Command::new("ssh-keygen")
-        .args(["-Y", "check-novalidate", "-n", NAMESPACE, "-s"])
-        .arg(sig)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("could not run ssh-keygen")?;
-    // A malformed signature makes ssh-keygen exit before it reads the message.
-    let _ = child.stdin.take().context("no stdin")?.write_all(bytes);
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let said = String::from_utf8_lossy(&out.stdout);
-    // Good "countersign" signature with ED25519 key SHA256:…
-    let mut words = said.trim().rsplit(' ');
-    let (key, is_key, algorithm) = (words.next(), words.next(), words.next());
-    let found = key.zip(algorithm).filter(|(key, _)| {
-        said.starts_with("Good ") && is_key == Some("key") && key.starts_with("SHA256:")
-    });
-    let (key, algorithm) =
-        found.with_context(|| format!("unexpected ssh-keygen output: {}", said.trim()))?;
-    Ok(Some(Key {
-        algorithm: algorithm.to_owned(),
-        key: key.to_owned(),
-    }))
-}
-
-/// The fingerprint of a key file, public or private, which must be of a kind that counts here.
-pub fn signing_key(file: &Path) -> Result<String> {
-    let Key { algorithm, key } = fingerprint(file)?;
-    if is_old(&algorithm) {
-        bail!(
-            "{} is of the kind {algorithm}, which is not accepted. Make another with `ssh-keygen -t ed25519`, \
-             or `-t ed25519-sk` on a security key",
-            file.display()
-        );
-    }
-    Ok(key)
-}
-
-/// Whether `text` is a whole fingerprint, as OpenSSH writes the SHA-256 of a key.
-pub(crate) fn is_fingerprint(text: &str) -> bool {
-    let Some(code) = text.strip_prefix("SHA256:") else {
-        return false;
-    };
-    let is_digit = |c: u8| c.is_ascii_alphanumeric() || c == b'+' || c == b'/';
-    // Of the last digit only four bits belong to the 256.
-    code.len() == 43
-        && code.bytes().all(is_digit)
-        && code.ends_with(|c| "AEIMQUYcgkosw048".contains(c))
-}
-
-/// The fingerprint that `named` is, or that of the key file it names.
-pub fn key_named(named: &str) -> Result<String> {
-    if named.starts_with("SHA256:") {
-        if !is_fingerprint(named) {
-            bail!(
-                "`{}` is not a whole fingerprint. Name the key file, or take it from `ssh-keygen -lf KEY`",
-                visible_line(named)
-            );
-        }
-        return Ok(named.to_owned());
-    }
-    signing_key(Path::new(named))
-}
-
-/// The fingerprint of a key file, public or private.
-pub fn fingerprint(key: &Path) -> Result<Key> {
-    let out = Command::new("ssh-keygen")
-        .args(["-l", "-E", "sha256", "-f"])
-        .arg(key)
-        .output()
-        .context("could not run ssh-keygen")?;
-    let said = String::from_utf8_lossy(&out.stdout);
-    // 256 SHA256:… a comment (ED25519)
-    let algorithm = said.trim().rsplit(' ').next();
-    let algorithm = algorithm.and_then(|word| word.strip_prefix('(')?.strip_suffix(')'));
-    match said.split(' ').nth(1).zip(algorithm) {
-        Some((key, algorithm)) if out.status.success() && key.starts_with("SHA256:") => Ok(Key {
-            algorithm: algorithm.to_owned(),
-            key: key.to_owned(),
-        }),
-        _ => bail!(
-            "{} is not an SSH key: {}",
-            key.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-    }
 }
 
 /// FNV-1a. Only keeps two file names apart; the signature is what protects a record.

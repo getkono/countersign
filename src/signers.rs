@@ -11,11 +11,12 @@ use toml_edit::{Array, InlineTable, Item, Table, TableLike};
 use crate::audit;
 use crate::config::{CONFIG, Change, Config, Edit, Row, SIGNERS, Written, from_toml, quoted};
 use crate::git::Repo;
+use crate::key::Key;
 use crate::preview::visible_line;
 use crate::record::{self, Frozen, Record};
 
 /// The format of the list read and written here. Every list that was ever signed is read again, so a format
-/// that is out must stay readable.
+/// that is out must stay readable. A new kind of key needs the next one, as `key::KINDS` says.
 const VERSION: i64 = 1;
 
 /// How many days ahead `check` says that the last day of a key is near.
@@ -38,23 +39,81 @@ struct Raw {
     _version: i64,
     repository: String,
     #[serde(default)]
-    signer: BTreeMap<String, Signer>,
+    signer: BTreeMap<String, RawSigner>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSigner {
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    retired: Vec<String>,
+    only: Option<Vec<String>>,
+    #[serde(default)]
+    until: BTreeMap<String, Datetime>,
 }
 
 /// One person, by the name of their table.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signer {
-    #[serde(default)]
-    pub keys: Vec<String>,
+    pub keys: Vec<Key>,
     /// Keys that sign nothing new.
-    #[serde(default)]
-    pub retired: Vec<String>,
+    pub retired: Vec<Key>,
     /// The areas they may sign for, instead of everything.
     pub only: Option<Vec<String>>,
-    /// The last day of a key in `keys`, in UTC, for each that has one.
-    #[serde(default)]
-    pub until: BTreeMap<String, Datetime>,
+    /// The last day of a key in `keys`, in UTC, for each that has one. By fingerprint.
+    pub until: BTreeMap<String, Date>,
+}
+
+impl RawSigner {
+    fn read(self) -> Result<Signer> {
+        let keys = |lines: &[String]| -> Result<Vec<Key>> {
+            lines.iter().map(|line| written_key(line)).collect()
+        };
+        let (keys, retired) = (keys(&self.keys)?, keys(&self.retired)?);
+        let mut until = BTreeMap::new();
+        for (line, last) in &self.until {
+            let Some(key) = keys.iter().find(|key| key.line() == line) else {
+                let line = visible_line(line);
+                bail!("`until` is about {line}, which is not in `keys` there");
+            };
+            let day = last
+                .date
+                .filter(|_| last.time.is_none() && last.offset.is_none());
+            let day = day.and_then(|_| last.to_string().parse().ok());
+            let day = day.with_context(|| {
+                format!("`until`: expected a day like 2027-03-31, found {last}")
+            })?;
+            until.insert(key.fingerprint().to_owned(), day);
+        }
+        Ok(Signer {
+            keys,
+            retired,
+            only: self.only,
+            until,
+        })
+    }
+}
+
+/// A key exactly as the list has to have it.
+fn written_key(line: &str) -> Result<Key> {
+    if line.starts_with("SHA256:") {
+        bail!(
+            "{} is a fingerprint. Put the whole public key there, which is the first two words in its \
+             `.pub` file",
+            visible_line(line)
+        );
+    }
+    let key = Key::parse(line)?;
+    if key.line() != line {
+        bail!(
+            "leave out what follows the key {}. It is often the name of a computer, and everybody can read \
+             this file",
+            key.fingerprint()
+        );
+    }
+    Ok(key)
 }
 
 /// Everybody on the list.
@@ -75,7 +134,8 @@ impl Signers {
     }
 
     /// The list `init` writes.
-    pub fn starter(user: &str, key: &str, until: Option<Date>) -> Result<String> {
+    pub fn starter(user: &str, key: &Key, until: Option<Date>) -> Result<String> {
+        let key = key.line();
         let mut random = [0; 16];
         getrandom::fill(&mut random).context("could not make an ID for this repository")?;
         let until = until.map_or(String::new(), |last| {
@@ -85,10 +145,10 @@ impl Signers {
         Ok(format!(
             "\
 # Who may sign. A change here counts once somebody without `only` who was on the list signed it.
-#   keys     fingerprints, from `ssh-keygen -lf KEY`
+#   keys     public keys, without the comment that follows them in a `.pub` file
 #   retired  keys that sign nothing new; what they signed before still counts
 #   only     areas from config.toml they may sign for, instead of everything
-#   until    the last day of a key, in UTC, like {{ \"SHA256:…\" = 2027-03-31 }}
+#   until    the last day of a key, in UTC, like {{ \"ssh-ed25519 AAAA…\" = 2027-03-31 }}
 version = {VERSION}
 # Every record names this, so that none counts in another repository. It never changes.
 repository = \"{id}\"
@@ -119,14 +179,12 @@ keys = [\"{key}\"]
                 "`repository` is not an ID of 32 digits from 0 to f, as `countersign init` makes it"
             );
         }
-        for (name, signer) in &raw.signer {
-            let mut keys = signer.keys.iter().chain(&signer.retired);
-            if let Some(key) = keys.find(|key| !record::is_fingerprint(key)) {
-                let (name, key) = (visible_line(name), visible_line(key));
-                bail!("`{name}`: expected a key like `SHA256:<fingerprint>`, found `{key}`");
-            }
-        }
-        Self::new(raw.repository, raw.signer)
+        let people = raw.signer.into_iter().map(|(name, signer)| {
+            let signer = signer.read();
+            let signer = signer.with_context(|| format!("signer `{}`", visible_line(&name)))?;
+            Ok((name, signer))
+        });
+        Self::new(raw.repository, people.collect::<Result<_>>()?)
     }
 
     pub(crate) fn new(repository: String, people: BTreeMap<String, Signer>) -> Result<Self> {
@@ -143,26 +201,12 @@ keys = [\"{key}\"]
             }
             let active = signer.keys.iter().map(|key| (key, false));
             for (key, retired) in active.chain(signer.retired.iter().map(|key| (key, true))) {
-                if keys.insert(key.clone(), (name.clone(), retired)).is_some() {
-                    bail!("the key {} is on the list twice", visible_line(key));
+                let whose = (name.clone(), retired);
+                if keys.insert(key.fingerprint().to_owned(), whose).is_some() {
+                    bail!("the key {} is on the list twice", key.fingerprint());
                 }
             }
-            for (key, last) in &signer.until {
-                let key_shown = visible_line(key);
-                if !signer.keys.contains(key) {
-                    bail!(
-                        "`until` of `{shown}` is about {key_shown}, which is not in `keys` there"
-                    );
-                }
-                let day = last
-                    .date
-                    .filter(|_| last.time.is_none() && last.offset.is_none());
-                let day = day.and_then(|_| last.to_string().parse().ok());
-                let day = day.with_context(|| {
-                    format!("`until` of `{shown}`: expected a day like 2027-03-31, found {last}")
-                })?;
-                until.insert(key.clone(), day);
-            }
+            until.extend(signer.until.clone());
         }
         let new = Self {
             repository,
@@ -322,10 +366,6 @@ impl Roll {
     /// Why `record` can approve nothing, if so.
     pub fn refusal(&self, record: &Record) -> Option<String> {
         let key = &record.key;
-        if !record.is_strong() {
-            let algorithm = visible_line(&record.algorithm);
-            return Some(format!("signed with {algorithm}, which is not accepted"));
-        }
         if record.body.repository.is_none() {
             return Some("made by 0.1.0-rc.4 or older, which names no repository".to_owned());
         }
@@ -374,12 +414,10 @@ pub enum Step {
     /// Give this person a key, and put them on the list when they are not.
     Add {
         name: String,
-        key: String,
+        key: Key,
         /// Only for somebody new.
         only: Option<Vec<String>>,
         until: Option<Date>,
-        /// Whether its key file was there, so that its kind is known to be accepted.
-        seen: bool,
     },
     /// Give this key, or the one key of this person, a last day, or none.
     Until { who: String, last: Option<Date> },
@@ -434,7 +472,6 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
             key,
             only,
             until,
-            seen,
         } => {
             match before.people.get(name) {
                 Some(_) if only.is_some() => bail!(
@@ -449,20 +486,22 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
                     set_only(&mut edit, name, only.as_deref())?;
                 }
             }
-            list(&mut edit, name, "keys")?.push(key.as_str());
+            list(&mut edit, name, "keys")?.push(key.line());
             if until.is_some() {
                 set_until(&mut edit, name, key, *until)?;
             }
             let signer = before.people.get(name);
             let only = signer.map_or(only, |signer| &signer.only);
-            if !seen {
-                let text = "Only its fingerprint was given, which does not tell the kind of key. It must not \
-                            be RSA or DSA.";
-                after.push((Row::Heading, text.to_owned()));
+            if let Some(application) = key.application() {
+                let text = "This key has the name `{}` in it, which everybody can read in the list and in \
+                            what it signs. It can only be changed by making another key.";
+                let text = text.replace("{}", &visible_line(application));
+                after.push((Row::Heading, text));
             }
             let last = until.map_or(String::new(), |last| format!(" until {last}"));
             format!(
-                "Let {key} of {} sign for {}{last}.",
+                "Let {} of {} sign for {}{last}.",
+                key.fingerprint(),
                 shown(name),
                 limit(only)
             )
@@ -470,6 +509,7 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
         Step::Until { who, last } => {
             let (name, key) = before.one_key(who)?;
             set_until(&mut edit, &name, &key, *last)?;
+            let key = key.fingerprint();
             match last {
                 Some(last) => format!("Let {key} of {} sign until {last}.", shown(&name)),
                 None => format!("Let {key} of {} sign without a last day.", shown(&name)),
@@ -487,8 +527,9 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
         Step::Retire(who) => {
             let (name, key) = before.one_key(who)?;
             take(&mut edit, &name, "keys", &key)?;
-            list(&mut edit, &name, "retired")?.push(key.as_str());
-            let text = match count(&key) {
+            list(&mut edit, &name, "retired")?.push(key.line());
+            let key = key.fingerprint();
+            let text = match count(key) {
                 0 => "It signed no record so far.".to_owned(),
                 1 => "It signed 1 record, which counts on once the list is signed.".to_owned(),
                 many => {
@@ -503,13 +544,13 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
                 Some(signer) => [&signer.keys[..], &signer.retired].concat(),
                 None => vec![before.owner(who)?.1],
             };
-            let lost: usize = keys.iter().map(|key| count(key)).sum();
+            let lost: usize = keys.iter().map(|key| count(key.fingerprint())).sum();
             let name = match before.people.get(who) {
                 Some(_) => who.clone(),
                 None => before.owner(who)?.0,
             };
             for key in &keys {
-                let retired = before.is_retired(key);
+                let retired = before.is_retired(key.fingerprint());
                 let field = if retired { "retired" } else { "keys" };
                 take(&mut edit, &name, field, key)?;
             }
@@ -534,7 +575,8 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
             if whole {
                 format!("Take {} off the list.", shown(&name))
             } else {
-                format!("Take {} of {} off the list.", keys[0], shown(&name))
+                let key = keys[0].fingerprint();
+                format!("Take {key} of {} off the list.", shown(&name))
             }
         }
     };
@@ -544,11 +586,8 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
         let area = visible_line(area);
         bail!("{CONFIG} has no area `{area}`. Put it under `[areas]` first");
     }
-    // A key that signed something is there and of a kind that counts. Of others nobody knows.
-    let proven = |list: &Signers| {
-        let mut ours = ours().filter(|record| record.is_strong());
-        ours.any(|record| list.governs(&record.key))
-    };
+    // A key that signed something is there and works. Of others nobody knows.
+    let proven = |list: &Signers| ours().any(|record| list.governs(&record.key));
     if proven(&before) && !proven(&list) {
         let text = "No key that could still change this list ever signed here. Sign something with one of them \
                     first: if none of them works, nobody can change the list again.";
@@ -564,20 +603,24 @@ impl Signers {
         signer.with_context(|| format!("{} is not on the list", visible_line(name)))
     }
 
-    fn owner(&self, key: &str) -> Result<(String, String)> {
-        let found = self.keys.get(key);
-        let (name, _) =
-            found.with_context(|| format!("{} is not on the list", visible_line(key)))?;
-        Ok((name.clone(), key.to_owned()))
+    /// Whose the key `named` is, by its fingerprint or as the list has it.
+    fn owner(&self, named: &str) -> Result<(String, Key)> {
+        let found = self.people.iter().find_map(|(name, signer)| {
+            let mut keys = signer.keys.iter().chain(&signer.retired);
+            let key = keys.find(|key| key.fingerprint() == named || key.line() == named)?;
+            Some((name.clone(), key.clone()))
+        });
+        found.with_context(|| format!("{} is not on the list", visible_line(named)))
     }
 
     /// The name and the key that `who` stands for, when that is one key in use.
-    fn one_key(&self, who: &str) -> Result<(String, String)> {
-        if self.is_retired(who) {
-            bail!("{who} is retired already");
-        }
+    fn one_key(&self, who: &str) -> Result<(String, Key)> {
         let Some(signer) = self.people.get(who) else {
-            return self.owner(who);
+            let (name, key) = self.owner(who)?;
+            if self.is_retired(key.fingerprint()) {
+                bail!("{} is retired already", key.fingerprint());
+            }
+            return Ok((name, key));
         };
         match &signer.keys[..] {
             [key] => Ok((who.to_owned(), key.clone())),
@@ -585,7 +628,10 @@ impl Signers {
             keys => bail!(
                 "{} has more than one key in use. Name one: {}",
                 visible_line(who),
-                keys.join(", ")
+                keys.iter()
+                    .map(Key::fingerprint)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         }
     }
@@ -612,9 +658,11 @@ fn list<'a>(edit: &'a mut Edit, name: &str, field: &str) -> Result<&'a mut Array
     item.as_array_mut().context("the keys are not a list")
 }
 
-fn take(edit: &mut Edit, name: &str, field: &str, key: &str) -> Result<()> {
+fn take(edit: &mut Edit, name: &str, field: &str, key: &Key) -> Result<()> {
     let array = list(edit, name, field)?;
-    let at = array.iter().position(|value| value.as_str() == Some(key));
+    let at = array
+        .iter()
+        .position(|value| value.as_str() == Some(key.line()));
     let at = at.context("the key is not where it was")?;
     if array.to_string().contains('#') {
         bail!(
@@ -632,12 +680,12 @@ fn take(edit: &mut Edit, name: &str, field: &str, key: &str) -> Result<()> {
     set_until(edit, name, key, None)
 }
 
-fn set_until(edit: &mut Edit, name: &str, key: &str, last: Option<Date>) -> Result<()> {
+fn set_until(edit: &mut Edit, name: &str, key: &Key, last: Option<Date>) -> Result<()> {
     let table = person(edit, name)?;
     let Some(last) = last else {
         let days = table.get_mut("until").and_then(Item::as_table_like_mut);
         let Some(days) = days else { return Ok(()) };
-        days.remove(key);
+        days.remove(key.line());
         if days.is_empty() {
             table.remove("until");
         }
@@ -647,7 +695,7 @@ fn set_until(edit: &mut Edit, name: &str, key: &str, last: Option<Date>) -> Resu
     let days = table.entry("until").or_insert_with(empty);
     let days = days.as_table_like_mut().context("`until` is not a table")?;
     let last: toml_edit::Datetime = last.to_string().parse()?;
-    days.insert(key, toml_edit::value(last));
+    days.insert(key.line(), toml_edit::value(last));
     Ok(())
 }
 
@@ -671,16 +719,21 @@ mod tests {
 
     const START: &str = "version = 1\nrepository = '0123456789abcdef0123456789abcdef'\n";
 
-    /// `text` with each fingerprint, of which it has only the first letters, filled up to be a whole one.
+    /// `text` with a whole key for each `KEY:name`.
     fn whole(text: &str) -> String {
-        let mut parts = text.split("SHA256:");
+        let mut parts = text.split("KEY:");
         let mut whole = parts.next().unwrap_or_default().to_owned();
         for part in parts {
             let end = part.find(|c: char| !c.is_ascii_lowercase());
-            let (key, rest) = part.split_at(end.unwrap_or(part.len()));
-            whole += &format!("SHA256:{key:A<43}{rest}");
+            let (name, rest) = part.split_at(end.unwrap_or(part.len()));
+            whole += Key::fake(name).line();
+            whole += rest;
         }
         whole
+    }
+
+    fn print(name: &str) -> String {
+        Key::fake(name).fingerprint().to_owned()
     }
 
     fn refused(text: &str) -> String {
@@ -689,19 +742,18 @@ mod tests {
 
     #[test]
     fn a_list_says_who_may_sign_for_what() {
-        let text = "[signer.ann]\nkeys = ['SHA256:a']\nretired = ['SHA256:old']\n\
-                    [signer.ben]\nkeys = ['SHA256:b']\nonly = ['net']\n[signer.cat]\nretired = ['SHA256:c']\n";
+        let text = "[signer.ann]\nkeys = ['KEY:a']\nretired = ['KEY:old']\n\
+                    [signer.ben]\nkeys = ['KEY:b']\nonly = ['net']\n[signer.cat]\nretired = ['KEY:c']\n";
         let list = Signers::parse(&whole(&format!("{START}{text}"))).unwrap();
-        assert!(list.governs(&whole("SHA256:a")) && !list.governs(&whole("SHA256:old")));
-        assert!(list.is_active(&whole("SHA256:b")) && !list.governs(&whole("SHA256:b")));
-        assert_eq!(list.name(&whole("SHA256:old")), Some("ann"));
-        assert!(list.reaches(&whole("SHA256:b"), "x", Some("net")));
+        assert!(list.governs(&print("a")) && !list.governs(&print("old")));
+        assert!(list.is_active(&print("b")) && !list.governs(&print("b")));
+        assert_eq!(list.name(&print("old")), Some("ann"));
+        assert!(list.reaches(&print("b"), "x", Some("net")));
         assert!(
-            !list.reaches(&whole("SHA256:b"), "x", None)
-                && !list.reaches(&whole("SHA256:b"), "x", Some("a"))
+            !list.reaches(&print("b"), "x", None) && !list.reaches(&print("b"), "x", Some("a"))
         );
-        assert!(!list.reaches(&whole("SHA256:b"), CONFIG, Some("net")));
-        assert!(!list.reaches(&whole("SHA256:none"), "x", Some("net")));
+        assert!(!list.reaches(&print("b"), CONFIG, Some("net")));
+        assert!(!list.reaches(&print("none"), "x", Some("net")));
         assert_eq!(list.who("x", Some("net")), ["ann", "ben"]);
         assert_eq!(list.who(SIGNERS, None), ["ann"]);
     }
@@ -711,7 +763,10 @@ mod tests {
         let found = change(&whole(text), &config, &[], &step)?;
         let rows: Vec<String> = found.rows().into_iter().map(|(_, row)| row).collect();
         assert!(rows.len() > 1, "{rows:?}");
-        Ok(found.new_text().replace(&"A".repeat(42), ""))
+        let names = ["a", "b", "c", "n"].iter();
+        Ok(names.fold(found.new_text().to_owned(), |text, name| {
+            text.replace(Key::fake(name).line(), &format!("KEY:{name}"))
+        }))
     }
 
     #[test]
@@ -722,42 +777,38 @@ repository = '0123456789abcdef0123456789abcdef'
 
 # Everybody.
 [signer.ann]
-keys = ['SHA256:a']
+keys = ['KEY:a']
 
 # Knows the network.
 [signer.ben]
-keys = ['SHA256:b', 'SHA256:c']
+keys = ['KEY:b', 'KEY:c']
 only = ['net'] # for now
 ";
         let ben = |key: &str| Step::Retire(whole(key));
         let names = |only: &[&str]| Some(only.iter().map(|name| (*name).to_owned()).collect());
         let add = |name: &str, only| Step::Add {
             name: name.to_owned(),
-            key: whole("SHA256:n"),
+            key: Key::fake("n"),
             only,
             until: None,
-            seen: true,
         };
         let limit = |name: &str, only| Step::Limit {
             name: name.to_owned(),
             only,
         };
-        let edited = changed(text, ben("SHA256:b")).unwrap();
-        let expected = text.replace("['SHA256:b', 'SHA256:c']", "['SHA256:c']");
-        assert_eq!(edited, expected + "retired = [\"SHA256:b\"]\n");
+        let edited = changed(text, ben("KEY:b")).unwrap();
+        let expected = text.replace("['KEY:b', 'KEY:c']", "['KEY:c']");
+        assert_eq!(edited, expected + "retired = [\"KEY:b\"]\n");
 
         let edited = changed(text, add("cat", names(&["web", "net"]))).unwrap();
-        let cat = "\n[signer.cat]\nonly = [\"web\", \"net\"]\nkeys = [\"SHA256:n\"]\n";
+        let cat = "\n[signer.cat]\nonly = [\"web\", \"net\"]\nkeys = [\"KEY:n\"]\n";
         assert_eq!(edited, format!("{text}{cat}"));
         assert_eq!(
             changed(&edited, Step::Drop("cat".to_owned())).unwrap(),
             text
         );
         let edited = changed(text, add("ann", None)).unwrap();
-        assert_eq!(
-            edited,
-            text.replace("'SHA256:a'", "'SHA256:a', \"SHA256:n\"")
-        );
+        assert_eq!(edited, text.replace("'KEY:a'", "'KEY:a', \"KEY:n\""));
 
         let edited = changed(text, limit("ben", names(&["web"]))).unwrap();
         assert_eq!(edited, text.replace("['net']", "[\"web\"]"));
@@ -771,18 +822,18 @@ only = ['net'] # for now
             last: last.map(|last| last.parse().unwrap()),
         };
         let edited = changed(text, until("ann", Some("2027-03-31"))).unwrap();
-        let day = "keys = ['SHA256:a']\nuntil = { \"SHA256:a\" = 2027-03-31 }\n";
-        assert_eq!(edited, text.replace("keys = ['SHA256:a']\n", day));
+        let day = "keys = ['KEY:a']\nuntil = { \"KEY:a\" = 2027-03-31 }\n";
+        assert_eq!(edited, text.replace("keys = ['KEY:a']\n", day));
         assert_eq!(changed(&edited, until("ann", None)).unwrap(), text);
         // A day goes with its key.
-        let edited = changed(text, until("SHA256:b", Some("2027-03-31"))).unwrap();
-        let edited = changed(&edited, ben("SHA256:b")).unwrap();
+        let edited = changed(text, until("KEY:b", Some("2027-03-31"))).unwrap();
+        let edited = changed(&edited, ben("KEY:b")).unwrap();
         assert!(!edited.contains("until"), "{edited}");
 
         for (step, why) in [
             (ben("ben"), "more than one key"),
             (ben("ann"), "nobody could change it"),
-            (ben("SHA256:x"), "not on the list"),
+            (ben("KEY:x"), "not on the list"),
             (Step::Drop("ann".to_owned()), "nobody could change it"),
             (limit("ann", names(&["net"])), "nobody could change it"),
             (limit("ben", names(&["sea"])), "no area `sea`"),
@@ -797,7 +848,7 @@ only = ['net'] # for now
     #[test]
     fn a_key_signs_through_its_last_day() {
         let text = format!(
-            "{START}[signer.ann]\nkeys = ['SHA256:a', 'SHA256:b']\nuntil = {{ 'SHA256:a' = 2027-03-31 }}\n"
+            "{START}[signer.ann]\nkeys = ['KEY:a', 'KEY:b']\nuntil = {{ 'KEY:a' = 2027-03-31 }}\n"
         );
         let list = Signers::parse(&whole(&text)).unwrap();
         let on = |day: &str| {
@@ -805,9 +856,9 @@ only = ['net'] # for now
             let said = list.endings(day);
             assert!(
                 said.iter()
-                    .all(|(over, _)| *over == list.is_over(&whole("SHA256:a"), day))
+                    .all(|(over, _)| *over == list.is_over(&print("a"), day))
             );
-            assert!(!list.is_over(&whole("SHA256:b"), day));
+            assert!(!list.is_over(&print("b"), day));
             said.first().map(|(over, _)| *over)
         };
         assert_eq!(on("2027-03-16"), None);
@@ -821,33 +872,42 @@ only = ['net'] # for now
         for (text, why) in [
             ("", "nobody could change it"),
             (
-                "[signer.a]\nkeys = ['SHA256:a']\nonly = ['x']\n",
+                "[signer.a]\nkeys = ['KEY:a']\nonly = ['x']\n",
                 "nobody could change it",
             ),
             (
-                "[signer.a]\nretired = ['SHA256:a']\n",
+                "[signer.a]\nretired = ['KEY:a']\n",
                 "nobody could change it",
             ),
             (
                 "[signer.a]\nkeys = ['ssh-ed25519 AAAA']\n",
-                "expected a key like",
+                "not a whole public key",
             ),
             (
-                "[signer.a]\nkeys = ['SHA256:a']\n[signer.b]\nretired = ['SHA256:a']\n",
+                "[signer.a]\nkeys = ['KEY:a ann@laptop']\n",
+                "leave out what follows the key",
+            ),
+            (
+                "[signer.a]\nkeys = ['SHA256:abc']\n",
+                "is a fingerprint. Put the whole public key there",
+            ),
+            (
+                "[signer.a]\nkeys = ['ssh-mldsa44-ed25519 AAAA']\n",
+                "does not accept keys of the kind `ssh-mldsa44-ed25519`",
+            ),
+            (
+                "[signer.a]\nkeys = ['KEY:a']\n[signer.b]\nretired = ['KEY:a']\n",
                 "twice",
             ),
-            (
-                "[signer.a]\nkeys = ['SHA256:a']\nonly = []\n",
-                "names no area",
-            ),
-            ("[signer.a]\nkey = ['SHA256:a']\n", "unknown field"),
+            ("[signer.a]\nkeys = ['KEY:a']\nonly = []\n", "names no area"),
+            ("[signer.a]\nkey = ['KEY:a']\n", "unknown field"),
             ("[a]\n", "unknown field"),
             (
-                "[signer.a]\nkeys = ['SHA256:a']\nuntil = { 'SHA256:b' = 2027-03-31 }\n",
+                "[signer.a]\nkeys = ['KEY:a']\nuntil = { 'KEY:b' = 2027-03-31 }\n",
                 "not in `keys`",
             ),
             (
-                "[signer.a]\nkeys = ['SHA256:a']\nuntil = { 'SHA256:a' = 2027-03-31T10:00:00Z }\n",
+                "[signer.a]\nkeys = ['KEY:a']\nuntil = { 'KEY:a' = 2027-03-31T10:00:00Z }\n",
                 "expected a day",
             ),
         ] {
@@ -855,9 +915,9 @@ only = ['net'] # for now
             assert!(said.contains(why), "{text}: {said}");
         }
         for (text, why) in [
-            ("[a]\nkeys = ['SHA256:a']\n", "it has no `version = 1`"),
+            ("[a]\nkeys = ['KEY:a']\n", "it has no `version = 1`"),
             ("version = 2\n", "too old to read it"),
-            ("SHA256:abc  octocat\n", "TOML parse error"),
+            ("KEY:abc  octocat\n", "TOML parse error"),
             ("version = 1\n", "missing field `repository`"),
             (
                 "version = 1\nrepository = 'ABC'\n",

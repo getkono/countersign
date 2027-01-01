@@ -18,7 +18,8 @@ mise use github:getkono/countersign@0.1.0-rc.4
 
 Or download a Linux binary (x86_64 or arm64) from the
 [releases](https://github.com/getkono/countersign/releases). On macOS, clone the repository and run
-`cargo install --path . --locked` for now. It needs `git` and `ssh-keygen` (OpenSSH 8.2 or newer) on `PATH`.
+`cargo install --path . --locked` for now. It needs `git` on `PATH`, and to sign also `ssh-keygen` (OpenSSH 8.2 or
+newer).
 
 Releases after 0.1.0-rc.2 are attested. To check that this repository built the archive you downloaded:
 
@@ -216,12 +217,12 @@ version = 1
 repository = "9f2c…"                 # made by `init`, never changes
 
 [signer.octocat]             # signs for everything, this list and the config included
-keys    = ["SHA256:jYl7…"]
-retired = ["SHA256:p0Qa…"]   # signs nothing new
-until   = { "SHA256:jYl7…" = 2027-03-31 }   # the last day of a key, if it has one
+keys    = ["ssh-ed25519 AAAA…"]        # from a `.pub` file, without the name at its end
+retired = ["ssh-ed25519 AAAB…"]        # signs nothing new
+until   = { "ssh-ed25519 AAAA…" = 2027-03-31 }   # the last day of a key, if it has one
 
 [signer.hubot]
-keys = ["SHA256:Zk3b…"]
+keys = ["ecdsa-sha2-nistp256 AAAA…"]
 only = ["net"]               # an area of config.toml
 ```
 
@@ -247,10 +248,26 @@ One signature is enough. `countersign why PATH` names everybody who may give it.
 
 ### Keys
 
-Every kind of key that `ssh-keygen` can verify counts, except RSA and DSA. Records are kept for years, so there is
-no reason to take those. That leaves Ed25519, ECDSA (which is what most TPMs hold), keys on a security key
-(`ed25519-sk`, `ecdsa-sk`), and the post-quantum `mldsa44-ed25519`. The last one needs OpenSSH 10.6 or newer for
-everybody who runs `check`, CI included: an older one calls its signatures invalid, which blocks.
+| Kind of key | |
+| --- | --- |
+| `ssh-ed25519` | |
+| `sk-ssh-ed25519@openssh.com` | Held by a security key |
+| `ecdsa-sha2-nistp256` | What most TPMs hold |
+| `sk-ecdsa-sha2-nistp256@openssh.com` | Held by a security key |
+
+`countersign` verifies these signatures itself, so they count the same on every computer, whichever OpenSSH it has.
+`ssh-keygen` only signs. No other kind can get on the list: `init` and `signer add` refuse it, and so does everything
+that reads a list somebody edited by hand. `init` also has your key sign something and verifies that, before it
+writes anything.
+
+What is accepted once stays accepted, by every later version, until a kind is broken, and then it is deprecated first.
+A new kind comes with a new `version` of `signers.toml`, so that an older `countersign` exits 2 and says that it is too
+old, and never calls a good signature wrong. Post-quantum keys wait until
+[their format is final](https://github.com/getkono/countersign/issues/48).
+
+The list has whole public keys. What follows the key in a `.pub` file is often the name of a computer, so it is never
+written, and a list that has it is refused. A security key made with `-O application=ssh:NAME` has that name in the key
+itself, and `signer add` says so.
 
 Nothing in an ECDSA signature tells whether a TPM or a file holds the key. Whoever signs the list of signers
 vouches for that. A security key that wants a touch for each signature is the best
