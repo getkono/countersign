@@ -1,0 +1,100 @@
+version = 2
+repository = "d507d27865a0a8bfb84fe5561cc5ff16"
+kind = "audit"
+created = "2027-01-01T02:00:16.129851496Z"
+
+[[file]]
+path = ".countersign/config.toml"
+mode = "100644"
+blob = "6007c14eee023290c58af42c061cee9cfa9ec408530f94ae59af8b2312d4d4b6"
+sha256 = "057172803c976f1d8e7a7ea1712214b4d93ab6db8d42db20691cbe5f65ffc61a"
+
+[[file]]
+path = ".countersign/signers.toml"
+mode = "100644"
+blob = "57d7ff4034a2161a081536cf7a6eb90c589bf0e61a9a87250cf1b117ef932fb6"
+sha256 = "deb85bcb96758d26912b8f2516454cf6c6deebdcee6765c9b5757396bd0bd629"
+
+[[file]]
+path = ".github/workflows/ci.yml"
+mode = "100644"
+blob = "e1a61f79512230f0c166f84abae2779a092942604a90bb1613b208dc5aa5ecf8"
+sha256 = "69bc0161c9380d0faf43a92ba37cde0a4279774e3ada68c64a8d2176ae0f96b5"
+
+[[file]]
+path = ".github/workflows/release.yml"
+mode = "100644"
+blob = "a63e3d4dc29fce245cf338d1777d1c5214eb45d34e37e209b6cfd5cd647a1fb6"
+sha256 = "3c2ceb0a91edfade23098cb24c9f4adc3c31642f80a90ceeecb5c21c5cc8670c"
+
+[[file]]
+path = ".gitignore"
+mode = "100644"
+blob = "69494166ddca30d4da3ed3304894b5708b96d2140b949c7ae131f7dc9673b739"
+sha256 = "d1584ac0fa94d589b4f074fdf4414bd6554b4aacfefdb6a1fe1db0941b6869e6"
+
+[[file]]
+path = "AGENTS.md"
+mode = "100644"
+blob = "b8dcffdfe1d798562888fda74f87bfa7c7e456d97963a7b9aeeaab4e66456eed"
+sha256 = "b5813976e966d3a552f66aa66f088193e4b7e216f5385a0df2cd626072f54f59"
+
+[[file]]
+path = "CLAUDE.md"
+mode = "120000"
+blob = "6915edeeedecde9bb91434f6b63c547b5f044d0f26dc68c8af48d0f2cac62c0c"
+sha256 = "a54ff182c7e8acf56acfd6e4b9c3ff41e2c41a31c9b211b2deb9df75d9a478f9"
+
+[[file]]
+path = "Cargo.toml"
+mode = "100644"
+blob = "5cc7de96b8a4bf8ba712cd8426b432e930605804386bcdd7e97cd4d804f2af74"
+sha256 = "2df416ddb4821a9476b759811f03d608e48b66d429cefa25f09d80ac983f68f2"
+
+[[file]]
+path = "LICENSE-APACHE"
+mode = "100644"
+blob = "d56db5dcbe8a682269cdb564db0ed8b577ac76fa8238052237b25aaa4bf2924b"
+sha256 = "f70b8f7a8487505648491733834ba6780a96c334f3b16a63b9353d9e237f4d04"
+
+[[file]]
+path = "LICENSE-MIT"
+mode = "100644"
+blob = "6d6f523c534311c3bf9adacf75d38bc1b0fa4ba4701fcf57d1962de21bbd0e95"
+sha256 = "ebea468e1065efa7632fcb9d962fa624dccd6d41cbcab255c88e89d542af3277"
+
+[[file]]
+path = "README.md"
+mode = "100644"
+blob = "d45bf44be61aaf1587e3e78c672e5ed87123c72c4d18751e6b5ded7db63653bc"
+sha256 = "07d04923e87f42d7fb80f63e58f3aa3a464bd7329b8697c4348d35df2cdcc725"
+
+[[file]]
+path = "build.rs"
+mode = "100644"
+blob = "db62f3bb2cf22277113e0fbab515e5e9dc4a0c09a92dbb29cdff9d1378f0671e"
+sha256 = "62bb9bf6f4b1d52d3b6727b909192ef9dd49358f54559f4e7cee3b810a41016e"
+
+[[file]]
+path = "hk.pkl"
+mode = "100644"
+blob = "37b50ed9507a3919e1ab2301e5d082f659832071dafc5ab114f12695667c8649"
+sha256 = "77bf17ee61b70fc17a1886a4f7e35c0e1b4b99f46b4dbe5fd8411f6e0e1b88eb"
+
+[[file]]
+path = "mise.toml"
+mode = "100644"
+blob = "4f7ab45f2d12b9e46dbd1cd390343a03d8ba3784a9ea6b26b9fc7305be214980"
+sha256 = "78b9ec1bd9887f03f9b3ae1d0a7fe38dc3e57ebdf376ce43fdedde088c102f86"
+
+[[file]]
+path = "release-plz.toml"
+mode = "100644"
+blob = "f5bea5c041218d1e10e5bb8d0cb325a80db1da4fcc6bee8080c9115f3c849489"
+sha256 = "a0ed053fc9a9a961d9e91e69ea9c3f13e40ad9331da234c6a94112b10353f93c"
+
+[[file]]
+path = "rust-toolchain.toml"
+mode = "100644"
+blob = "f934c18d9c731466531a8fc62c3d2b39d6fd33db25dfde609ffdd8b86e0f1f2c"
+sha256 = "a6a0bbd29ffaa8182dc22d1d9149709f1091e47df40ed96eb8a78a711c66a4ce"
