@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::io::IsTerminal;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -387,12 +388,19 @@ enum By {
 impl Signer {
     /// The SSH agent when it holds the key in `file`. Or else the program that git signs with, which is
     /// `ssh-keygen` unless somebody chose another, and that one has to have the private half in a file.
+    ///
+    /// Somebody at a terminal, which must be in its normal state, can add the key to the agent and go on.
     pub fn find(repo: &Repo, file: &Path) -> Result<Self> {
         let key = Key::read(file)?;
         let program = repo.line(&["config", "--type=path", "--get", "gpg.ssh.program"]);
         let program = program.ok().filter(|program| !program.is_empty());
         let program = PathBuf::from(program.as_deref().unwrap_or("ssh-keygen"));
-        let by = By::find(file, &key, program)?;
+        let by = loop {
+            match By::find(file, &key, program.clone()) {
+                Err(why) if try_again(&why)? => {}
+                by => break by?,
+            }
+        };
         Ok(Self {
             file: file.to_owned(),
             key,
@@ -477,6 +485,17 @@ impl By {
     fn find(_: &Path, _: &Key, program: PathBuf) -> Result<Self> {
         Ok(Self::Program(program))
     }
+}
+
+/// Whether somebody did something about `why` nothing can sign. Never when nobody is there to ask.
+fn try_again(why: &anyhow::Error) -> Result<bool> {
+    let input = std::io::stdin();
+    if !input.is_terminal() || !std::io::stderr().is_terminal() {
+        return Ok(false);
+    }
+    eprint!("\n{why:#}.\n\nPress enter to try again once it is there, or q and enter to stop: ");
+    let mut answer = String::new();
+    Ok(input.read_line(&mut answer)? > 0 && answer.trim().is_empty())
 }
 
 fn is_ssh_keygen(program: &Path) -> bool {
