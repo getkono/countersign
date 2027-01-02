@@ -445,8 +445,11 @@ Before that day, vouching changes nothing about what counts. From then on:
 - When nobody vouched for the first signature of the list, `check` exits 1 until somebody on the list does. That is
   worth less than before, because whoever can forge the old kind could have put themselves on the list. What your
   computer [remembers](#whose-signatures-these-are) still shows whether the signers were replaced.
+- A second first signature beside that one still exits 2, whatever kind of key signed either. Remove the one you did
+  not make.
 - After somebody has vouched, a later change of the list by the old kind needs a key that could change the list before
-  that change. So nobody can forge a way onto the list and vouch for themselves.
+  that change. One with an earlier date does not count either, or exits 2, unless the first signature that vouches
+  names it. So nobody can forge a way onto the list and vouch for themselves, also not by leaving the list as it was.
 
 A record that vouches has `version = 3`. An older `countersign` says that it is too old to read it, and exits 2. All
 other records stay at `version = 2`.
