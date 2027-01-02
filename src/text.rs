@@ -1025,6 +1025,68 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_has_every_change_where_it_is_in_the_file() {
+        let mut text = text(100, &[], &[10, 11, 50, 99]);
+        draw(&mut text, 10);
+        let bar = text.bar(10);
+        let marked: Vec<usize> = (0..10).filter(|cell| bar[*cell].1.is_some()).collect();
+        assert_eq!(marked, [1, 5, 9]);
+        // A cell goes to its first change, or to the first line that it stands for.
+        let lines: Vec<usize> = bar.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, [0, 10, 20, 30, 40, 50, 60, 70, 80, 99]);
+        // Two kinds of change in one cell.
+        text.lines[12].change = Some(Change::Removed);
+        assert_eq!(text.bar(10)[1].1, Some(Change::Both));
+        assert_eq!(text.bar(0), []);
+    }
+
+    #[test]
+    fn changes_are_counted_from_the_reader_and_from_the_screen() {
+        let mut text = text(100, &[], &[10, 11, 50, 99]);
+        assert_eq!(text.around(), None);
+        draw(&mut text, 9);
+        let mut at = |line| {
+            text.show(line);
+            draw(&mut text, 9);
+            let around = text.around().unwrap();
+            let Around { at, inside, .. } = around;
+            (at, inside, around.above, around.below)
+        };
+        assert_eq!(at(0), (0, false, None, Some((3, 10))));
+        assert_eq!(at(11), (1, true, None, Some((2, 50))));
+        assert_eq!(at(30), (1, false, Some((1, 10)), Some((2, 50))));
+        assert_eq!(at(99), (3, true, Some((2, 50)), None));
+    }
+
+    #[test]
+    fn a_line_was_seen_once_all_its_rows_were() {
+        let mut text = text(9, &[2], &[2]);
+        let mut seen = Seen::default();
+        // The line has three rows, and two of them fit.
+        text.show(0);
+        draw(&mut text, 2);
+        for unseen in [1, 1, 1, 0] {
+            text.see("", &mut seen);
+            assert_eq!(text.unseen("", &seen), (unseen, 1));
+            text.scroll(1);
+            draw(&mut text, 2);
+        }
+    }
+
+    #[test]
+    fn rows_of_ours_are_no_change_of_the_file() {
+        let mut text = text(30, &[], &[0, 20]);
+        text.say_first([("about".to_owned(), ACCENT)].into_iter());
+        assert_eq!(draw(&mut text, 9), (0, 0));
+        let around = text.around().unwrap();
+        assert_eq!((around.all, around.at), (2, 0));
+        assert!(text.change(true));
+        assert_eq!(text.number(), Some(1));
+        assert!(text.change(true) && !text.change(true));
+        assert_eq!(text.number(), Some(21));
+    }
+
+    #[test]
     fn folding_says_what_it_hides_and_keeps_the_reader_in_place() {
         let mut text = text(60, &[], &[45]).foldable(vec![(3, 12), (20, 29), (41, 50)]);
         text.go_to(20, Some(4));
