@@ -1,7 +1,8 @@
 # countersign
 
 Signed human audits of source files. Agents keep merging; a release waits until a person has read
-every change to code the repository calls settled. The README has the model and its limits.
+every change to code the repository calls settled. The README has the model and its limits, and
+`docs/` the rest.
 
 - Atomic, semantic commits, straight to `master`. Run tasks through `mise run`; `mise run check` is
   what CI runs.
