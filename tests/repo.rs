@@ -990,13 +990,13 @@ fn a_record_in_a_later_format_is_not_a_pass() {
     let repo = Fixture::audited("sha256");
     let path = repo.root().join(RECORDS).join("later.toml");
     for text in [
-        "version = 3\n",
-        "version = 3\nkind = 'later'\ncreated = 'never'\n[[else]]\nx = 1\n",
+        "version = 4\n",
+        "version = 4\nkind = 'later'\ncreated = 'never'\n[[else]]\nx = 1\n",
     ] {
         repo.write_record("alice", &path, text);
         let (code, said) = repo.cli(&["check"]);
         assert_eq!(code, 2, "{said}");
-        assert!(said.contains("record later is format 3"), "{said}");
+        assert!(said.contains("record later is format 4"), "{said}");
     }
     // Without a format it is no record at all, which is known, so it blocks.
     repo.write_record("alice", &path, "kind = 'audit'\n");
@@ -3119,8 +3119,8 @@ fn a_record_is_named_with_its_file_name_spelled_out() {
         says(1, format!("  problem  {shown}: missing or invalid"));
         repo.write_record("alice", &path, "kind = 'audit'\n");
         says(1, format!("  problem  {shown}: "));
-        repo.write_record("alice", &path, "version = 3\n");
-        says(2, format!("countersign: {shown} is format 3"));
+        repo.write_record("alice", &path, "version = 4\n");
+        says(2, format!("countersign: {shown} is format 4"));
         repo.write_record("bob", &path, &signed);
         says(0, format!("  refused  {shown}: SHA256:"));
         repo.write_record("alice", &path, &without_sha256(&signed));

@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{LISTS, RECORDS, SIGNERS, from_toml};
@@ -18,6 +19,9 @@ const NAMESPACE: &str = "countersign";
 
 /// The record format written here. Format 1, of 0.1.0-rc.4 and older, is read too.
 const VERSION: u32 = 2;
+
+/// The format of a record that vouches for others. Nothing else needs it, so older versions still read the rest.
+const VOUCHES: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -102,6 +106,10 @@ pub struct Body {
     /// Only where the list of signers is approved, for each key it retires.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frozen: Vec<Frozen>,
+    /// Only where the list of signers is approved: the SHA-256 of earlier records, by kinds of key that end
+    /// sooner than that of this one. They go on counting when such a kind no longer counts by itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vouched: Vec<String>,
 }
 
 impl Body {
@@ -121,7 +129,22 @@ impl Body {
             files,
             removed,
             frozen: Vec::new(),
+            vouched: Vec::new(),
         }
+    }
+
+    /// The same, vouching for the records with these SHA-256.
+    pub fn vouching(mut self, records: Vec<String>) -> Self {
+        if !records.is_empty() {
+            self.version = VOUCHES;
+            self.vouched = records;
+        }
+        self
+    }
+
+    /// Whether it approves the list of signers.
+    pub fn is_about_signers(&self) -> bool {
+        self.kind == Kind::Audit && self.files.iter().any(|pin| pin.path == SIGNERS)
     }
 
     /// What is signed, which is the file as it is.
@@ -151,6 +174,10 @@ pub struct Record {
     pub id: String,
     /// The fingerprint of the key that signed it.
     pub key: String,
+    /// The last day on which keys of that kind sign.
+    pub lasts: Date,
+    /// Whether it counts only when a signature of another kind vouches for it.
+    pub needs_vouching: bool,
     /// The SHA-256 of what was signed.
     pub digest: String,
     pub body: Body,
@@ -211,7 +238,7 @@ pub(crate) fn judge(
 ) -> Result<std::result::Result<Record, String>> {
     let shown = visible_path(id);
     let key = match sig.map(|sig| key::check(NAMESPACE, bytes, sig)) {
-        Some(Checked::Good(key)) => key.fingerprint().to_owned(),
+        Some(Checked::Good(key)) => key,
         Some(Checked::Unknown(kind)) => bail!(
             "record {shown} is signed with {}, which countersign {} cannot verify. A newer version may. If \
              there is none, nobody can, so delete the record",
@@ -225,7 +252,9 @@ pub(crate) fn judge(
     match parse(bytes) {
         Ok(Parsed::Body(body)) => Ok(Ok(Record {
             id: id.to_owned(),
-            key,
+            key: key.fingerprint().to_owned(),
+            lasts: key.rule().map_or(Date::MIN, |kind| kind.last),
+            needs_vouching: !key.counts_alone(),
             digest: sha256(bytes),
             body,
         })),
@@ -250,12 +279,12 @@ fn parse(bytes: &[u8]) -> Result<Parsed> {
     }
     let text = std::str::from_utf8(bytes)?;
     let Format { version } = from_toml(text)?;
-    if !(1..=VERSION).contains(&version) {
+    if !(1..=VOUCHES).contains(&version) {
         return Ok(Parsed::Newer(version));
     }
     let body: Body = from_toml(text)?;
     if body.repository.is_some() != (version > 1) {
-        bail!("a record of format {VERSION} names its repository, and one of format 1 does not");
+        bail!("a record names its repository from format {VERSION} on, and not before");
     }
     if body.kind == Kind::Withdraw {
         let says_why = body
@@ -266,10 +295,11 @@ fn parse(bytes: &[u8]) -> Result<Parsed> {
             bail!("a withdrawal must name the content it takes back, and only that, with a reason");
         }
     }
-    let is_about_signers =
-        body.kind == Kind::Audit && body.files.iter().any(|pin| pin.path == SIGNERS);
-    if !body.frozen.is_empty() && !is_about_signers {
+    if !body.frozen.is_empty() && !body.is_about_signers() {
         bail!("only an audit of {SIGNERS} can say what still counts of a retired key");
+    }
+    if !body.vouched.is_empty() && !(body.is_about_signers() && version == VOUCHES) {
+        bail!("only an audit of {SIGNERS} of format {VOUCHES} can vouch for other records");
     }
     Ok(Parsed::Body(body))
 }

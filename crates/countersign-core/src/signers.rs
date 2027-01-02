@@ -14,7 +14,7 @@ use crate::config::{CONFIG, Change, Config, Edit, Row, SIGNERS, Written, from_to
 use crate::git::Repo;
 use crate::kept::{self, Choices, Kept, Retiring};
 use crate::key::{self, Key, better};
-use crate::record::{self, Frozen, Record};
+use crate::record::{self, Record};
 use crate::visible::visible_line;
 
 /// The format of the list read and written here. Every list that was ever signed is read again, so a format
@@ -418,16 +418,37 @@ pub struct Roll {
     pub signers: Signers,
     /// By key, the SHA-256 of each record.
     frozen: BTreeMap<String, BTreeSet<String>>,
+    /// The SHA-256 of each record that a later change of the list vouches for, with the last day of the kind of
+    /// key that did. The latest, when there are more.
+    vouched: BTreeMap<String, Date>,
+}
+
+/// A record that a signature of the list can vouch for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vouching {
+    pub record: Kept,
+    /// The last day of its kind of key. Only a kind that lasts longer can vouch for it.
+    pub lasts: Date,
 }
 
 impl Roll {
     /// The first list, or one that nobody has approved yet.
-    pub fn new(signers: Signers, frozen: &[Frozen]) -> Self {
-        Self::default().then(signers, frozen)
+    pub fn new(signers: Signers) -> Self {
+        Self {
+            signers,
+            ..Self::default()
+        }
     }
 
     /// The list that comes after this one, with what the record that approved it says.
-    pub fn then(&self, signers: Signers, said: &[Frozen]) -> Self {
+    pub fn then(&self, signers: Signers, by: &Record) -> Self {
+        let said = &by.body.frozen;
+        let mut vouched = self.vouched.clone();
+        // What somebody could forge vouches for nothing.
+        for digest in by.body.vouched.iter().filter(|_| !by.needs_vouching) {
+            let last = vouched.entry(digest.clone()).or_insert(by.lasts);
+            *last = by.lasts.max(*last);
+        }
         let retired = signers.keys.iter().filter(|(_, (_, retired))| *retired);
         let frozen = retired.map(|(key, _)| {
             // It stays as it was from when the key was retired. Nobody can add to it later.
@@ -442,6 +463,7 @@ impl Roll {
         Self {
             frozen: frozen.collect(),
             signers,
+            vouched,
         }
     }
 
@@ -450,8 +472,28 @@ impl Roll {
         self.refusal(record).is_none()
     }
 
+    /// Whether it counts by its kind of key: by itself, or because somebody vouched for it.
+    pub(crate) fn vouches_for(&self, record: &Record) -> bool {
+        !record.needs_vouching || self.vouched.contains_key(&record.digest)
+    }
+
+    /// Whether the list lets `record` count, whatever its kind of key is worth today.
+    pub(crate) fn admits(&self, record: &Record) -> bool {
+        self.ban(record).is_none()
+    }
+
     /// Why `record` can approve nothing, if so.
     pub fn refusal(&self, record: &Record) -> Option<String> {
+        let forged = || {
+            let text = "signed with a kind of key that no longer counts by itself, and no later change of the \
+                        signers vouches for it";
+            (!self.vouches_for(record)).then(|| text.to_owned())
+        };
+        self.ban(record).or_else(forged)
+    }
+
+    /// Why the list does not let `record` count, if so.
+    fn ban(&self, record: &Record) -> Option<String> {
         let key = &record.key;
         if record.body.repository.is_none() {
             return Some("made by 0.1.0-rc.4 or older, which names no repository".to_owned());
@@ -493,7 +535,8 @@ impl Roll {
             .filter(|(key, _)| !self.frozen.contains_key(*key))
             .map(|(key, _)| {
                 let theirs = records.iter().filter(|record| record.key == *key);
-                let theirs = theirs.filter(|record| self.counts(record));
+                // One that nobody vouched for yet can still be vouched for, and counts then.
+                let theirs = theirs.filter(|record| self.admits(record));
                 let chosen = choices.get(key);
                 let stays =
                     |record: &Record| chosen.is_none_or(|only| only.contains(&record.digest));
@@ -505,6 +548,43 @@ impl Roll {
                         .map(|record| Kept::new(record, stays(record), is_change(record)))
                         .collect(),
                 }
+            })
+            .collect()
+    }
+
+    /// Those of `records` that a signature of the list can vouch for now, when somebody on it has a key that lasts
+    /// longer. `is_change` is whether a record changed the list that counts now.
+    pub(crate) fn vouching(
+        &self,
+        records: &[Record],
+        is_change: impl Fn(&Record) -> bool,
+    ) -> Vec<Vouching> {
+        let keys = self.signers.people().flat_map(|(_, signer)| &signer.keys);
+        let able = keys.filter(|key| self.signers.governs(key.fingerprint()));
+        let able = able.filter(|key| !self.signers.is_over(key.fingerprint(), today()));
+        let Some(longest) = able
+            .filter_map(Key::rule)
+            .filter(|kind| kind.counts_alone)
+            .map(|kind| kind.last)
+            .max()
+        else {
+            return Vec::new();
+        };
+        let can = |record: &&Record| {
+            let done = self.vouched.get(&record.digest);
+            let open = record.lasts < longest && done.is_none_or(|last| *last < longest);
+            // A change that lost against another one stays out, or both would seem to count later. A withdrawal
+            // holds without this.
+            open && (is_change(record)
+                || record.body.kind != record::Kind::Withdraw
+                    && !record.body.is_about_signers()
+                    && self.admits(record))
+        };
+        let found = records.iter().filter(can);
+        found
+            .map(|record| Vouching {
+                record: Kept::new(record, true, is_change(record)),
+                lasts: record.lasts,
             })
             .collect()
     }

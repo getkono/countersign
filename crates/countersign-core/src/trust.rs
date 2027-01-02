@@ -328,6 +328,15 @@ fn changed(changes: &[ListChange], from: usize) -> Vec<(Row, String)> {
         let nobody = Signers::default();
         let before = at.checked_sub(1).map_or(&nobody, |at| &changes[at].signers);
         let found = effects(before, &change.signers);
+        if change.vouched > 0 {
+            let records = if change.vouched == 1 {
+                "record"
+            } else {
+                "records"
+            };
+            let text = format!("  it vouches for {} earlier {records}", change.vouched);
+            rows.push((Row::Text, text));
+        }
         if found.is_empty() {
             rows.push((Row::Text, "  nobody gained or lost anything".to_owned()));
         }
