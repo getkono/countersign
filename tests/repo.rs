@@ -2866,6 +2866,100 @@ fn init_lists_the_key_and_keeps_an_existing_config() {
     assert_eq!(fs::read_to_string(repo.root().join(CONFIG)).unwrap(), FILES);
 }
 
+const ATTRIBUTES: &str = ".countersign/.gitattributes";
+
+/// What `check` says in a new clone, made with these options of `git clone`.
+fn check_in_clone(repo: &Fixture, name: &str, options: &[&str]) -> (PathBuf, Option<i32>, String) {
+    let clone = repo.dir.path().join(name);
+    let (from, to) = (repo.root(), clone.to_str().unwrap());
+    let args = [&["clone", "-q"], options, &[from.to_str().unwrap(), to]].concat();
+    run(repo.dir.path(), "git", &args);
+    let (code, said) = check_in(repo, &clone);
+    (clone, code, said)
+}
+
+fn check_in(repo: &Fixture, folder: &Path) -> (Option<i32>, String) {
+    let out = repo.program(folder).arg("check").output().unwrap();
+    let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    (out.status.code(), said)
+}
+
+#[test]
+fn init_keeps_git_from_converting_line_ends() {
+    both(|repo| {
+        let key = repo.key("alice");
+        let args = ["init", "--key", key.to_str().unwrap(), "--user", "alice"];
+        let (code, said) = repo.cli(&args);
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains(&format!("created  {ATTRIBUTES}")), "{said}");
+        repo.write(".gitattributes", "* text=auto eol=crlf\n");
+        let config = format!("{FILES}'.gitattributes' = 'open'\n");
+        repo.write(CONFIG, &config);
+        repo.sign_all("alice");
+        repo.commit("audit");
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 0, "{said}");
+
+        // Git converts everything else in these clones.
+        for (name, options) in [
+            ("eol", &[][..]),
+            ("autocrlf", &["-c", "core.autocrlf=true"]),
+        ] {
+            let (clone, code, said) = check_in_clone(repo, name, options);
+            assert_eq!(code, Some(0), "{name}: {said}");
+            let one = fs::read_to_string(clone.join("a/one.rs")).unwrap();
+            assert!(one.ends_with("\r\n"), "{name}: {one:?}");
+            assert_eq!(fs::read_to_string(clone.join(CONFIG)).unwrap(), config);
+        }
+
+        // One that somebody wrote themselves stays.
+        repo.write(ATTRIBUTES, "* -text -diff\n");
+        let (code, said) = repo.cli(&args);
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains(&format!("kept     {ATTRIBUTES}")), "{said}");
+        let text = fs::read_to_string(repo.root().join(ATTRIBUTES)).unwrap();
+        assert_eq!(text, "* -text -diff\n");
+    });
+}
+
+/// The steps in the README, for a setup from before `init` wrote the attributes.
+#[test]
+fn a_converted_clone_is_repaired_with_the_attributes() {
+    let repo = Fixture::audited("sha256");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    let (clone, code, said) = check_in_clone(&repo, "clone", &["-c", "core.autocrlf=true"]);
+    assert_ne!(code, Some(0), "{said}");
+    // Git knows files that are older than its index without reading them again, as in any clone of some age.
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for file in git_files(&clone) {
+        let file = fs::File::options().write(true).open(clone.join(file));
+        file.unwrap().set_modified(old).unwrap();
+    }
+    run(&clone, "git", &["update-index", "--refresh"]);
+
+    repo.write(ATTRIBUTES, "* -text\n");
+    repo.commit("attributes");
+    run(&clone, "git", &["pull", "-q"]);
+    let (code, said) = check_in(&repo, &clone);
+    assert_ne!(code, Some(0), "{said}");
+    let new = clone.join(RECORDS).join("not-committed");
+    fs::write(&new, "").unwrap();
+    let args = ["rm", "-r", "-q", "--cached", ".countersign"];
+    run(&clone, "git", &args);
+    let args = ["checkout", "-q", "HEAD", "--", ".countersign"];
+    run(&clone, "git", &args);
+    assert!(new.exists());
+    fs::remove_file(new).unwrap();
+    let (code, said) = check_in(&repo, &clone);
+    assert_eq!(code, Some(0), "{said}");
+}
+
+fn git_files(folder: &Path) -> Vec<String> {
+    let out = run(folder, "git", &["ls-files"]).stdout;
+    let files = String::from_utf8(out).unwrap();
+    files.lines().map(str::to_owned).collect()
+}
+
 #[test]
 fn init_fills_in_the_manifests_and_lock_files_it_finds() {
     let repo = Fixture::new("sha256");

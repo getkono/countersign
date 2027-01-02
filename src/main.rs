@@ -24,6 +24,12 @@ use ratatui::crossterm::style::{Color as Ink, Stylize};
 use ratatui::style::Color;
 use ratatui::text::Line;
 
+/// Keeps git from converting what signatures cover, also when `core.autocrlf` or the repository asks for it.
+const ATTRIBUTES: (&str, &str) = (
+    ".countersign/.gitattributes",
+    "# Signatures cover exact bytes, so git must not convert line ends here.\n* -text\n",
+);
+
 /// Signed human audits of source files. With no command, opens the review.
 #[derive(Parser)]
 #[command(version = version::DETAILS.as_str())]
@@ -857,6 +863,7 @@ fn init(repo: &Repo, key: &Path, user: &str, until: Option<Date>) -> Result<()> 
         println!("created  {path}");
         Ok(())
     };
+    write(ATTRIBUTES.0, ATTRIBUTES.1)?;
     write(CONFIG, &starter(&repo.files()?))?;
     write(SIGNERS, &Signers::starter(user, &signer, until)?)?;
     let key = std::path::absolute(key)?;
