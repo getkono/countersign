@@ -1,6 +1,6 @@
 //! Who may sign for what, and changing that: choose somebody, look at the edit, write it.
 
-use countersign_core::signers::{Signers, Step, plan};
+use countersign_core::signers::{Signers, Step, plan, switch_key};
 
 use super::action::on_typing;
 use super::tier::Wish;
@@ -15,6 +15,8 @@ pub(super) enum Ask {
     Limit(String),
     /// The last day of this key.
     Until(String),
+    /// The file of a key for the one that signs here.
+    Rotate,
 }
 
 /// The list while it is open.
@@ -39,6 +41,12 @@ const ENDING: &str = "\
 The last day on which this key signs, in UTC, like 2027-03-31.
 Leave it empty for none.";
 
+const ROTATING: &str = "\
+The file of your new key, public or private half. It takes the place
+of the one you sign with here, which then signs nothing new.
+
+The new key has to sign something first, to see that it works.";
+
 impl Board {
     /// Whether it waits for something to be typed.
     pub(super) fn asks(&self) -> bool {
@@ -56,6 +64,7 @@ impl Board {
             KeyCode::Char('u') => Some(Action::Until),
             KeyCode::Char('r') => Some(Action::Retire),
             KeyCode::Char('d') => Some(Action::Drop),
+            KeyCode::Char('R') => Some(Action::Rotate),
             KeyCode::Char('t') => Some(Action::Trust),
             key => self.list.by(key).map(Action::Move),
         }
@@ -124,6 +133,18 @@ impl App {
                     self.mode = Mode::Signers(board);
                     return Flow::Stay;
                 }
+                Action::Accept if matches!(ask, Ask::Rotate) => {
+                    let file = key_path(&typed);
+                    board.ask = Some((ask, typed));
+                    self.mode = Mode::Signers(board);
+                    return match file {
+                        Ok(file) => Flow::Rotate(file),
+                        Err(err) => {
+                            self.message = Some((RED, format!("{err:#}")));
+                            Flow::Stay
+                        }
+                    };
+                }
                 Action::Accept => match answer(&ask, &typed) {
                     Ok(step) => {
                         self.confirm_step(step, board);
@@ -152,6 +173,7 @@ impl App {
             Action::Add => board.ask = ask(Ask::Add),
             Action::Limit => board.ask = ask(Ask::Limit(name)),
             Action::Until => board.ask = ask(Ask::Until(who)),
+            Action::Rotate => board.ask = ask(Ask::Rotate),
             Action::Retire | Action::Drop => {
                 let step = if action == Action::Drop {
                     Step::Drop(who)
@@ -170,6 +192,53 @@ impl App {
         }
         self.mode = Mode::Signers(board);
         Flow::Stay
+    }
+
+    /// Show the edit that puts a new key in the place of the one that signs here, or say why there is none.
+    /// The file of the new key can be typed again then.
+    pub fn rotate(&mut self, step: Result<Step>) {
+        match (step, std::mem::replace(&mut self.mode, Mode::Browse)) {
+            (Ok(step), Mode::Signers(mut board)) => {
+                board.ask = None;
+                self.confirm_step(step, board);
+            }
+            (Err(err), mode) => {
+                self.message = Some((RED, format!("{err:#}")));
+                self.mode = mode;
+            }
+            (Ok(_), mode) => self.mode = mode,
+        }
+    }
+
+    /// Sign with the new key from now on, when the list that has it in the place of the old one is signed. Says
+    /// whether that is so now.
+    ///
+    /// `asked` is the file of --key. It is forgotten when its key is the retired one, and stays otherwise, as
+    /// somebody asked for that key.
+    pub fn switch_key(&mut self, asked: &mut Option<PathBuf>) -> bool {
+        let signers = &self.report.signers;
+        let (color, text) = match switch_key(&self.repo, signers) {
+            Ok(None) => return false,
+            Ok(Some(file)) => {
+                // One that cannot be read stays too, so that signing says so and uses no other key.
+                asked.take_if(|asked| {
+                    Key::read(asked).is_ok_and(|key| signers.is_retired(key.fingerprint()))
+                });
+                let file = visible_line(&file.display().to_string());
+                let text = match asked {
+                    Some(_) => format!("From now on you sign with {file} here without --key."),
+                    None => format!("From now on you sign with {file} here."),
+                };
+                (None, text)
+            }
+            Err(err) => (Some(RED), format!("{err:#}")),
+        };
+        let (was, said) = self.message.take().unwrap_or((GREEN, String::new()));
+        self.message = Some((
+            color.unwrap_or(was),
+            format!("{said} {text}").trim().to_owned(),
+        ));
+        color.is_none()
     }
 
     /// Show the edit for `step`, or say why there is none.
@@ -220,10 +289,24 @@ impl App {
                     (title, LIMITING, "Areas? ")
                 }
                 Ask::Until(_) => (" The last day of a key ".to_owned(), ENDING, "Until? "),
+                Ask::Rotate => (" Rotate your key ".to_owned(), ROTATING, "File? "),
             };
             draw_question(frame, title, ACCENT, about, asks, typed);
         }
     }
+}
+
+/// The file that was typed, where `~/` is the home folder as in a shell.
+fn key_path(typed: &str) -> Result<PathBuf> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        bail!("type the path of a key");
+    }
+    let Some(rest) = typed.strip_prefix("~/") else {
+        return Ok(typed.into());
+    };
+    let home = std::env::home_dir().context("the home folder is not known")?;
+    Ok(home.join(rest))
 }
 
 /// The step that was typed.
@@ -249,6 +332,7 @@ fn answer(ask: &Ask, typed: &str) -> Result<Step> {
                 last: last.transpose().context("type a day like 2027-03-31")?,
             })
         }
+        Ask::Rotate => bail!("the new key has to be tried out first"),
         Ask::Limit(name) => {
             let areas = typed
                 .split(',')

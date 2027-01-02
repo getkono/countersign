@@ -228,6 +228,21 @@ enum SignerCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Put another key in the place of the one you sign with
+    ///
+    /// The new key signs something first, to see that it works. Once the list is signed, which the old key can
+    /// do, the review sets `git config countersign.key` to it. What the old key signed still counts, except on
+    /// a branch that was not merged before the list was signed.
+    Rotate {
+        /// The file of the new key, public or private half
+        key: PathBuf,
+        /// The last day on which the new key signs, in UTC, like 2027-03-31
+        #[arg(long, value_name = "DATE")]
+        until: Option<Date>,
+        /// Write the edit without asking
+        #[arg(long)]
+        yes: bool,
+    },
     /// Take a key off the list, or somebody with all of theirs. What it signed counts no more
     Drop {
         /// The fingerprint, or the name
@@ -302,7 +317,9 @@ fn run(cli: Cli) -> Result<bool> {
         Some(Command::Define { name }) => define(&repo, &name).map(|()| true),
         Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier.into(), yes),
         Some(Command::Signer { step: None }) => list_signers(&repo).map(|()| true),
-        Some(Command::Signer { step: Some(step) }) => change_signers(&repo, step),
+        Some(Command::Signer { step: Some(step) }) => {
+            change_signers(&repo, step, cli.key.as_deref())
+        }
         Some(Command::Trust { number }) => settle_trust(&repo, number.as_deref()),
         Some(Command::Init { key, user, until }) => init(&repo, &key, &user, until).map(|()| true),
     }
@@ -551,7 +568,7 @@ fn set_tier(repo: &Repo, path: &Path, to: Tier, yes: bool) -> Result<bool> {
         );
     };
     let change = plan(&text, &paths, &found, to)?;
-    write_after_asking(repo, &change, yes)
+    write_after_asking(&change, yes, || change.write(repo))
 }
 
 fn list_signers(repo: &Repo) -> Result<()> {
@@ -628,7 +645,7 @@ fn asks(question: &str) -> Result<bool> {
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
-fn change_signers(repo: &Repo, step: SignerCommand) -> Result<bool> {
+fn change_signers(repo: &Repo, step: SignerCommand, signing: Option<&Path>) -> Result<bool> {
     let (step, yes) = match step {
         SignerCommand::Add {
             name,
@@ -661,13 +678,21 @@ fn change_signers(repo: &Repo, step: SignerCommand) -> Result<bool> {
             (Step::Limit { name, only }, yes)
         }
         SignerCommand::Retire { who, yes } => (Step::Retire(who), yes),
+        SignerCommand::Rotate { key, until, yes } => {
+            (signers::rotation(repo, signing, &key, until)?, yes)
+        }
         SignerCommand::Drop { who, yes } => (Step::Drop(who), yes),
     };
-    write_after_asking(repo, &signers::plan(repo, &step)?, yes)
+    let change = signers::plan(repo, &step)?;
+    write_after_asking(&change, yes, || signers::write(repo, &step, &change))
 }
 
 /// Says whether the file has it now.
-fn write_after_asking(repo: &Repo, change: &Change, yes: bool) -> Result<bool> {
+fn write_after_asking(
+    change: &Change,
+    yes: bool,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     let file = change.file();
     for (_, row) in change_rows(change) {
         println!("{row}");
@@ -679,7 +704,7 @@ fn write_after_asking(repo: &Repo, change: &Change, yes: bool) -> Result<bool> {
         println!("Nothing was written.");
         return Ok(false);
     }
-    change.write(repo)?;
+    write()?;
     println!("\nWrote {file}. Run `countersign` to review and sign it before a release.");
     Ok(true)
 }

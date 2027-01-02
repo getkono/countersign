@@ -381,12 +381,16 @@ Nothing in an ECDSA signature tells whether a TPM or a file holds the key. Whoev
 vouches for that. A security key that wants a touch for each signature is the best
 protection from programs that run as you, but `countersign` does not check that it asked for one.
 
-To rotate a key, which takes two signatures and no new audit:
+To rotate the key you sign with, which takes one signature and no new audit, first merge every branch with audits by
+the old key. Then:
 
-1. `countersign signer add octocat ~/.ssh/new.pub`, then sign the list with the old key.
-2. `git config countersign.key ~/.ssh/new`, and sign with the new one from now on.
-3. Once every branch with audits by the old key is merged, `countersign signer retire SHA256:…`, and sign the list
-   with the new key. If that one does not work, you find out while the old one still does.
+1. `countersign signer rotate ~/.ssh/new`, or `R` in the `S` view of the review. The new key signs something first, so
+   you find out when it does not work. It goes on the list, and the old one is retired.
+2. Sign the list in the review, with the old key. That sets `git config countersign.key` to the new one in this clone.
+   Commit `.countersign/`.
+
+If somebody else has to sign the list, because of `only`, the key changes when you open the review after that. In
+another clone, set `countersign.key` yourself.
 
 A retired key signs nothing new, and what it signed before still counts. A date could be made up, so the record that
 approves this change names each of those records, and the review lists them before you sign. A record that comes in
@@ -400,7 +404,7 @@ an earlier date. This also means that an old release can fail when you check it 
 
 An end date does not stop a thief. A key without `only` may change this list, its own last day included.
 
-`countersign signer` prints the list, and `signer add`, `until`, `limit`, `retire` and `drop` change it after showing the
+`countersign signer` prints the list, and `signer add`, `until`, `limit`, `retire`, `rotate` and `drop` change it after showing the
 edit. In the review, `S` does the same. Commit a signed list before you change it again: each change is checked
 against the one before.
 

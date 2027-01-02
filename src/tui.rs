@@ -13,7 +13,7 @@ use countersign_core::history::History;
 use countersign_core::key::Key;
 use countersign_core::notes::{self, Note};
 use countersign_core::record::{self, Body, Kind, Pin};
-use countersign_core::signers::today;
+use countersign_core::signers::{key_file, rotation, today};
 use countersign_core::trust::Memory;
 use countersign_core::visible::{GAP, visible_line, visible_path};
 use countersign_core::watch::{self, Watch};
@@ -283,6 +283,8 @@ pub enum Flow {
     Configured(&'static str),
     /// An edit of a control file was undone or redone, as the message says. Read the repository again.
     Undone,
+    /// Try out the key in this file, to put it in the place of the one that signs here.
+    Rotate(PathBuf),
     /// The signers are trusted from now on. Read the repository again, and say so.
     Trusted,
     /// Open the selected file in an editor, then read the repository again.
@@ -1708,8 +1710,8 @@ impl App {
     fn draw_keys(&mut self, frame: &mut Frame, area: Rect) {
         match &self.mode {
             Mode::Signers(board) if !board.asks() => {
-                let keys = " a add a key, l limit to areas, u last day, r retire, d drop, t trust, esc to leave";
-                frame.render_widget(keys.fg(MUTED), area);
+                let keys = " a add, l limit, u last day, r retire, d drop, R rotate yours, t trust, esc to leave";
+                frame.render_widget(cut_to(keys.fg(MUTED).into(), area.width), area);
                 return;
             }
             Mode::Reason(_) | Mode::Note(_) | Mode::Signers(_) => {
@@ -2273,7 +2275,7 @@ fn read(repo: &Repo, rev: Option<&str>) -> Result<Read> {
     Ok((report, checkout))
 }
 
-pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
+pub fn run(repo: Repo, rev: Option<&str>, mut key: Option<PathBuf>) -> Result<()> {
     let root = repo.root.clone();
     let memory = Memory::here()?;
     let show = |(report, checkout): Read| {
@@ -2286,6 +2288,8 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
     };
     let open = || read(&Repo { root: root.clone() }, rev).and_then(show);
     let mut app = open()?;
+    // Somebody else may have signed the list.
+    app.switch_key(&mut key);
     app.read_names();
     let watch = {
         let (one, two) = (root.clone(), root.clone());
@@ -2384,6 +2388,13 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                 let (color, read) = reload(&mut app);
                 app.message = Some((color, format!("{said} {read}")));
             }
+            Flow::Rotate(file) => {
+                // As for signing.
+                stop();
+                let step = rotation(&app.repo, key.as_deref(), &file, None);
+                terminal = start();
+                app.rotate(step);
+            }
             Flow::Trusted => {
                 let (_, read) = reload(&mut app);
                 let text = format!("You trust these signers now, on this computer. {read}");
@@ -2417,6 +2428,7 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                             watch.was_read();
                             let old = std::mem::replace(&mut app, fresh);
                             app.after_signing(old, count);
+                            app.switch_key(&mut key);
                         }
                         Err(err) => break Err(err),
                     },
@@ -2454,12 +2466,7 @@ fn stop() {
 fn sign(app: &mut App, key: Option<&Path>) -> Result<usize> {
     let key = match key {
         Some(key) => key.to_owned(),
-        None => app
-            .repo
-            .line(&["config", "--type=path", "--get", "countersign.key"])
-            .map(PathBuf::from)
-            .ok()
-            .context("no signing key; pass --key or run `git config countersign.key <path>`")?,
+        None => key_file(&app.repo)?,
     };
     println!("Signing {} files with {}", app.marked(), key.display());
     app.sign(&key)

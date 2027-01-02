@@ -12,7 +12,7 @@ use countersign_core::config::{CONFIG, Config, LISTS, RECORDS, SIGNERS, Tier};
 use countersign_core::git::{Behind, Repo};
 use countersign_core::key::{self, Key};
 use countersign_core::record::{self, Body, Kind, Pin};
-use countersign_core::signers::today;
+use countersign_core::signers::{rotation, today};
 use countersign_core::trust::{Memory, VARIABLE};
 use jiff::{SignedDuration, Timestamp};
 use ratatui::Terminal;
@@ -5626,6 +5626,282 @@ fn the_tui_changes_who_may_sign() {
     assert!(said.contains("is on the list twice"), "{said}");
 }
 
+/// The file that `git config` has under `name` in the clone.
+fn set_key(repo: &Fixture, name: &str) -> Option<PathBuf> {
+    let file = repo.repo().line(&["config", "--local", "--get", name]);
+    file.ok().map(PathBuf::from)
+}
+
+/// Sign here with the key `name` from now on.
+fn signs_with(repo: &Fixture, name: &str) {
+    let key = repo.key(name);
+    repo.git(&["config", "countersign.key", key.to_str().unwrap()]);
+}
+
+#[test]
+fn a_key_is_rotated_in_one_step_from_the_command_line() {
+    let repo = Fixture::audited("sha256");
+    signs_with(&repo, "alice");
+    // What alice signs on a branch is not there when the list is signed.
+    repo.git(&["checkout", "-q", "-b", "lane"]);
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    repo.commit("audit");
+    repo.git(&["checkout", "-q", "master"]);
+
+    let before = list_of(&repo);
+    let (code, said) = asked(&repo, ".", "signer", &["rotate", "../bob"], "n\n");
+    assert_eq!(code, 1, "{said}");
+    for part in [
+        &format!("sign in place of {}", repo.fingerprint("alice")),
+        "The old key signed 1 record, which counts on",
+        "on a branch that is not merged here yet will not count",
+        "Once the list is signed, the review here sets `git config countersign.key` to /",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // Bob's key signed something a moment ago, so it works.
+    assert!(!said.contains("ever signed here"), "{said}");
+    assert_eq!(list_of(&repo), before);
+    assert_eq!(set_key(&repo, "countersign.nextKey"), None);
+
+    let args = ["rotate", "../bob", "--until", "2030-01-31", "--yes"];
+    let (code, said) = asked(&repo, ".", "signer", &args, "");
+    assert_eq!(code, 0, "{said}");
+    let (old, new) = (repo.public("alice"), repo.public("bob"));
+    let list = list_of(&repo);
+    assert!(list.contains(&format!("keys = [\"{new}\"]")), "{list}");
+    assert!(list.contains(&format!("retired = [\"{old}\"]")), "{list}");
+    assert!(list.contains("= 2030-01-31"), "{list}");
+
+    // Nothing changes until the list is signed, and that is one signature by the old key.
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    assert!(!app.switch_key(&mut None));
+    assert_eq!(set_key(&repo, "countersign.key"), Some(repo.key("alice")));
+    assert_eq!(repo.waiting(), [SIGNERS]);
+    press(&mut app, "a");
+    assert_eq!(app.sign(&repo.key("alice")).unwrap(), 1);
+    let mut fresh = App::new(repo.repo(), repo.report(), "HEAD");
+    fresh.after_signing(app, 1);
+    assert!(fresh.switch_key(&mut None));
+    let said = screen_at(&mut fresh, 400);
+    assert!(said.contains("Signed 1 file."), "{said}");
+    assert!(said.contains("From now on you sign with /"), "{said}");
+    let key = set_key(&repo, "countersign.key").unwrap();
+    assert!(key.is_absolute());
+    assert_eq!(Key::read(&key).unwrap().line(), new);
+    assert_eq!(set_key(&repo, "countersign.nextKey"), None);
+    assert!(!fresh.switch_key(&mut None));
+    assert_eq!(repo.cli(&["check"]).0, 0);
+    repo.commit("rotate");
+
+    repo.git(&["merge", "-q", "-m", "merge", "lane"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    assert!(repo.cli(&["check"]).1.contains("was not there when it was"));
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.cli(&["check"]).0, 0);
+}
+
+#[test]
+fn a_key_is_rotated_only_for_one_that_works_and_in_place_of_the_one_that_signs() {
+    let repo = Fixture::new("sha256");
+    let refused = |args: &[&str], why: &str| {
+        let before = list_of(&repo);
+        let (code, said) = repo.cli(args);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(why), "{why}: {said}");
+        assert_eq!(list_of(&repo), before);
+        assert_eq!(set_key(&repo, "countersign.nextKey"), None);
+    };
+    let rotate = ["signer", "rotate", "../bob", "--yes"];
+    refused(&rotate, "no signing key");
+    signs_with(&repo, "alice");
+    refused(&rotate, "nobody has signed .countersign/signers.toml yet");
+    repo.sign_all("alice");
+    repo.commit("audit");
+    refused(
+        &["signer", "rotate", "../alice.pub", "--yes"],
+        "has the key that signs here now",
+    );
+    refused(
+        &["--key", "../bob", "signer", "rotate", "../alice", "--yes"],
+        "which is not the key of --key",
+    );
+    // Only the public half is there, and no agent.
+    fs::rename(repo.key("bob"), repo.key("gone")).unwrap();
+    refused(
+        &["signer", "rotate", "../bob.pub", "--yes"],
+        "cannot sign here, so nothing was written",
+    );
+    fs::rename(repo.key("gone"), repo.key("bob")).unwrap();
+    signs_with(&repo, "bob");
+    refused(
+        &["signer", "rotate", "../alice", "--yes"],
+        "is not on the list",
+    );
+
+    // With --key alone there is nothing in `git config` to go by.
+    repo.git(&["config", "--unset", "countersign.key"]);
+    let (code, said) = repo.cli(&["--key", "../alice", "signer", "rotate", "../bob", "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    assert!(App::new(repo.repo(), repo.report(), "HEAD").switch_key(&mut None));
+    assert!(set_key(&repo, "countersign.key").unwrap().ends_with("bob"));
+}
+
+#[test]
+fn a_limited_key_is_rotated_once_somebody_else_signed_the_list() {
+    let repo = limited();
+    signs_with(&repo, "bob");
+    assert!(make_carol(&repo, &["-t", "ecdsa", "-b", "384"]));
+    // It may be on the list already, next to the old one.
+    let (code, said) = repo.cli(&["signer", "add", "bob", "../carol", "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    let (code, said) = repo.cli(&["signer", "rotate", "../carol", "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("somebody without `only` has to sign it"),
+        "{said}"
+    );
+    assert_eq!(list_of(&repo).matches(&repo.public("carol")).count(), 1);
+    assert!(!App::new(repo.repo(), repo.report(), "HEAD").switch_key(&mut None));
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    assert!(App::new(repo.repo(), repo.report(), "HEAD").switch_key(&mut None));
+    assert!(
+        set_key(&repo, "countersign.key")
+            .unwrap()
+            .ends_with("carol")
+    );
+}
+
+#[test]
+fn the_key_of_the_command_line_stays_unless_it_was_rotated() {
+    let repo = limited();
+    signs_with(&repo, "bob");
+    assert!(make_carol(&repo, &["-t", "ecdsa", "-b", "384"]));
+    let (code, said) = repo.cli(&["signer", "rotate", "../carol", "--yes"]);
+    assert_eq!(code, 0, "{said}");
+
+    // Alice signs the list here with --key, and it is not her key that was rotated.
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let mut asked = Some(repo.key("alice"));
+    assert!(!app.switch_key(&mut asked));
+    assert_eq!(asked, Some(repo.key("alice")));
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    assert!(app.switch_key(&mut asked));
+    assert_eq!(asked, Some(repo.key("alice")));
+    let now = set_key(&repo, "countersign.key").unwrap();
+    assert!(now.ends_with("carol"));
+    let said = screen_at(&mut app, 400);
+    assert!(said.contains("here without --key."), "{said}");
+
+    // The rotated key signs nothing any more, so --key must not go on naming it.
+    for (name, stays) in [("bob", false), ("carol", true), ("none", true)] {
+        signs_with(&repo, "bob");
+        let next = repo.key("carol");
+        repo.git(&["config", "countersign.nextKey", next.to_str().unwrap()]);
+        let mut asked = Some(repo.key(name));
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        assert!(app.switch_key(&mut asked), "{name}");
+        assert_eq!(asked, stays.then(|| repo.key(name)), "{name}");
+    }
+}
+
+#[test]
+fn a_next_key_that_cannot_be_read_is_said_in_red_and_changes_no_key() {
+    let repo = Fixture::audited("sha256");
+    signs_with(&repo, "alice");
+    let (code, said) = repo.cli(&["signer", "rotate", "../bob", "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+
+    let fails = |why: &str| {
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        let mut asked = Some(repo.key("alice"));
+        assert!(!app.switch_key(&mut asked));
+        assert_eq!(asked, Some(repo.key("alice")));
+        let mut terminal = Terminal::new(TestBackend::new(400, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let cells = terminal.backend().buffer().content().iter();
+        let red = cells.filter(|cell| cell.fg == RED);
+        let red: String = red.map(|cell| cell.symbol()).collect();
+        for part in ["`git config countersign.nextKey` has the key", why] {
+            assert!(red.contains(part), "{part}: {red}");
+        }
+        assert_eq!(set_key(&repo, "countersign.key"), Some(repo.key("alice")));
+        assert!(set_key(&repo, "countersign.nextKey").is_some());
+    };
+    fs::rename(repo.key("bob"), repo.key("gone")).unwrap();
+    fails("could not read");
+    fs::write(repo.key("bob"), "no key").unwrap();
+    fails("cannot sign here");
+
+    // Once the file is back, the next review switches.
+    fs::rename(repo.key("gone"), repo.key("bob")).unwrap();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    assert!(app.switch_key(&mut None));
+    assert!(set_key(&repo, "countersign.key").unwrap().ends_with("bob"));
+    assert_eq!(set_key(&repo, "countersign.nextKey"), None);
+}
+
+#[test]
+fn the_tui_rotates_the_key_that_signs() {
+    let repo = Fixture::audited("sha256");
+    signs_with(&repo, "alice");
+    let before = list_of(&repo);
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "S");
+    assert!(screen(&mut app).contains("R rotate yours"));
+    press(&mut app, "R");
+    assert!(screen(&mut app).contains("Rotate your key"));
+    assert_eq!(press(&mut app, "\n"), Flow::Stay);
+    assert!(screen(&mut app).contains("type the path of a key"));
+    let home = std::env::home_dir().unwrap();
+    assert_eq!(press(&mut app, "~/k\n"), Flow::Rotate(home.join("k")));
+
+    // One that does not work can be typed again.
+    let none = rotation(&repo.repo(), None, &repo.key("none"), None);
+    app.rotate(none);
+    let said = screen_at(&mut app, 200);
+    assert!(said.contains("could not read"), "{said}");
+    assert!(said.contains("File? ~/k"), "{said}");
+
+    app.rotate(rotation(&repo.repo(), None, &repo.key("bob"), None));
+    let said = screen(&mut app);
+    for part in ["Write this?", "in place of SHA256:", "will not count"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!(list_of(&repo), before);
+    assert_eq!(press(&mut app, "y"), Flow::Configured(SIGNERS));
+    assert!(list_of(&repo).contains("retired = ["));
+
+    let mut app = configured(&repo, app);
+    press(&mut app, "na");
+    assert_eq!(app.sign(&repo.key("alice")).unwrap(), 1);
+    let mut fresh = App::new(repo.repo(), repo.report(), "HEAD");
+    fresh.after_signing(app, 1);
+    assert!(fresh.switch_key(&mut None));
+    assert_eq!(set_key(&repo, "countersign.key"), Some(repo.key("bob")));
+}
+
+#[test]
+fn a_rotation_that_was_undone_changes_no_key() {
+    let repo = Fixture::audited("sha256");
+    signs_with(&repo, "alice");
+    let before = list_of(&repo);
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "SR");
+    app.rotate(rotation(&repo.repo(), None, &repo.key("bob"), None));
+    assert_eq!(press(&mut app, "y"), Flow::Configured(SIGNERS));
+    let mut app = configured(&repo, app);
+    app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(list_of(&repo), before);
+    assert!(!App::new(repo.repo(), repo.report(), "HEAD").switch_key(&mut None));
+    assert_eq!(set_key(&repo, "countersign.key"), Some(repo.key("alice")));
+}
+
 #[test]
 fn an_edit_is_not_written_over_a_config_that_changed() {
     let repo = Fixture::audited("sha256");
@@ -6607,7 +6883,8 @@ fn next_action(action: Action) -> Option<Action> {
         Action::Limit => Action::Until,
         Action::Until => Action::Retire,
         Action::Retire => Action::Drop,
-        Action::Drop => Action::All,
+        Action::Drop => Action::Rotate,
+        Action::Rotate => Action::All,
         Action::All => Action::From,
         Action::From => return None,
     })
@@ -6753,7 +7030,7 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
         (Confirm, Action::Yes) => Some((Tree, Flow::Configured(CONFIG))),
         (Trust, Action::Yes) => Some((Tree, Flow::Trusted)),
         (Leave, Action::Yes) => Some((Tree, Flow::Quit)),
-        (Signers, Action::Add | Action::Limit | Action::Until) => to(Ask),
+        (Signers, Action::Add | Action::Limit | Action::Until | Action::Rotate) => to(Ask),
         // Nobody else would be left, so there is no edit to show.
         (Signers, Action::Retire | Action::Drop) => stays,
         (Signers, Action::Trust) => to(Trust),

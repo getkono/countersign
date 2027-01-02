@@ -187,7 +187,12 @@ impl App {
         match action {
             Action::Close => return Flow::Stay,
             Action::Yes if !confirm.change.is_empty() => {
-                return match confirm.change.write(&self.repo) {
+                let change = &confirm.change;
+                let written = match &confirm.wish {
+                    Wish::Tier(..) => change.write(&self.repo),
+                    Wish::Signers(step) => signers::write(&self.repo, step, change),
+                };
+                return match written {
                     Ok(()) => {
                         let file = confirm.change.file();
                         self.edited(confirm.change);
