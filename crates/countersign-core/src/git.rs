@@ -342,13 +342,23 @@ impl Repo {
         if asked.is_empty() {
             return Ok(BTreeMap::new());
         }
+        // `rev-list --objects` would do, but it looks into equal folders only once, and so misses files below
+        // the second. The rest is here because the settings of `git log` could change what it prints.
         let args = [
             "--literal-pathspecs",
-            "rev-list",
+            "log",
             "--all",
             "--full-history",
-            "--objects",
-            "--no-object-names",
+            "--format=",
+            "--raw",
+            "-r",
+            "--root",
+            "--diff-merges=separate",
+            "--no-abbrev",
+            "--no-renames",
+            "--no-follow",
+            "--no-show-signature",
+            "--no-color",
             "--stdin",
         ];
         let mut child = Command::new("git")
@@ -365,10 +375,14 @@ impl Repo {
         let out = child.wait_with_output()?;
         written?;
         if !out.status.success() {
-            bail!("git rev-list failed");
+            bail!("git log failed");
         }
-        // Commits and folders are among them, and `digests` leaves those out.
-        let ids = text(out.stdout)?.lines().map(str::to_owned).collect();
+        // `:old-mode new-mode old-id new-id status`, a tab and the path, which need not be UTF-8. An ID of only
+        // zeros, for no file, and the commit of a submodule are no blobs, and `digests` leaves those out.
+        let out = String::from_utf8_lossy(&out.stdout);
+        let changes = out.lines().filter_map(|line| line.strip_prefix(':'));
+        let ids = changes.flat_map(|line| line.split(' ').skip(2).take(2));
+        let ids = ids.map(str::to_owned).collect();
         let found = self.digests(ids)?.into_iter();
         Ok(found.map(|(id, sha256)| (sha256, id)).collect())
     }

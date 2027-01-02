@@ -576,6 +576,60 @@ fn the_signers_can_change_after_a_move_to_another_kind_of_blob_id() {
 }
 
 #[test]
+fn files_in_equal_folders_are_shown_after_a_move_to_another_kind_of_blob_id() {
+    moving(|repo, to| {
+        for path in ["a/x/one", "a/x/two", "a/y/one", "a/y/two"] {
+            repo.write(path, &format!("old {}\n", &path[4..]));
+        }
+        repo.commit("equal folders");
+        repo.sign_all("alice");
+        repo.commit("audit");
+        repo.move_to(to);
+        // One file of each, so that neither folder alone has the old content of both.
+        for path in ["a/x/one", "a/y/two"] {
+            repo.write(path, "new\n");
+        }
+        repo.commit("edit");
+        // What `git log` prints for a person must not get in the way.
+        for setting in ["log.follow", "log.showSignature", "diff.renames"] {
+            repo.git(&["config", setting, "true"]);
+        }
+        repo.git(&["config", "log.showRoot", "false"]);
+        repo.git(&["config", "color.ui", "always"]);
+        assert_eq!(repo.waiting(), ["a/x/one", "a/y/two"]);
+        let app = &mut App::new(repo.repo(), repo.report(), "HEAD");
+        let shown = screen(app);
+        assert!(shown.contains("-old one"), "{shown}");
+        press(app, "n");
+        let shown = screen(app);
+        assert!(shown.contains("-old two"), "{shown}");
+    });
+}
+
+#[test]
+fn content_that_only_a_merge_has_is_found_after_a_move_to_another_kind_of_blob_id() {
+    moving(|repo, to| {
+        // Merges alone bring it in and take it away again.
+        let merge = |text: &str| {
+            repo.git(&["checkout", "-q", "-B", "side"]);
+            repo.write("b/other.rs", text);
+            repo.commit("side");
+            repo.git(&["checkout", "-q", "master"]);
+            repo.git(&["merge", "-q", "--no-ff", "--no-commit", "side"]);
+            repo.write("a/one.rs", text);
+            repo.commit("merge");
+        };
+        merge("fn merged() {}\n");
+        repo.sign_all("alice");
+        repo.commit("audit");
+        repo.move_to(to);
+        merge("fn later() {}\n");
+        let shown = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+        assert!(shown.contains("-fn merged() {}"), "{shown}");
+    });
+}
+
+#[test]
 fn a_move_to_another_kind_of_blob_id_approves_nothing_new() {
     // Content that was not audited, a record without a SHA-256, and one with the wrong one.
     let wrong = |text: &str| without_sha256(text) + &format!("sha256 = \"{}\"\n", "0".repeat(64));
