@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use countersign_core::audit::{self, Exact, File, Report, Version};
 use countersign_core::config::{CONFIG, Config, SIGNERS, Tier};
 use countersign_core::git::{Behind, Checkout, Repo, SUBMODULE, sha256};
@@ -48,6 +48,7 @@ mod search;
 mod signers;
 mod tier;
 mod trust;
+mod undo;
 mod versions;
 
 pub use action::{Action, State};
@@ -59,6 +60,7 @@ use search::Search;
 use signers::Board;
 use tier::{Choice, Confirm};
 use trust::{Known, Shown};
+use undo::Undo;
 use versions::Versions;
 
 pub const ACCENT: Color = Color::Rgb(137, 180, 250);
@@ -91,6 +93,7 @@ H              who audited it when, and compare versions
 r              read the checkout again now
 e              open your editor at the file
 M              all notes
+ctrl-z ctrl-y  undo, redo
 S              who may sign, and whether you trust them
 V              the version, and how it was built
 pgup pgdn      scroll the file beside the tree
@@ -116,6 +119,7 @@ ctrl-o         back to before the jump
                (or backspace)
 o              the outline: choose, enter to go there
 m              write a note on this line
+ctrl-z ctrl-y  undo, redo
 e              open your editor at this line
 b              compare with another version of the file
 d              old and new side by side, or in one column
@@ -185,7 +189,7 @@ struct Node {
     reviewed: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Mark {
     Audit,
     Waive(String),
@@ -245,6 +249,8 @@ pub enum Flow {
     Reload,
     /// This control file was edited. Read the repository again, and say so.
     Configured(&'static str),
+    /// An edit of a control file was undone or redone, as the message says. Read the repository again.
+    Undone,
     /// The signers are trusted from now on. Read the repository again, and say so.
     Trusted,
     /// Open the selected file in an editor, then read the repository again.
@@ -280,6 +286,7 @@ pub struct App {
     marks: BTreeMap<usize, Mark>,
     /// Reasons to withdraw the last audited version. That version may not be the one a mark is for.
     withdrawals: BTreeMap<usize, String>,
+    undo: Undo,
     /// By node. They are kept, so going back to a file finds it as it was left.
     previews: BTreeMap<usize, Preview>,
     /// Files shown whole although they were audited before.
@@ -353,6 +360,7 @@ impl App {
             top: 0,
             marks: BTreeMap::new(),
             withdrawals: BTreeMap::new(),
+            undo: Undo::default(),
             previews: BTreeMap::new(),
             whole: BTreeSet::new(),
             against: BTreeMap::new(),
@@ -416,11 +424,12 @@ impl App {
         let open = std::mem::replace(&mut old.mode, Mode::Browse);
         let trust_changed = self.keep_trust(&old, matches!(open, Mode::Trust(_)));
         // An audited file is only marked to repair the history, and that may be done by now.
-        let audited = |index: &usize| {
-            let state = &old.report.files[*index].state;
+        let audited = |index: usize| {
+            let state = &old.report.files[index].state;
             matches!(state, audit::State::Audited { .. })
         };
-        if old.marks.keys().any(audited) {
+        let in_steps = old.undo.marked().filter_map(|path| old.file(path));
+        if old.marks.keys().copied().chain(in_steps).any(audited) {
             self.history = History::load(&self.repo).ok();
         }
         let place = old.place();
@@ -505,6 +514,7 @@ impl App {
         {
             self.go_to(number, Some(above));
         }
+        self.keep_steps(std::mem::take(&mut old.undo));
         self.keep_open(open, trust_changed);
         if matches!(self.mode, Mode::Browse) && self.is_news {
             self.open_trust();
@@ -613,6 +623,7 @@ impl App {
         if !lost.is_empty() {
             news.push(lost_marks(&lost));
         }
+        news.extend(self.undo.said_dropped());
         self.message = if news.is_empty() {
             message.or(self.message.take())
         } else {
@@ -809,11 +820,11 @@ impl App {
             return;
         };
         if matches!(self.marks.get(&index), Some(Mark::Audit)) {
-            self.marks.remove(&index);
+            self.say(index, |said| said.mark = None);
             return;
         }
         // Stay here, so nobody loses their place or signs a file they have not seen.
-        self.marks.insert(index, Mark::Audit);
+        self.say(index, |said| said.mark = Some(Mark::Audit));
         if let Some(version) = self.against.get(&self.selected) {
             let text = format!(
                 "Marked as audited, but you see what changed since the {}.",
@@ -834,7 +845,7 @@ impl App {
             return;
         };
         if matches!(self.marks.get(&index), Some(Mark::Waive(_))) {
-            self.marks.remove(&index);
+            self.say(index, |said| said.mark = None);
         } else {
             self.ask_why(Kind::Waive, index);
         }
@@ -842,9 +853,12 @@ impl App {
 
     /// Ask why the last audit of the selected file is withdrawn, or do not withdraw it after all.
     fn withdraw(&mut self) {
-        if let Some(index) = self.markable(Kind::Withdraw)
-            && self.withdrawals.remove(&index).is_none()
-        {
+        let Some(index) = self.markable(Kind::Withdraw) else {
+            return;
+        };
+        if self.withdrawals.contains_key(&index) {
+            self.say(index, |said| said.withdrawal = None);
+        } else {
             self.ask_why(Kind::Withdraw, index);
         }
     }
@@ -869,11 +883,10 @@ impl App {
             Action::Accept if !asked.reason.trim().is_empty() => {
                 if let Some(index) = self.file(&asked.about.version.path) {
                     let reason = asked.reason.trim().to_owned();
-                    if asked.kind == Kind::Withdraw {
-                        self.withdrawals.insert(index, reason);
-                    } else {
-                        self.marks.insert(index, Mark::Waive(reason));
-                    }
+                    self.say(index, |said| match asked.kind {
+                        Kind::Withdraw => said.withdrawal = Some(reason),
+                        _ => said.mark = Some(Mark::Waive(reason)),
+                    });
                 }
                 return Flow::Stay;
             }
@@ -1072,17 +1085,30 @@ impl App {
             bail!(untrusted);
         }
         let lost = self.look_again().context("nothing was signed")?;
-        if !lost.is_empty() {
-            bail!("{} Nothing was signed.", lost_marks(&lost));
-        }
-        if !self.trusts() {
-            bail!(untrusted);
-        }
+        let signed = if !lost.is_empty() {
+            Err(anyhow!("{} Nothing was signed.", lost_marks(&lost)))
+        } else if !self.trusts() {
+            Err(anyhow!(untrusted))
+        } else {
+            self.sign_marked(key, &fingerprint)
+        };
+        // Steps may be gone without any mark being lost.
+        signed.map_err(|err| match self.undo.said_dropped() {
+            Some(steps) => {
+                let err = format!("{err:#}");
+                anyhow!("{}. {steps}", err.trim_end_matches('.'))
+            }
+            None => err,
+        })
+    }
+
+    /// Sign what is marked, as it was read last. Returns how many files that were.
+    fn sign_marked(&mut self, key: &Path, fingerprint: &str) -> Result<usize> {
         let bodies = self.bodies();
-        self.may_sign(&fingerprint, &bodies)?;
+        self.may_sign(fingerprint, &bodies)?;
         // What this key signed just now.
         let mut signed = Vec::new();
-        for mut body in apart(bodies, &fingerprint) {
+        for mut body in apart(bodies, fingerprint) {
             let own = body.frozen.iter_mut().find(|f| f.key == fingerprint);
             if let Some(own) = own {
                 own.records.append(&mut signed);
@@ -1662,6 +1688,12 @@ impl App {
         // Last, because it is the one to miss least on a narrow screen.
         button(Action::Tier { all: false }, "t", "tier", MUTED);
         button(Action::History, "H", "history", MUTED);
+        if self.undo.can_undo() {
+            button(Action::Undo, "ctrl-z", "undo", MUTED);
+        }
+        if self.undo.can_redo() {
+            button(Action::Redo, "ctrl-y", "redo", MUTED);
+        }
         self.buttons = buttons;
         frame.render_widget(Line::from(spans), area);
     }
@@ -1871,8 +1903,8 @@ fn count(number: usize, what: &str) -> String {
     format!("{number} {what}{plural}")
 }
 
-/// Which files lost their marks, in a sentence.
-fn lost_marks(paths: &[String]) -> String {
+/// These paths with commas between them.
+fn named(paths: &[String]) -> String {
     /// More than this many are only counted, so that the rest of the message stays in view.
     const NAMED: usize = 5;
     let named = paths.iter().take(NAMED).map(|path| visible_path(path));
@@ -1880,7 +1912,12 @@ fn lost_marks(paths: &[String]) -> String {
     if paths.len() > NAMED {
         named += &format!(" and {} more", paths.len() - NAMED);
     }
-    format!("{named} changed and lost the mark.")
+    named
+}
+
+/// Which files lost their marks, in a sentence.
+fn lost_marks(paths: &[String]) -> String {
+    format!("{} changed and lost the mark.", named(paths))
 }
 
 fn pane(title: String, color: Color) -> Block<'static> {
@@ -2014,10 +2051,12 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
             watch.was_read();
             let old = std::mem::replace(app, fresh);
             let lost = app.resume(old);
+            let marks = (!lost.is_empty()).then(|| lost_marks(&lost));
+            let lost: Vec<String> = marks.into_iter().chain(app.undo.said_dropped()).collect();
             if lost.is_empty() {
                 (GREEN, "Read the checkout again.".to_owned())
             } else {
-                let lost = lost_marks(&lost);
+                let lost = lost.join(" ");
                 (AMBER, format!("Read the checkout again. {lost}"))
             }
         }
@@ -2079,6 +2118,11 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                 let text = format!("Wrote {file}. Review and sign it before a release. {read}");
                 app.message = Some((color, text));
             }
+            Flow::Undone => {
+                let said = app.message.take().map_or(String::new(), |(_, said)| said);
+                let (color, read) = reload(&mut app);
+                app.message = Some((color, format!("{said} {read}")));
+            }
             Flow::Trusted => {
                 let (_, read) = reload(&mut app);
                 let text = format!("You trust these signers now, on this computer. {read}");
@@ -2106,23 +2150,17 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                 stop();
                 let signed = sign(&mut app, key.as_deref());
                 watch.was_read();
-                let message = match signed {
+                match signed {
                     Ok(count) => match open() {
                         Ok(fresh) => {
                             watch.was_read();
                             let old = std::mem::replace(&mut app, fresh);
-                            app.resume(old);
-                            let files = if count == 1 { "file" } else { "files" };
-                            let text = format!(
-                                "Signed {count} {files}. Commit .countersign/ to share it."
-                            );
-                            (GREEN, text)
+                            app.after_signing(old, count);
                         }
                         Err(err) => break Err(err),
                     },
-                    Err(err) => (RED, format!("{err:#}")),
-                };
-                app.message = Some(message);
+                    Err(err) => app.message = Some((RED, format!("{err:#}"))),
+                }
                 terminal = start();
             }
         }

@@ -115,6 +115,9 @@ pub enum Action {
     Audit,
     Waive,
     Withdraw,
+    /// Take back what was done last, or do it again.
+    Undo,
+    Redo,
     Sign,
     Tier {
         all: bool,
@@ -177,6 +180,10 @@ impl App {
         if ctrl && key == KeyCode::Char('c') {
             return Some(Action::Stop);
         }
+        // Never `y` or anything else that answers what is open.
+        if ctrl && matches!(key, KeyCode::Char('z' | 'y')) && !matches!(self.mode, Mode::Browse) {
+            return None;
+        }
         match &self.mode {
             Mode::Browse if ctrl => self.on_ctrl(key),
             Mode::Browse => self.on_browse_key(key),
@@ -212,6 +219,8 @@ impl App {
             KeyCode::Char('u') => Some(Action::Scroll(-self.page() / 2)),
             KeyCode::Char('o') | KeyCode::Backspace => Some(Action::Back),
             KeyCode::Char('w') => Some(Action::Swap),
+            KeyCode::Char('z') => Some(Action::Undo),
+            KeyCode::Char('y') => Some(Action::Redo),
             _ => None,
         }
     }
@@ -483,6 +492,8 @@ impl App {
             Action::Audit => self.audit(),
             Action::Waive => self.waive(),
             Action::Withdraw => self.withdraw(),
+            Action::Undo => return self.undo(false),
+            Action::Redo => return self.undo(true),
             Action::Sign => return self.ask_to_sign(),
             Action::Tier { all } => self.choose_tier(all),
             Action::Versions => self.choose_version(),

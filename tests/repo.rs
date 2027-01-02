@@ -5584,6 +5584,12 @@ fn the_tui_audits_again_what_the_history_lacks() {
     repo.commit("other");
     update(&repo, &mut app);
     assert!(screen(&mut app).contains("sign 1 marked"));
+    // Nor does a mark that was undone lose its way back.
+    ctrl(&mut app, 'z');
+    repo.write("b/other.rs", "// again\n");
+    repo.commit("other");
+    update(&repo, &mut app);
+    assert!(step(&mut app, 'y').contains("Redid: mark a/one.rs as audited."));
     let bodies = app.bodies();
     record::sign(&repo.repo(), &repo.key("alice"), &bodies[0], |_| true).unwrap();
     log(&repo, 0, &["was audited again"]);
@@ -5715,7 +5721,9 @@ fn next_action(action: Action) -> Option<Action> {
         Action::Search => Action::Audit,
         Action::Audit => Action::Waive,
         Action::Waive => Action::Withdraw,
-        Action::Withdraw => Action::Sign,
+        Action::Withdraw => Action::Undo,
+        Action::Undo => Action::Redo,
+        Action::Redo => Action::Sign,
         Action::Sign => Action::Tier { all: false },
         Action::Tier { .. } => Action::Versions,
         Action::Versions => Action::History,
@@ -5837,6 +5845,8 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
             | Action::Whole
             | Action::Split
             | Action::Audit
+            | Action::Undo
+            | Action::Redo
             | Action::Sign
             | Action::Notes => stays,
             Action::Search => to(Search),
@@ -6232,6 +6242,10 @@ fn nothing_is_signed_when_a_mark_no_longer_fits() {
             said.contains("a/one.rs changed and lost the mark. Nothing was signed."),
             "{said}"
         );
+        assert!(
+            said.contains("cannot be undone or redone any more: marks of a/one.rs."),
+            "{said}"
+        );
         assert_eq!(repo.records().len(), before, "{how}");
         let bodies = app.bodies();
         let left: Vec<&str> = bodies[0].files.iter().map(|pin| &*pin.path).collect();
@@ -6609,6 +6623,471 @@ fn a_file_is_compared_with_any_version_that_was_signed() {
 
 fn ctrl(app: &mut App, key: char) {
     app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL));
+}
+
+/// The paths that a signature would cover now, each with what it would say.
+fn marked(app: &App) -> Vec<String> {
+    let bodies = app.bodies();
+    let said = bodies.iter().flat_map(|body| {
+        let reason = body.reason.clone().unwrap_or_default();
+        let pins = body.files.iter();
+        pins.map(move |pin| format!("{:?} {} {reason}", body.kind, pin.path))
+    });
+    said.map(|said| said.trim_end().to_owned()).collect()
+}
+
+/// Press `ctrl` and `key`, and read the status line under the files.
+fn step(app: &mut App, key: char) -> String {
+    ctrl(app, key);
+    screen_at(app, 200)
+}
+
+#[test]
+fn marks_waivers_and_withdrawals_are_undone_and_redone() {
+    let repo = changed_one();
+    let mut app = checkout(&repo);
+    assert!(step(&mut app, 'z').contains("There is nothing to undo."));
+    assert!(step(&mut app, 'y').contains("There is nothing to redo."));
+
+    press(&mut app, "awsoon\nxbad\na");
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let states = [
+        vec![],
+        vec!["Audit a/one.rs"],
+        vec!["Waive a/one.rs soon"],
+        vec!["Waive a/one.rs soon", "Withdraw a/one.rs bad"],
+        vec!["Audit a/one.rs", "Withdraw a/one.rs bad"],
+    ];
+    let steps = [
+        "mark a/one.rs as audited.",
+        "mark a/one.rs as waived.",
+        "withdraw the last audit of a/one.rs.",
+        "mark a/one.rs as audited.",
+    ];
+    assert_eq!(marked(&app), states[4]);
+    for _ in 0..2 {
+        for at in (0..4).rev() {
+            let said = step(&mut app, 'z');
+            assert!(said.contains(&format!("Undid: {}", steps[at])), "{said}");
+            assert_eq!(marked(&app), states[at]);
+        }
+        assert!(step(&mut app, 'z').contains("nothing to undo"));
+        for at in 0..4 {
+            let said = step(&mut app, 'y');
+            assert!(said.contains(&format!("Redid: {}", steps[at])), "{said}");
+            assert_eq!(marked(&app), states[at + 1]);
+        }
+        assert!(step(&mut app, 'y').contains("nothing to redo"));
+    }
+
+    // Taking a mark or a withdrawal off is a step too.
+    press(&mut app, "ax");
+    assert_eq!(marked(&app), [""; 0]);
+    assert!(step(&mut app, 'z').contains("Undid: do not withdraw the last audit of a/one.rs."));
+    assert!(step(&mut app, 'z').contains("Undid: unmark a/one.rs."));
+    assert_eq!(marked(&app), states[4]);
+    // The buttons do the same. Something new ends what could be redone.
+    screen_at(&mut app, 200);
+    let said = screen_at(&mut app, 200);
+    assert!(said.contains("ctrl-z undo") && said.contains("ctrl-y redo"));
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        find(&said, "ctrl-y redo"),
+    );
+    assert_eq!(marked(&app), ["Withdraw a/one.rs bad"]);
+    press(&mut app, "a");
+    assert!(step(&mut app, 'y').contains("nothing to redo"));
+}
+
+#[test]
+fn undo_passes_over_moving_around_and_settings() {
+    let repo = changed_one();
+    let mut app = checkout(&repo);
+    screen(&mut app);
+    press(&mut app, "a.Gdz");
+    press(&mut app, "g");
+    let said = step(&mut app, 'z');
+    assert!(
+        said.contains("Undid: mark a/one.rs as audited.") && said.contains("╮╭"),
+        "{said}"
+    );
+    assert_eq!(app.bodies().len(), 0);
+    assert!(step(&mut app, 'z').contains("nothing to undo"));
+}
+
+#[test]
+fn undo_and_redo_answer_nothing_that_is_open() {
+    let signers = |repo: &Fixture| fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
+    in_states(Doing::Help, |repo, now| {
+        let mut app = doing(repo, now);
+        let (before, config, list) = (marked(&app), config_of(repo), signers(repo));
+        for key in ['z', 'y'] {
+            let key = KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(app.key(key), Flow::Stay, "{now:?}");
+            assert_eq!(app.state(), now);
+        }
+        assert_eq!(marked(&app), before, "{now:?}");
+        assert_eq!((config_of(repo), signers(repo)), (config, list), "{now:?}");
+    });
+}
+
+#[test]
+fn steps_about_a_file_that_changed_are_gone() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.write("a/two.rs", "fn two() { 2 }\n");
+    repo.commit("edit");
+    // Changed by a pull or on disk, while the steps are there to undo or to redo.
+    for (pulls, undone) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut app = checkout(&repo);
+        screen(&mut app);
+        press(&mut app, "ana");
+        assert_eq!(marked(&app), ["Audit a/one.rs", "Audit a/two.rs"]);
+        if undone {
+            ctrl(&mut app, 'z');
+            ctrl(&mut app, 'z');
+        }
+        if pulls {
+            pull(&repo, "a/one.rs", "fn one() { 3 }\n");
+        } else {
+            repo.write("a/one.rs", "fn one() { 4 }\n");
+        }
+        update(&repo, &mut app);
+        let said = screen_at(&mut app, 200);
+        assert!(
+            said.contains("These steps cannot be undone or redone any more: marks of a/one.rs."),
+            "{said}"
+        );
+        let (key, left) = if undone {
+            ('y', vec!["Audit a/two.rs"])
+        } else {
+            ('z', vec![])
+        };
+        assert!(step(&mut app, key).contains("mark a/two.rs as audited."));
+        assert!(step(&mut app, key).contains("There is nothing to"));
+        assert_eq!(marked(&app), left);
+        repo.git(&["checkout", "-q", "a"]);
+        repo.write("a/one.rs", "fn one() { 1 }\n");
+        repo.commit("back");
+    }
+
+    // A change of another file takes nothing away.
+    let mut app = checkout(&repo);
+    screen(&mut app);
+    press(&mut app, "a");
+    pull(&repo, "b/other.rs", "// new\n");
+    update(&repo, &mut app);
+    assert!(step(&mut app, 'z').contains("Undid: mark a/one.rs as audited."));
+}
+
+#[test]
+fn what_is_signed_cannot_be_undone() {
+    let repo = changed_one();
+    let mut app = checkout(&repo);
+    press(&mut app, "a");
+    assert_eq!(app.sign(&repo.key("alice")).unwrap(), 1);
+    let records = repo.records().len();
+    update(&repo, &mut app);
+    assert!(step(&mut app, 'z').contains("There is nothing to undo."));
+    assert_eq!(repo.records().len(), records);
+    assert_eq!(repo.waiting(), [""; 0]);
+}
+
+#[test]
+fn signing_says_which_steps_about_other_files_are_gone() {
+    // The other file changes before everything is read to sign, or after that.
+    for is_before in [true, false] {
+        let repo = changed_one();
+        repo.write("a/two.rs", "fn two() { 2 }\n");
+        repo.commit("edit");
+        let mut app = checkout(&repo);
+        screen(&mut app);
+        press(&mut app, "ana");
+        press(&mut app, "a");
+        assert_eq!(marked(&app), ["Audit a/one.rs"]);
+        let change = || repo.write("a/two.rs", "fn two() { 3 }\n");
+        if is_before {
+            change();
+        }
+        assert_eq!(app.sign(&repo.key("alice")).unwrap(), 1);
+        if !is_before {
+            change();
+        }
+        let mut fresh = checkout(&repo);
+        fresh.after_signing(app, 1);
+        let said = screen_at(&mut fresh, 220);
+        assert!(
+            said.contains("Signed 1 file. Commit .countersign/ to share it. These steps cannot")
+                && said.contains("any more: marks of a/two.rs."),
+            "{said}"
+        );
+        assert!(step(&mut fresh, 'z').contains("nothing to undo"));
+    }
+
+    // That what was signed is no step any more goes without saying.
+    let repo = changed_one();
+    let mut app = checkout(&repo);
+    press(&mut app, "a");
+    assert_eq!(app.sign(&repo.key("alice")).unwrap(), 1);
+    let mut fresh = checkout(&repo);
+    fresh.after_signing(app, 1);
+    let said = screen_at(&mut fresh, 220);
+    assert!(
+        said.contains("Signed 1 file.") && !said.contains("These steps"),
+        "{said}"
+    );
+}
+
+#[test]
+fn an_error_while_signing_says_which_steps_are_gone() {
+    let repo = changed_one();
+    repo.write("a/two.rs", "fn two() { 2 }\n");
+    repo.commit("edit");
+    let mut app = checkout(&repo);
+    screen(&mut app);
+    press(&mut app, "anaa");
+    assert_eq!(marked(&app), ["Audit a/one.rs"]);
+    repo.write("a/two.rs", "fn two() { 3 }\n");
+    let said = app.sign(&repo.key("bob")).unwrap_err().to_string();
+    assert!(
+        said.contains(&format!("is not in {SIGNERS}. These steps cannot"))
+            && said.ends_with("any more: marks of a/two.rs."),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_message_about_lost_steps_names_their_kind() {
+    let repo = Fixture::audited("sha256");
+    repo.write(CONFIG, &(config_of(&repo) + "# mine\n"));
+    repo.commit("config");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+    click(&mut app, "● config.toml");
+    press(&mut app, "a");
+    assert_eq!(marked(&app), [format!("Audit {CONFIG}")]);
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    screen(&mut app);
+    click(&mut app, "✓ one.rs");
+    assert_eq!(press(&mut app, "tgy"), Flow::Configured(CONFIG));
+    update(&repo, &mut app);
+    let said = screen_at(&mut app, 220);
+    assert!(
+        said.contains(&format!("any more: marks of {CONFIG}.")),
+        "{said}"
+    );
+    // The edit itself is still a step.
+    assert_eq!(ctrl_flow(&mut app, 'z'), Flow::Undone);
+}
+
+#[test]
+fn a_mark_that_somebody_else_withdrew_meanwhile_does_not_come_back() {
+    let repo = Fixture::audited("sha256");
+    repo.write("a/new.rs", "fn new() {}\n");
+    repo.commit("new");
+    let mut app = checkout(&repo);
+    press(&mut app, "a");
+    ctrl(&mut app, 'z');
+    repo.sign("alice", Kind::Audit, &["a/new.rs"]);
+    repo.sign("alice", Kind::Withdraw, &["a/new.rs"]);
+    update(&repo, &mut app);
+    let said = step(&mut app, 'y');
+    assert!(
+        said.contains("Nothing was changed. These steps cannot be undone")
+            && said.contains("marks of a/new.rs."),
+        "{said}"
+    );
+    assert_eq!(app.bodies().len(), 0);
+    assert!(step(&mut app, 'y').contains("nothing to redo"));
+}
+
+#[test]
+fn notes_are_undone_and_redone() {
+    let repo = Fixture::new("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn\n");
+    screen(&mut app);
+    press(&mut app, "mab\n");
+    press(&mut app, "mc\n");
+    press(&mut app, "Md");
+    let notes = || repo.cli(&["notes"]).1;
+    assert_eq!(notes(), "No notes.\n");
+    let said = step(&mut app, 'z');
+    assert!(
+        said.contains("Undid: delete the note on a/one.rs:1.") && said.contains("✎ abc"),
+        "{said}"
+    );
+    assert!(notes().contains("note: abc\n"));
+    assert!(step(&mut app, 'z').contains("Undid: change the note on a/one.rs:1."));
+    assert!(notes().contains("note: ab\n"));
+    assert!(step(&mut app, 'z').contains("Undid: write the note on a/one.rs:1."));
+    assert_eq!(notes(), "No notes.\n");
+    assert!(step(&mut app, 'y').contains("Redid: write the note on a/one.rs:1."));
+    assert!(step(&mut app, 'y').contains("✎ abc"));
+
+    // A note that nobody changed is no step.
+    press(&mut app, "m\n");
+    assert!(step(&mut app, 'y').contains("Redid: delete the note"));
+    ctrl(&mut app, 'z');
+
+    // Notes that somebody else writes meanwhile stay, and a note they changed is not touched.
+    let file = repo.root().join(".git/countersign/notes.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    let other = "\n[[note]]\npath = \"b/other.rs\"\nline = 1\ncode = \"\"\ntext = \"theirs\"\n";
+    fs::write(&file, format!("{text}{other}")).unwrap();
+    ctrl(&mut app, 'z');
+    assert!(notes().contains("note: ab\n") && notes().contains("note: theirs\n"));
+    let text = fs::read_to_string(&file).unwrap();
+    let changed = text.replace("\"ab\"", "\"mine\"");
+    fs::write(&file, &changed).unwrap();
+    let said = step(&mut app, 'z');
+    assert!(said.contains("Nothing was changed."), "{said}");
+    assert!(said.contains("✎ mine"), "{said}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), changed);
+    assert!(step(&mut app, 'z').contains("nothing to undo"));
+}
+
+#[test]
+fn a_step_about_a_note_is_gone_when_its_file_changes() {
+    let repo = changed_one();
+    let mut app = checkout(&repo);
+    screen(&mut app);
+    press(&mut app, "ljmfix\n");
+    repo.write("a/one.rs", "fn one() { more() }\n");
+    update(&repo, &mut app);
+    let said = screen_at(&mut app, 200);
+    assert!(said.contains("any more: notes on a/one.rs."), "{said}");
+    assert!(step(&mut app, 'z').contains("nothing to undo"));
+    assert!(repo.cli(&["notes"]).1.contains("note: fix\n"));
+}
+
+#[test]
+fn a_step_that_cannot_be_written_stays() {
+    let repo = Fixture::new("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn\n");
+    screen(&mut app);
+    press(&mut app, "mab\n");
+    let file = repo.root().join(".git/countersign/notes.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, "note = 1\n").unwrap();
+    assert!(step(&mut app, 'z').contains("invalid notes in"));
+    assert!(step(&mut app, 'y').contains("nothing to redo"));
+    fs::write(&file, text).unwrap();
+    assert!(step(&mut app, 'z').contains("Undid: write the note"));
+    fs::write(&file, "note = 1\n").unwrap();
+    assert!(step(&mut app, 'y').contains("invalid notes in"));
+    fs::remove_file(&file).unwrap();
+    assert!(step(&mut app, 'y').contains("Redid: write the note"));
+}
+
+fn ctrl_flow(app: &mut App, key: char) -> Flow {
+    app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL))
+}
+
+#[test]
+fn edits_of_tiers_and_signers_are_undone_and_redone() {
+    let repo = Fixture::audited("sha256");
+    let list = || fs::read_to_string(repo.root().join(SIGNERS)).unwrap();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+    click(&mut app, "✓ one.rs");
+    assert_eq!(press(&mut app, "tgy"), Flow::Configured(CONFIG));
+    let mut app = configured(&repo, app);
+    let (config, signers) = (config_of(&repo), list());
+    let add = format!("Sabob {}\n", repo.public("bob"));
+    press(&mut app, &add);
+    assert_eq!(press(&mut app, "y"), Flow::Configured(SIGNERS));
+    let mut app = configured(&repo, app);
+    let with_bob = list();
+    assert_ne!(with_bob, signers);
+
+    for _ in 0..2 {
+        assert_eq!(ctrl_flow(&mut app, 'z'), Flow::Undone);
+        let said = screen_at(&mut app, 200);
+        assert!(said.contains("Undid: ") && said.contains("bob"), "{said}");
+        assert_eq!(
+            (config_of(&repo), list()),
+            (config.clone(), signers.clone())
+        );
+        app = configured(&repo, app);
+        assert_eq!(ctrl_flow(&mut app, 'z'), Flow::Undone);
+        let said = screen_at(&mut app, 200);
+        assert!(said.contains("Undid: Set a/one.rs to generated."), "{said}");
+        assert_eq!(config_of(&repo), FILES);
+        app = configured(&repo, app);
+        assert_eq!(repo.waiting(), [""; 0]);
+
+        assert_eq!(ctrl_flow(&mut app, 'y'), Flow::Undone);
+        assert_eq!(config_of(&repo), config);
+        app = configured(&repo, app);
+        assert_eq!(ctrl_flow(&mut app, 'y'), Flow::Undone);
+        assert_eq!(list(), with_bob);
+        app = configured(&repo, app);
+    }
+
+    // A commit of what was written changes nothing about it.
+    repo.commit("bob");
+    update(&repo, &mut app);
+    assert_eq!(ctrl_flow(&mut app, 'z'), Flow::Undone);
+    assert_eq!(list(), signers);
+}
+
+#[test]
+fn a_control_file_is_only_put_back_while_it_is_what_the_review_wrote() {
+    for (noticed, undone) in [(true, false), (true, true), (false, false), (false, true)] {
+        let repo = Fixture::audited("sha256");
+        let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+        screen(&mut app);
+        click(&mut app, "✓ one.rs");
+        press(&mut app, "tgy");
+        let mut app = configured(&repo, app);
+        let key = if undone {
+            ctrl(&mut app, 'z');
+            app = configured(&repo, app);
+            'y'
+        } else {
+            'z'
+        };
+        let theirs = config_of(&repo) + "# theirs\n";
+        repo.write(CONFIG, &theirs);
+        let lost = format!("These steps cannot be undone or redone any more: edits of {CONFIG}.");
+        if noticed {
+            update(&repo, &mut app);
+            assert!(screen_at(&mut app, 200).contains(&lost));
+        } else {
+            let said = step(&mut app, key);
+            assert!(
+                said.contains(&format!("Nothing was changed. {lost}")),
+                "{said}"
+            );
+        }
+        assert!(step(&mut app, key).contains("There is nothing to"));
+        assert_eq!(config_of(&repo), theirs);
+    }
+}
+
+#[test]
+fn a_mark_comes_back_after_the_edit_that_it_needs() {
+    let repo = Fixture::audited("sha256");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+    press(&mut app, ".G");
+    press(&mut app, "tly");
+    let mut app = configured(&repo, app);
+    press(&mut app, "l");
+    click(&mut app, "other.rs");
+    press(&mut app, "a");
+    assert_eq!(marked(&app), ["Audit b/other.rs"]);
+    ctrl(&mut app, 'z');
+    assert_eq!(ctrl_flow(&mut app, 'z'), Flow::Undone);
+    let mut app = configured(&repo, app);
+    assert_eq!(config_of(&repo), FILES);
+    assert_eq!(ctrl_flow(&mut app, 'y'), Flow::Undone);
+    let mut app = configured(&repo, app);
+    assert!(step(&mut app, 'y').contains("Redid: mark b/other.rs as audited."));
+    assert_eq!(marked(&app), ["Audit b/other.rs"]);
 }
 
 #[test]

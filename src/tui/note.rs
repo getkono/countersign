@@ -71,15 +71,34 @@ impl App {
         draw_question(frame, title, PEACH, ABOUT, "Note: ", &draft.new.text);
     }
 
+    /// Change the notes, as a step that can be taken back.
     pub(super) fn change_notes(&mut self, change: impl FnOnce(&mut Vec<Note>)) {
-        match notes::change(&self.repo, change) {
+        let (mut gone, mut new) = (Vec::new(), Vec::new());
+        let changed = notes::change(&self.repo, |notes| {
+            let before = notes.clone();
+            change(notes);
+            new.clone_from(notes);
+            for note in before {
+                match new.iter().position(|one| *one == note) {
+                    Some(at) => drop(new.remove(at)),
+                    None => gone.push(note),
+                }
+            }
+        });
+        match changed {
             Ok(notes) => {
-                self.notes = notes;
-                let nodes: Vec<usize> = self.previews.keys().copied().collect();
-                nodes.into_iter().for_each(|node| self.show_notes(node));
+                self.take_notes(notes);
+                self.noted(gone, new);
             }
             Err(err) => self.message = Some((RED, format!("{err:#}"))),
         }
+    }
+
+    /// Show these notes, which are all there are now.
+    pub(super) fn take_notes(&mut self, notes: Vec<Note>) {
+        self.notes = notes;
+        let nodes: Vec<usize> = self.previews.keys().copied().collect();
+        nodes.into_iter().for_each(|node| self.show_notes(node));
     }
 
     /// Put the notes of a file on its lines.

@@ -188,7 +188,11 @@ impl App {
             Action::Close => return Flow::Stay,
             Action::Yes if !confirm.change.is_empty() => {
                 return match confirm.change.write(&self.repo) {
-                    Ok(()) => Flow::Configured(confirm.change.file()),
+                    Ok(()) => {
+                        let file = confirm.change.file();
+                        self.edited(confirm.change);
+                        Flow::Configured(file)
+                    }
                     Err(err) => {
                         self.message = Some((RED, format!("{err:#}")));
                         Flow::Stay
