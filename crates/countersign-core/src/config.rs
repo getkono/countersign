@@ -302,7 +302,9 @@ impl Config {
             _ => bail!(
                 "it has no `version = {VERSION}`. Since 0.1.0-rc.5 it says that, and has one table \
                  `[files]` with entries like `\"src/\" = \"locked\"` in place of `base`, `warn`, \
-                 `generated` and `[scope]`. The README shows how to write yours again"
+                 `generated` and `[scope]`. {}/blob/master/docs/config.md shows how to write yours \
+                 again",
+                env!("CARGO_PKG_REPOSITORY")
             ),
         }
         let raw: Raw = from_toml(text)?;
@@ -572,6 +574,10 @@ mod tests {
         // What 0.1.0-rc.4 wrote.
         let said = refused("base = 'origin/master'\nwarn = []\n[scope.a]\npaths = ['a/**']\n");
         assert!(said.contains(r#"`"src/" = "locked"`"#), "{said}");
+        assert!(
+            said.contains("/countersign/blob/master/docs/config.md shows"),
+            "{said}"
+        );
     }
 
     #[test]
