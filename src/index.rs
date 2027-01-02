@@ -278,7 +278,7 @@ impl Index {
     }
 
     /// Whether code here may mean something of its own by `owner::`.
-    fn knows(&self, owner: &str) -> bool {
+    pub fn knows(&self, owner: &str) -> bool {
         let is_named = |path: &str| {
             let mut parts = path.split('/');
             let file = parts.next_back().unwrap_or_default();

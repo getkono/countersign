@@ -21,6 +21,8 @@ pub enum State {
     Reason,
     /// Choosing a place to go to.
     Pick,
+    /// Reading what defines a name.
+    Define,
     /// Typing a note.
     Note,
     /// Choosing a tier.
@@ -102,6 +104,13 @@ pub enum Action {
     /// Show this line, counted from 0 with those that were taken out.
     Line(usize),
     Uses,
+    /// Show what defines the chosen name.
+    Define,
+    /// Choose the name at this cell of the text, and show what defines it.
+    DefineAt {
+        row: usize,
+        column: usize,
+    },
     Outline,
     MoveOutline(isize),
     Fold,
@@ -160,6 +169,7 @@ impl App {
             Mode::Version => State::Version,
             Mode::Reason(_) => State::Reason,
             Mode::Pick(_) => State::Pick,
+            Mode::Define(_) => State::Define,
             Mode::Note(_) => State::Note,
             Mode::Tier(_) => State::Tier,
             Mode::Confirm(_) => State::Confirm,
@@ -206,6 +216,7 @@ impl App {
                 key => on_typing(key, ctrl),
             },
             Mode::Pick(pick) => pick.on_key(key),
+            Mode::Define(open) => open.on_key(key, ctrl),
             Mode::Tier(_) => on_tier_key(key),
             Mode::Confirm(confirm) => confirm.on_key(key),
             Mode::Signers(board) => board.on_key(key, ctrl),
@@ -260,6 +271,7 @@ impl App {
             KeyCode::Char('|') => Action::Aside,
             KeyCode::Char('m') => Action::Note,
             KeyCode::Char('u') => Action::Uses,
+            KeyCode::Char('p') => Action::Define,
             KeyCode::Tab => Action::Name { forward: true },
             KeyCode::BackTab => Action::Name { forward: false },
             KeyCode::Char(' ') => Action::Scroll(page),
@@ -278,6 +290,8 @@ impl App {
             Mode::Browse => self.on_browse_mouse(at, by),
             Mode::Pick(_) | Mode::Versions(_) if wheel => Some(Action::Move(by)),
             Mode::Pick(pick) => Some(pick.row_at(at).map_or(Action::Close, Action::Choose)),
+            Mode::Define(_) if wheel => Some(Action::Scroll(by)),
+            Mode::Define(open) => open.on_click(at),
             Mode::Versions(open) => Some(open.row_at(at).map_or(Action::Close, Action::Choose)),
             Mode::History(view) if view.is_difference() => {
                 if wheel {
@@ -298,6 +312,20 @@ impl App {
             Mode::Reason(_) | Mode::Note(_) | Mode::Signers(_) | Mode::Search(_) | Mode::Leave => {
                 None
             }
+        }
+    }
+
+    /// What a click with the right button at `at` means in this state.
+    pub(super) fn on_right_click(&self, at: Position) -> Option<Action> {
+        match &self.mode {
+            Mode::Browse if self.preview_area.contains(at) => Some(Action::DefineAt {
+                row: usize::from(at.y - self.preview_area.y),
+                column: usize::from(at.x - self.preview_area.x),
+            }),
+            // All is about the file with the keys, so the other one gets them first.
+            Mode::Browse if self.aside_area.contains(at) => Some(Action::Swap),
+            Mode::Define(open) => open.on_click(at),
+            _ => None,
         }
     }
 
@@ -383,6 +411,7 @@ impl App {
             },
             Mode::Reason(asked) => self.in_reason(asked, action),
             Mode::Pick(pick) => self.in_pick(pick, action),
+            Mode::Define(open) => self.in_definition(open, action),
             Mode::Note(draft) => self.in_note(draft, action),
             Mode::Tier(choice) => self.in_tier(choice, action),
             Mode::Confirm(confirm) => self.in_confirm(confirm, action),
@@ -490,6 +519,11 @@ impl App {
                 }
             }
             Action::Uses if !in_tree => self.list_uses(),
+            Action::Define if !in_tree => self.define(),
+            Action::DefineAt { row, column } if self.current().is_some() => {
+                self.point_at_name(row, column);
+                self.define_picked();
+            }
             Action::Outline if !in_tree => self.open_outline(),
             Action::MoveOutline(by) if !in_tree => self.move_outline(by),
             Action::Fold if !in_tree => self.toggle_folds(),

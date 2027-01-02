@@ -15,7 +15,7 @@ use countersign_core::notes::{self, Note};
 use countersign_core::record::{self, Body, Kind, Pin};
 use countersign_core::signers::today;
 use countersign_core::trust::Memory;
-use countersign_core::visible::{visible_line, visible_path};
+use countersign_core::visible::{GAP, visible_line, visible_path};
 use countersign_core::watch::{self, Watch};
 use karet_filetype::{IconStyle, chevron};
 use ratatui::Frame;
@@ -38,6 +38,7 @@ use crate::text::{Around, Change, ROOM, Seen, Text};
 use crate::version;
 
 mod action;
+mod define;
 mod editor;
 mod history;
 mod names;
@@ -53,6 +54,7 @@ mod versions;
 
 use action::to_change;
 pub use action::{Action, State};
+use define::Defined;
 use history::View;
 use names::{Left, Names, Pick};
 use note::Draft;
@@ -108,6 +110,7 @@ pgup pgdn      scroll the file beside the tree
 # Mouse
 Click a file, a folder, the text or a key below.
 Click the scrollbar or the frame to go to a change.
+Click a name with the right button to see what it is.
 Hold shift to select text.";
 
 const READING: &str = "\
@@ -122,6 +125,8 @@ z              fold function bodies, or open them
 enter          open the fold on this line
 tab shift-tab  choose the next, previous name
 enter          go to where that is defined
+p              see what it is, without going there
+               (or click it with the right button)
 u              list where it is used
 ctrl-o         back to before the jump
                (or backspace)
@@ -219,6 +224,8 @@ enum Mode {
     Reason(Asked),
     /// Places to go to.
     Pick(Pick),
+    /// What defines a name.
+    Define(Box<Defined>),
     Note(Draft),
     /// Which tier the selected file or folder gets.
     Tier(Choice),
@@ -574,6 +581,7 @@ impl App {
                 .changed([&asked.about])
                 .or_else(|| self.outdated(asked)),
             Mode::Pick(pick) => self.changed(&pick.about),
+            Mode::Define(open) => self.changed(&open.about),
             Mode::Note(draft) => self.changed(&draft.about),
             Mode::Tier(choice) => self.outdated_choice(choice),
             Mode::Confirm(confirm) => self.outdated_edit(confirm),
@@ -1159,10 +1167,14 @@ impl App {
         let by = match mouse.kind {
             MouseEventKind::ScrollUp => -WHEEL,
             MouseEventKind::ScrollDown => WHEEL,
-            MouseEventKind::Down(MouseButton::Left) => 0,
+            MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => 0,
             _ => return Flow::Stay,
         };
-        let action = self.on_mouse(Position::new(mouse.column, mouse.row), by);
+        let at = Position::new(mouse.column, mouse.row);
+        let action = match mouse.kind {
+            MouseEventKind::Down(MouseButton::Right) => self.on_right_click(at),
+            _ => self.on_mouse(at, by),
+        };
         if by == 0 && !self.asks_in_status() && !self.is_double(action) {
             self.message = None;
         }
@@ -1326,6 +1338,7 @@ impl App {
             Mode::Reason(asked) => draw_reason(frame, asked.kind, &asked.reason),
             Mode::Closed(why) => draw_closed(frame, why),
             Mode::Pick(_) => self.draw_pick(frame),
+            Mode::Define(_) => self.draw_definition(frame),
             Mode::Note(draft) => Self::draw_note(frame, draft),
             Mode::Tier(_) => self.draw_tiers(frame),
             Mode::Confirm(_) => self.draw_confirm(frame),
@@ -1712,6 +1725,11 @@ impl App {
                 frame.render_widget(" enter to go there, esc to stay".fg(MUTED), area);
                 return;
             }
+            Mode::Define(_) => {
+                let keys = " tab next name, enter to go there, backspace to the last one, ↑ ↓ to read, esc to leave";
+                frame.render_widget(cut_to(keys.fg(MUTED).into(), area.width), area);
+                return;
+            }
             Mode::Search(_) => {
                 let keys =
                     " type to search, ↓ next, ↑ previous, enter to stay there, esc to go back";
@@ -1770,12 +1788,14 @@ impl App {
         if self.reading && self.outlining {
             button(Action::Close, "esc", "go back", MUTED);
             button(Action::Accept, "enter", "stay there", MUTED);
+            button(Action::Define, "p", "peek", MUTED);
             button(Action::Uses, "u", "uses", MUTED);
         } else if self.reading {
             button(Action::Close, "esc", "files", MUTED);
             button(Action::Edit, "e", "edit", MUTED);
             if chosen {
                 button(Action::Follow, "enter", "definition", MUTED);
+                button(Action::Define, "p", "peek", MUTED);
                 button(Action::Uses, "u", "uses", MUTED);
             }
             if jumped {
