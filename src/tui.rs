@@ -930,7 +930,8 @@ impl App {
 
     /// How many changes of the selected file were never all on the screen, and how many it has.
     ///
-    /// Also while it is shown whole, which says nothing of what was taken out.
+    /// Also while it is shown whole, which says nothing of what was taken out. What the pane shows decides
+    /// that and not `whole`, as a pane that was beside this one may show the file the other way.
     fn unseen(&mut self) -> (usize, usize) {
         let (Some(preview), Some(seen)) = (
             self.previews.get(&self.selected),
@@ -938,7 +939,8 @@ impl App {
         ) else {
             return (0, 0);
         };
-        if !self.whole.contains(&self.selected) {
+        let is_gone = self.current().is_some_and(|(_, file)| file.gone);
+        if preview.is_compared() || is_gone {
             return preview.unseen(seen);
         }
         self.read_as(self.selected, false).unseen(seen)

@@ -7533,6 +7533,28 @@ fn marking_warns_of_changes_that_were_never_on_the_screen() {
 }
 
 #[test]
+fn marking_warns_by_what_the_pane_from_beside_shows() {
+    // One pane shows the file whole and the other what changed in it, either way round.
+    for keys in [["l", "f", "|", "f"], ["l", "|", "f", "g"]] {
+        let (_repo, mut app) = three_changes();
+        screen_at(&mut app, 200);
+        for keys in keys {
+            press(&mut app, keys);
+            screen_at(&mut app, 200);
+        }
+        ctrl(&mut app, 'w');
+        screen_at(&mut app, 200);
+        press(&mut app, "a");
+        assert_eq!(marked(&app), ["Audit a/one.rs"]);
+        let said = screen_at(&mut app, 200);
+        assert!(
+            said.contains("2 of its 3 changes were never all on the screen"),
+            "{keys:?}: {said}"
+        );
+    }
+}
+
+#[test]
 fn a_long_change_counts_as_shown_once_all_of_it_was() {
     let repo = Fixture::audited("sha256");
     let lines: String = (1..=50).map(|line| format!("// line {line}.\n")).collect();
