@@ -80,6 +80,20 @@ impl File {
     }
 }
 
+/// The exact version of a file that somebody looks at, with what it is compared with. A mark or a question is
+/// about this one and no other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exact {
+    pub path: String,
+    pub mode: String,
+    pub blob: String,
+    /// Whether it is about the removal of that content.
+    pub gone: bool,
+    pub base: Option<String>,
+    /// What approving the list of signers says about the keys it retires. Empty for any other file.
+    pub frozen: Vec<Frozen>,
+}
+
 pub struct Report {
     pub commit: String,
     /// Every file in the revision, and every one gone from it without an audit of the removal.
@@ -194,17 +208,37 @@ impl Report {
 
     /// What a record says about `file`, which must be there.
     pub fn pin(&self, file: &File) -> Pin {
-        let base = if file.entry.path == SIGNERS {
-            self.signers_base.clone()
-        } else {
-            file.base().map(str::to_owned)
-        };
         Pin {
             path: file.entry.path.clone(),
             mode: file.entry.mode.clone(),
             blob: file.entry.blob.clone(),
             sha256: file.entry.sha256.clone(),
-            base,
+            base: self.base(file),
+        }
+    }
+
+    /// The version of `file` that this report is about.
+    pub fn exact(&self, file: &File) -> Exact {
+        let is_signers = file.entry.path == SIGNERS;
+        Exact {
+            path: file.entry.path.clone(),
+            mode: file.entry.mode.clone(),
+            blob: file.entry.blob.clone(),
+            gone: file.gone,
+            base: self.base(file),
+            frozen: if is_signers {
+                self.frozen.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn base(&self, file: &File) -> Option<String> {
+        if file.entry.path == SIGNERS {
+            self.signers_base.clone()
+        } else {
+            file.base().map(str::to_owned)
         }
     }
 }

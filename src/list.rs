@@ -28,20 +28,18 @@ impl List {
         self.top = self.top.min(len.saturating_sub(self.height));
     }
 
-    /// The keys that move through the list. Says whether `key` was one.
-    pub fn key(&mut self, key: KeyCode, len: usize) -> bool {
+    /// How far a key that moves through the list goes, if it is one.
+    pub fn by(&self, key: KeyCode) -> Option<isize> {
         let page = self.height as isize;
-        let by = match key {
-            KeyCode::Char('j') | KeyCode::Down => 1,
-            KeyCode::Char('k') | KeyCode::Up => -1,
-            KeyCode::PageDown | KeyCode::Char(' ') => page,
-            KeyCode::PageUp => -page,
-            KeyCode::Char('g') | KeyCode::Home => isize::MIN,
-            KeyCode::Char('G') | KeyCode::End => isize::MAX,
-            _ => return false,
-        };
-        self.step(by, len);
-        true
+        match key {
+            KeyCode::Char('j') | KeyCode::Down => Some(1),
+            KeyCode::Char('k') | KeyCode::Up => Some(-1),
+            KeyCode::PageDown | KeyCode::Char(' ') => Some(page),
+            KeyCode::PageUp => Some(-page),
+            KeyCode::Char('g') | KeyCode::Home => Some(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End => Some(isize::MAX),
+            _ => None,
+        }
     }
 
     pub fn step(&mut self, by: isize, len: usize) {

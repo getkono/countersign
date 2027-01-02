@@ -7,60 +7,79 @@ use crate::text::matches;
 pub(super) struct Search {
     pub(super) typed: String,
     pub(super) is_found: bool,
+    /// The open file, or nothing for a search in the tree.
+    pub(super) about: Option<About>,
     /// Where it started, to look from there and to go back to.
-    node: usize,
+    path: String,
     spot: (usize, Option<usize>),
     place: Option<(usize, usize)>,
-    open: Vec<bool>,
+    /// The folders, and whether each was open.
+    open: BTreeMap<String, bool>,
 }
 
 impl App {
     pub(super) fn open_search(&mut self) {
+        let path = self.nodes[self.selected].path.clone();
+        let about = self.reading.then(|| self.about(&path)).flatten();
+        let folders = self.nodes.iter().filter(|node| node.file.is_none());
+        let open = folders.map(|node| (node.path.clone(), node.open)).collect();
         let spot = self.text().map_or((0, None), |text| (text.spot().0, None));
         self.mode = Mode::Search(Search {
             typed: String::new(),
             is_found: true,
-            node: self.selected,
+            about,
+            path,
             spot,
             place: self.place(),
-            open: self.nodes.iter().map(|node| node.open).collect(),
+            open,
         });
     }
 
-    pub(super) fn search_key(&mut self, mut search: Search, key: KeyCode, ctrl: bool) {
-        match key {
-            KeyCode::Esc => return self.leave_search(&search),
-            KeyCode::Enter => {
+    /// What `action` does while a search is typed.
+    pub(super) fn in_search(&mut self, mut search: Search, action: Action) -> Flow {
+        match action {
+            Action::Close => {
+                self.leave_search(&search);
+                return Flow::Stay;
+            }
+            Action::Accept => {
                 if !search.typed.is_empty() {
                     self.searched = search.typed;
                 }
-                return;
+                return Flow::Stay;
             }
-            KeyCode::Down | KeyCode::Up => {
+            Action::Seek { forward } => {
                 if search.typed.is_empty() {
                     search.typed.clone_from(&self.searched);
                 }
                 let from = self.text().map_or((0, None), |text| text.spot());
-                let forward = key == KeyCode::Down;
                 search.is_found = self.search(&search.typed, self.selected, from, forward, true);
             }
-            KeyCode::Backspace => {
+            Action::Erase => {
                 search.typed.pop();
                 self.search_again(&mut search);
             }
-            KeyCode::Char(c) if !ctrl => {
+            Action::Type(c) => {
                 search.typed.push(c);
                 self.search_again(&mut search);
             }
             _ => {}
         }
         self.mode = Mode::Search(search);
+        Flow::Stay
+    }
+
+    /// The row where a search started, or the selected one when that is gone.
+    fn start_of(&self, search: &Search) -> usize {
+        let start = self.nodes.iter().position(|node| node.path == search.path);
+        start.unwrap_or(self.selected)
     }
 
     /// Look from where the search started, as what is looked for is another thing now.
     fn search_again(&mut self, search: &mut Search) {
-        search.is_found = search.typed.is_empty()
-            || self.search(&search.typed, search.node, search.spot, true, false);
+        let start = self.start_of(search);
+        search.is_found =
+            search.typed.is_empty() || self.search(&search.typed, start, search.spot, true, false);
     }
 
     /// Go to the next `query`, or the one before. Says whether there is any.
@@ -93,9 +112,11 @@ impl App {
             }
             return;
         }
-        for (node, open) in self.nodes.iter_mut().zip(&search.open) {
-            node.open = *open;
+        for node in &mut self.nodes {
+            if let Some(open) = search.open.get(&node.path) {
+                node.open = *open;
+            }
         }
-        self.select(search.node);
+        self.select(self.start_of(search));
     }
 }

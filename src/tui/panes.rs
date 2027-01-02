@@ -70,16 +70,9 @@ impl App {
         mine
     }
 
-    /// What a turn of the wheel or, with 0, a click does there. Says whether it was there.
-    pub(super) fn aside_mouse(&mut self, at: Position, by: isize) -> bool {
-        if !self.aside_area.contains(at) {
-            return false;
-        }
-        if by == 0 {
-            self.swap();
-        } else if let Some(text) = self.aside.as_mut().and_then(|aside| aside.preview.text()) {
+    pub(super) fn scroll_aside(&mut self, by: isize) {
+        if let Some(text) = self.aside.as_mut().and_then(|aside| aside.preview.text()) {
             text.scroll(by);
         }
-        true
     }
 }

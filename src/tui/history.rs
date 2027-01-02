@@ -7,8 +7,9 @@ use crate::preview::Side;
 
 /// What is open of the history.
 pub(super) struct View {
-    /// The file or folder that was selected.
+    /// The file or folder that was selected, and the version of it when it is a file.
     path: String,
+    about: Option<About>,
     /// Whether to show the history of everything instead.
     all: bool,
     rows: Vec<Row>,
@@ -16,13 +17,19 @@ pub(super) struct View {
     /// The version to compare the next one with, instead of what is there now.
     from: Option<Version>,
     /// What changed between two versions, while that is open.
-    difference: Option<Preview>,
+    difference: Option<Difference>,
     /// The first line on the screen.
     top: usize,
     height: usize,
     /// Where the lines were drawn last, and the row that each of them is from.
     area: Rect,
     drawn: Vec<usize>,
+}
+
+struct Difference {
+    preview: Preview,
+    /// The file as it is now, when that is one of the two.
+    about: Option<About>,
 }
 
 type Version = (String, String, Option<Pin>);
@@ -53,6 +60,50 @@ impl View {
         found.is_some()
     }
 
+    /// The row drawn at a place on the screen.
+    pub(super) fn row_at(&self, at: Position) -> Option<usize> {
+        if !self.area.contains(at) {
+            return None;
+        }
+        let line = self.top + usize::from(at.y - self.area.y);
+        self.drawn.get(line).copied()
+    }
+
+    /// What a key means while the history or a comparison in it is open.
+    pub(super) fn on_key(&self, key: KeyCode) -> Option<Action> {
+        let page = match &self.difference {
+            Some(open) => open.preview.page(),
+            None => self.height as isize,
+        };
+        let action = match key {
+            KeyCode::Down | KeyCode::Char('j') => Action::Move(1),
+            KeyCode::Up | KeyCode::Char('k') => Action::Move(-1),
+            KeyCode::Home | KeyCode::Char('g') => Action::Move(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => Action::Move(isize::MAX),
+            KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Left => Action::Close,
+            _ if self.is_difference() => match key {
+                KeyCode::Char('d') => Action::Split,
+                KeyCode::Char('J') => Action::Scroll(1),
+                KeyCode::Char('K') => Action::Scroll(-1),
+                KeyCode::PageDown | KeyCode::Char(' ') => Action::Scroll(page),
+                KeyCode::PageUp => Action::Scroll(-page),
+                KeyCode::Char('c') => Action::Change { forward: true },
+                KeyCode::Char('C') => Action::Change { forward: false },
+                _ => return None,
+            },
+            KeyCode::Char('H') => Action::History,
+            KeyCode::PageDown | KeyCode::Char(' ') => Action::Move(page),
+            KeyCode::PageUp => Action::Move(-page),
+            KeyCode::Char('n') => Action::Seek { forward: true },
+            KeyCode::Char('N') => Action::Seek { forward: false },
+            KeyCode::Tab => Action::All,
+            KeyCode::Char('v') => Action::From,
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => Action::Accept,
+            _ => return None,
+        };
+        Some(action)
+    }
+
     pub(super) fn is_difference(&self) -> bool {
         self.difference.is_some()
     }
@@ -73,6 +124,7 @@ impl App {
         let path = self.nodes[self.selected].path.trim_end_matches('/');
         let mut view = View {
             path: path.to_owned(),
+            about: self.about(path),
             all: false,
             rows: Vec::new(),
             chosen: 0,
@@ -95,45 +147,69 @@ impl App {
         (view.chosen, view.top) = (first.unwrap_or(0), 0);
     }
 
-    pub(super) fn history_key(&mut self, mut view: Box<View>, key: KeyCode) {
+    /// Show the history as it is now in `view`, which was open before. Or else say why it has to close.
+    pub(super) fn outdated_history(&mut self, view: &mut View) -> Option<String> {
+        let about = view.about.as_ref().filter(|_| !view.all);
+        let difference = view.difference.as_ref();
+        let about = about
+            .into_iter()
+            .chain(difference.and_then(|open| open.about.as_ref()));
+        if let Some(why) = self.changed(about) {
+            return Some(why);
+        }
+        if self.history.is_none() {
+            match History::load(&self.repo) {
+                Ok(history) => self.history = Some(history),
+                Err(err) => return Some(format!("{err:#}")),
+            }
+        }
+        // What is new comes first, so the same row is as far from the end as before.
+        let (chosen, top) = (view.chosen, view.top);
+        let old = std::mem::take(&mut view.rows);
+        self.read_history(view);
+        if let Some(was) = old.get(chosen) {
+            let is = |row: &Row| row.text == was.text && row.version == was.version;
+            let after = old[chosen..].iter().filter(|row| is(row)).count();
+            let rows = view.rows.iter().enumerate().rev();
+            let mut same = rows.filter(|(_, row)| is(row)).map(|(at, _)| at);
+            if let Some(at) = same.nth(after - 1) {
+                (view.chosen, view.top) = (at, (top + at).saturating_sub(chosen));
+            }
+        }
+        None
+    }
+
+    /// What `action` does while the history is open.
+    pub(super) fn in_history(&mut self, mut view: Box<View>, action: Action) -> Flow {
         if let Some(open) = &mut view.difference {
-            let page = open.page();
-            let text = open.text();
-            match key {
-                KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Left => view.difference = None,
-                KeyCode::Char('d') => self.split = !self.split,
+            match action {
+                Action::Close => view.difference = None,
+                Action::Split => self.split = !self.split,
                 _ => {
-                    if let Some(text) = text {
-                        self.message = difference_key(text, key, page);
+                    if let Some(text) = open.preview.text() {
+                        self.message = in_difference(text, action);
                     }
                 }
             }
             self.mode = Mode::History(view);
-            return;
+            return Flow::Stay;
         }
-        let page = view.height as isize;
-        match key {
-            KeyCode::Esc if view.from.is_some() => view.from = None,
-            KeyCode::Esc | KeyCode::Char('h' | 'q' | 'H') | KeyCode::Left => return,
-            KeyCode::Down | KeyCode::Char('j') => view.step(1),
-            KeyCode::Up | KeyCode::Char('k') => view.step(-1),
-            KeyCode::PageDown | KeyCode::Char(' ') => view.step(page),
-            KeyCode::PageUp => view.step(-page),
-            KeyCode::Home | KeyCode::Char('g') => view.step(isize::MIN),
-            KeyCode::End | KeyCode::Char('G') => view.step(isize::MAX),
-            KeyCode::Char('n' | 'N') => {
-                let forward = key == KeyCode::Char('n');
+        match action {
+            Action::Close if view.from.is_some() => view.from = None,
+            Action::Close | Action::History => return Flow::Stay,
+            Action::Move(by) => view.step(by),
+            Action::Seek { forward } => {
                 if !view.seek(forward) {
                     let which = if forward { "after" } else { "before" };
                     let text = format!("Nothing {which} this is left to repair.");
                     self.message = Some((AMBER, text));
                 }
             }
-            KeyCode::Tab => {
+            Action::All => {
                 view.all = !view.all;
                 self.read_history(&mut view);
             }
-            KeyCode::Char('v') => match view.version().cloned() {
+            Action::From => match view.version().cloned() {
                 Some(version) => {
                     view.from = Some(version);
                     let text =
@@ -142,15 +218,25 @@ impl App {
                 }
                 None => self.message = Some(no_version()),
             },
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
-                match self.compare_versions(&view) {
-                    Ok(preview) => view.difference = Some(preview),
-                    Err(message) => self.message = Some(message),
-                }
-            }
+            Action::Accept => self.open_difference(&mut view),
+            Action::Choose(row) if row == view.chosen => self.open_difference(&mut view),
+            Action::Choose(row) if row < view.rows.len() => view.chosen = row,
             _ => {}
         }
         self.mode = Mode::History(view);
+        Flow::Stay
+    }
+
+    fn open_difference(&mut self, view: &mut View) {
+        match self.compare_versions(view) {
+            Ok(preview) => {
+                // Two versions that were signed never change.
+                let now = view.version().filter(|_| view.from.is_none());
+                let about = now.and_then(|(path, ..)| self.about(path));
+                view.difference = Some(Difference { preview, about });
+            }
+            Err(message) => self.message = Some(message),
+        }
     }
 
     /// What changed from the chosen version to now or, when one was chosen before, from that to this.
@@ -173,27 +259,6 @@ impl App {
         Ok(Preview::between(path, &old, &new))
     }
 
-    /// What a turn of the wheel or, with 0, a click at `at` does.
-    pub(super) fn history_mouse(&mut self, mut view: Box<View>, at: Position, by: isize) {
-        if let Some(open) = &mut view.difference {
-            if let Some(text) = open.text() {
-                text.scroll(by);
-            }
-        } else if by != 0 {
-            view.step(by);
-        } else if view.area.contains(at) {
-            let line = view.top + usize::from(at.y - view.area.y);
-            if let Some(row) = view.drawn.get(line).copied() {
-                let again = row == view.chosen;
-                view.chosen = row;
-                if again {
-                    return self.history_key(view, KeyCode::Enter);
-                }
-            }
-        }
-        self.mode = Mode::History(view);
-    }
-
     /// Whether the history can be believed, for the status line.
     pub(super) fn history_status(&self) -> Line<'static> {
         let Some(history) = &self.history else {
@@ -211,7 +276,7 @@ impl App {
             return;
         };
         if let Some(open) = &mut view.difference {
-            draw_open(frame, area, open, true, self.split);
+            draw_open(frame, area, &mut open.preview, true, self.split);
             return;
         }
         let title = if view.all || view.path.is_empty() {
@@ -271,23 +336,14 @@ impl App {
     }
 }
 
-/// The keys while a comparison is open, and what to say about one.
-fn difference_key(text: &mut Text, key: KeyCode, page: isize) -> Option<(Color, String)> {
-    match key {
-        KeyCode::Down | KeyCode::Char('j') => text.step(1),
-        KeyCode::Up | KeyCode::Char('k') => text.step(-1),
-        KeyCode::Char('J') => text.scroll(1),
-        KeyCode::Char('K') => text.scroll(-1),
-        KeyCode::PageDown | KeyCode::Char(' ') => text.scroll(page),
-        KeyCode::PageUp => text.scroll(-page),
-        KeyCode::Home | KeyCode::Char('g') => text.step(isize::MIN),
-        KeyCode::End | KeyCode::Char('G') => text.step(isize::MAX),
-        KeyCode::Char('c' | 'C') => {
-            let forward = key == KeyCode::Char('c');
-            if !text.change(forward) {
-                let which = if forward { "after" } else { "before" };
-                return Some((AMBER, format!("No change {which} this line.")));
-            }
+/// What `action` does while a comparison is open, and what to say about it.
+fn in_difference(text: &mut Text, action: Action) -> Option<(Color, String)> {
+    match action {
+        Action::Move(by) => text.step(by),
+        Action::Scroll(by) => text.scroll(by),
+        Action::Change { forward } if !text.change(forward) => {
+            let which = if forward { "after" } else { "before" };
+            return Some((AMBER, format!("No change {which} this line.")));
         }
         _ => {}
     }

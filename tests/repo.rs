@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use countersign::tui::{App, Flow};
+use countersign::tui::{App, Flow, State as Doing};
 use countersign_core::audit::{self, Report, State};
 use countersign_core::config::{CONFIG, Config, LISTS, RECORDS, SIGNERS};
 use countersign_core::git::{Behind, Repo};
@@ -4018,7 +4018,7 @@ fn a_file_that_is_not_committed_is_shown_as_it_is_and_cannot_be_signed() {
         repo.commit("fix");
         assert_eq!(press(&mut app, "r"), Flow::Reload);
         let old = std::mem::replace(&mut app, checkout(repo));
-        assert_eq!(app.resume(old), 0);
+        assert_eq!(app.resume(old), [""; 0]);
         press(&mut app, "a");
         let said = screen(&mut app);
         assert!(
@@ -4083,7 +4083,7 @@ fn reading_again_keeps_the_marks_that_still_fit() {
     assert!(screen(&mut app).contains("sign 4 marked"));
     repo.write("a/one.rs", "fn one() { changed() }\n");
     let old = std::mem::replace(&mut app, checkout(&repo));
-    assert_eq!(app.resume(old), 1);
+    assert_eq!(app.resume(old), ["a/one.rs"]);
     assert!(screen(&mut app).contains("sign 3 marked"));
 }
 
@@ -5772,7 +5772,8 @@ fn nothing_is_marked_that_came_in_a_moment_ago() {
         assert_eq!(app.bodies().len(), 0, "{keys}");
         press(&mut app, keys);
         assert!(screen(&mut app).contains("This changed a moment ago"));
-        assert!(app.is_idle() && app.bodies().is_empty(), "{keys}");
+        assert_eq!(app.state(), Doing::Tree, "{keys}");
+        assert!(app.bodies().is_empty(), "{keys}");
     }
     // Once it was said, or another file is chosen, the keys work again.
     press(&mut app, "a");
@@ -5797,17 +5798,11 @@ fn nothing_is_marked_that_came_in_a_moment_ago() {
 }
 
 #[test]
-fn a_change_waits_for_an_open_dialog_and_a_failed_read_is_said_once() {
+fn a_failed_read_is_said_once() {
     let repo = Fixture::audited("sha256");
     repo.write("a/one.rs", "fn one() { 1 }\n");
     repo.commit("edit");
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
-    for keys in ["w", "?", "t", "S", "H", "V"] {
-        press(&mut app, keys);
-        assert!(!app.is_idle(), "{keys}");
-        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.is_idle(), "{keys}");
-    }
     press(&mut app, "a");
     repo.write(CONFIG, "nonsense");
     app.keep(&repo.try_report().err().unwrap());

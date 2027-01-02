@@ -8,8 +8,26 @@ use super::*;
 pub(super) struct Versions {
     path: String,
     found: Vec<Version>,
+    pub(super) about: Option<About>,
     list: List,
     area: Rect,
+}
+
+impl Versions {
+    pub(super) fn on_key(&self, key: KeyCode) -> Option<Action> {
+        match key {
+            KeyCode::Esc | KeyCode::Char('h' | 'q' | 'b') | KeyCode::Left => Some(Action::Close),
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => Some(Action::Accept),
+            key => self.list.by(key).map(Action::Move),
+        }
+    }
+
+    /// The row drawn at a place on the screen.
+    pub(super) fn row_at(&self, at: Position) -> Option<usize> {
+        let row = self.area.contains(at).then(|| at.y - self.area.y)?;
+        let row = self.list.top + usize::from(row);
+        (row <= self.found.len()).then_some(row)
+    }
 }
 
 impl App {
@@ -40,6 +58,7 @@ impl App {
         let now = self.against.get(&self.selected);
         let at = now.and_then(|now| found.iter().position(|version| version.id == now.id));
         self.mode = Mode::Versions(Versions {
+            about: self.about(&path),
             path,
             found,
             // The first row is what it is compared with otherwise.
@@ -48,27 +67,23 @@ impl App {
         });
     }
 
-    pub(super) fn versions_key(&mut self, mut open: Versions, key: KeyCode) {
-        match key {
-            KeyCode::Esc | KeyCode::Char('h' | 'q' | 'b') | KeyCode::Left => {}
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => self.compare_with(open),
+    /// What `action` does while a version is chosen.
+    pub(super) fn in_versions(&mut self, mut open: Versions, action: Action) -> Flow {
+        match action {
+            Action::Close => {}
+            Action::Accept => self.compare_with(open),
+            Action::Choose(row) if row <= open.found.len() => {
+                open.list.at = row;
+                self.compare_with(open);
+            }
             _ => {
-                open.list.key(key, open.found.len() + 1);
+                if let Action::Move(by) = action {
+                    open.list.step(by, open.found.len() + 1);
+                }
                 self.mode = Mode::Versions(open);
             }
         }
-    }
-
-    pub(super) fn versions_mouse(&mut self, mut open: Versions, at: Position, by: isize) {
-        if by != 0 {
-            open.list.step(by, open.found.len() + 1);
-            self.mode = Mode::Versions(open);
-        } else if open.area.contains(at) {
-            open.list.at = open.list.top + usize::from(at.y - open.area.y);
-            if open.list.at <= open.found.len() {
-                self.compare_with(open);
-            }
-        }
+        Flow::Stay
     }
 
     fn compare_with(&mut self, mut open: Versions) {
