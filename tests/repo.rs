@@ -548,6 +548,11 @@ fn the_signers_can_change_after_a_move_to_another_kind_of_blob_id() {
         let file = files.find(|file| file.entry.path == SIGNERS).unwrap();
         let base = repo.repo().blob(file.base().unwrap()).unwrap();
         assert_eq!(base, format!("{LIST}{alice}{bob}").as_bytes());
+        // What the change does is told from that list too: alice loses her key, and bob gains nothing.
+        let app = &mut App::new(repo.repo(), repo.report(), "HEAD");
+        let shown = screen_of(app, 200, 40);
+        assert!(shown.contains("- alice, everything"), "{shown}");
+        assert!(!shown.contains("+ bob, everything"), "{shown}");
         repo.sign("bob", Kind::Audit, &[SIGNERS]);
         repo.commit("drop");
         repo.sign_all("bob");
@@ -656,6 +661,28 @@ fn earlier_lists_are_read_from_their_copies_after_a_move_to_another_kind_of_blob
         let (code, said) = repo.cli_with(&path, &["check"]);
         assert_eq!(code, 0, "{said}");
         assert!(searched.exists());
+    });
+}
+
+#[test]
+fn a_list_signed_before_a_move_to_another_kind_of_blob_id_must_be_committed() {
+    moving(|repo, to| {
+        repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("bob")));
+        repo.sign("alice", Kind::Audit, &[SIGNERS]);
+        // The move takes only what is committed along, so the rest is carried over by hand.
+        let (ours, kept) = (repo.root().join(".countersign"), repo.key("kept"));
+        fs::rename(&ours, &kept).unwrap();
+        repo.move_to(to);
+        fs::remove_dir_all(&ours).unwrap();
+        fs::rename(&kept, &ours).unwrap();
+        assert_eq!(repo.waiting(), [""; 0]);
+        let drop = ["drop", "bob", "--yes"];
+        let (code, said) = asked(&repo, ".", "signer", &drop, "");
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("Commit it first"), "{said}");
+        repo.commit("list");
+        let (code, said) = asked(&repo, ".", "signer", &drop, "");
+        assert_eq!(code, 0, "{said}");
     });
 }
 
