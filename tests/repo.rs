@@ -4547,7 +4547,7 @@ fn outline_prints_what_a_file_defines() {
     repo.write("a/words.txt", "fn no() {}\n");
     repo.write("a/binary.rs", "fn no() {}\0");
     let outline = |path| repo.cli(&["outline", path]);
-    let all = " 1  type Top\n 2  type Two\n 5  impl Top\n10    fn deep\n";
+    let all = " 1    type Top   2\n 2    type Two   1\n 5    impl Top\n10      fn deep  1\n";
     assert_eq!(outline("a/one.rs"), (0, all.to_owned()));
     let (code, said) = outline("a/new.toml");
     assert_eq!(code, 0, "{said}");
@@ -4567,6 +4567,48 @@ fn outline_prints_what_a_file_defines() {
         assert_eq!(code, 2, "{said}");
         assert!(said.contains(why), "{why}: {said}");
     }
+}
+
+#[test]
+fn outline_marks_who_can_use_a_name_and_lists_its_uses() {
+    let repo = visible_names();
+    // As it is on disk, committed or not, but nothing that is ignored.
+    repo.write("b/new.rs", "fn new() { some() }\n");
+    repo.write(".gitignore", "*.log\n");
+    repo.write("b/old.log", "some\n");
+    let all = "\
+1  ■ type Top  3
+2  □ fn some   4
+3    mod own   1
+4    const N   1
+5    impl Top
+";
+    assert_eq!(repo.cli(&["outline", "a/one.rs"]), (0, all.to_owned()));
+    let uses = |name| repo.cli(&["outline", "a/one.rs", "--uses", name]);
+    let lines = "\
+a/one.rs:2  fn  pub(crate) fn some() {}
+b/new.rs:1  fn new() { some() }
+b/uses.rs:1  // some
+b/uses.rs:3  some(some());
+";
+    assert_eq!(uses("some"), (0, lines.to_owned()));
+    for (name, why) in [("go", "a/one.rs defines no go"), ("Top", "")] {
+        let (code, said) = uses(name);
+        assert_eq!(code, if why.is_empty() { 0 } else { 2 }, "{said}");
+        assert!(said.contains(why), "{said}");
+    }
+    // An `impl` has no name of its own, and what is too large to be searched is said.
+    repo.write("a/only.rs", "impl Top {}\n");
+    let (code, said) = repo.cli(&["outline", "a/only.rs", "--uses", "Top"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("code does not use Top by its name"), "{said}");
+    repo.write("b/large.txt", &"some\n".repeat(300_000));
+    let (code, said) = repo.cli(&["outline", "a/one.rs"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("fn some   4") && said.contains("over 1 MiB"),
+        "{said}"
+    );
 }
 
 /// Press a key that needs the names of the code, until they have been read.

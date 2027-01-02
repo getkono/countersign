@@ -89,8 +89,9 @@ others can use, like `pub(crate)` or `protected`. No mark means private, or that
 the `impl` of a trait. Rust, Go, JavaScript and TypeScript have these marks. The number on the right is how many
 lines have that name, the one that defines it included. `u` lists them.
 
-`countersign outline PATH` prints the outline of a file as it is on disk, with the line of each name. It exits 2
-when it does not know the language.
+`countersign outline PATH` prints the outline of a file as it is on disk, with the line of each name, the marks
+and the numbers. With `--uses NAME` it lists the lines that have that name of the outline instead. It exits 2 when
+it does not know the language.
 
 | Key | In an open file |
 | --- | --- |

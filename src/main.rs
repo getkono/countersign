@@ -1,10 +1,11 @@
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use countersign::preview::{Side, change_rows, difference};
+use countersign::index::Index;
+use countersign::preview::{Side, change_rows, difference, outlined};
 use countersign::{code, tui, version};
 use countersign_core::audit::{self, Report, State, Version, read};
 use countersign_core::config::{
@@ -19,6 +20,9 @@ use countersign_core::signers::{self, Signers, Step, today};
 use countersign_core::trust::{Memory, Standing, Trust};
 use countersign_core::visible::{visible_line, visible_path};
 use jiff::civil::Date;
+use ratatui::crossterm::style::{Color as Ink, Stylize};
+use ratatui::style::Color;
+use ratatui::text::Line;
 
 /// Signed human audits of source files. With no command, opens the review.
 #[derive(Parser)]
@@ -106,11 +110,17 @@ enum Command {
     },
     /// List what a file defines, each with its line, as the outline in the review does
     ///
-    /// Reads the file as it is on disk. Exits 0 when it could, also when nothing is defined there, and 2
-    /// when not, as for a language it does not know.
+    /// `■` marks what is public and `□` what only some others can use, like `pub(crate)`. The number on
+    /// the right is how many lines in the repository have that name, the one that defines it included.
+    ///
+    /// Reads the files as they are on disk. Exits 0 when it could, also when nothing is defined there, and
+    /// 2 when not, as for a language it does not know.
     Outline {
         /// A file in the repository
         path: PathBuf,
+        /// List the lines that have this name of the outline instead
+        #[arg(long, value_name = "NAME")]
+        uses: Option<String>,
     },
     /// Change what the config says about a file or folder, after showing the edit and what comes of it
     ///
@@ -269,7 +279,9 @@ fn run(cli: Cli) -> Result<bool> {
             diff(&repo, &path, from.as_deref(), to.as_deref())
         }
         Some(Command::Why { path }) => why(&repo, &path).map(|()| true),
-        Some(Command::Outline { path }) => outline(&repo, &path).map(|()| true),
+        Some(Command::Outline { path, uses }) => {
+            outline(&repo, &path, uses.as_deref()).map(|()| true)
+        }
         Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier.into(), yes),
         Some(Command::Signer { step: None }) => list_signers(&repo).map(|()| true),
         Some(Command::Signer { step: Some(step) }) => change_signers(&repo, step),
@@ -380,7 +392,7 @@ fn why(repo: &Repo, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn outline(repo: &Repo, path: &Path) -> Result<()> {
+fn outline(repo: &Repo, path: &Path, used: Option<&str>) -> Result<()> {
     let path = in_repo(repo, path)?;
     let shown = visible_path(&path);
     let Some(content) = repo.on_disk(&path)? else {
@@ -392,17 +404,70 @@ fn outline(repo: &Repo, path: &Path) -> Result<()> {
     let Some(names) = code::outline(&path, &content) else {
         bail!("no outline of {shown}, as its language is not known here");
     };
+    if let Some(used) = used {
+        let name = visible_line(used);
+        let mut same = names.iter().filter(|name| name.name == used).peekable();
+        if same.peek().is_none() {
+            bail!("{shown} defines no {name}");
+        }
+        if !same.any(code::Name::can_be_used) {
+            bail!("code does not use {name} by its name");
+        }
+        let index = Index::on_disk(repo)?;
+        for place in index.used(used) {
+            let what = place.what();
+            let (path, text) = (visible_path(&place.path), visible_line(place.text.trim()));
+            println!("{path}:{}  {what}{text}", place.line);
+        }
+        warn_of_skipped(&index);
+        return Ok(());
+    }
     if names.is_empty() {
         println!("{shown} defines nothing.");
+        return Ok(());
     }
+    let index = Index::on_disk(repo)?;
+    let has_color = std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|set| set.is_empty());
     let last = names.iter().map(|name| name.line).max().unwrap_or(0);
     let digits = last.to_string().len();
-    for name in names {
-        let indent = "  ".repeat(name.depth);
-        let (line, kind, name) = (name.line, name.kind, visible_line(&name.name));
-        println!("{line:>digits$}  {indent}{kind} {name}");
+    let rows: Vec<Line> = names.iter().map(outlined).collect();
+    let width = rows.iter().map(Line::width).max().unwrap_or(0);
+    let uses = |name: &code::Name| index.uses(&name.name).filter(|_| name.can_be_used());
+    let most = names.iter().filter_map(uses).max().unwrap_or(0);
+    let most = most.to_string().len();
+    for (name, row) in names.iter().zip(rows) {
+        let text = if has_color {
+            in_color(&row)
+        } else {
+            row.to_string()
+        };
+        let uses = uses(name).map_or(String::new(), |uses| {
+            let gap = " ".repeat(width - row.width());
+            format!("{gap}  {uses:>most$}")
+        });
+        println!("{:>digits$}  {text}{uses}", name.line);
     }
+    warn_of_skipped(&index);
     Ok(())
+}
+
+fn warn_of_skipped(index: &Index) {
+    if index.skipped > 0 {
+        let skipped = index.skipped;
+        eprintln!(
+            "countersign: files over 1 MiB are not searched for uses, and there are {skipped}"
+        );
+    }
+}
+
+/// `line` for a terminal, with the colors it has.
+fn in_color(line: &Line) -> String {
+    let spans = line.spans.iter().map(|span| match span.style.fg {
+        Some(Color::Rgb(r, g, b)) => (&*span.content).with(Ink::Rgb { r, g, b }).to_string(),
+        _ => span.content.to_string(),
+    });
+    spans.collect()
 }
 
 /// What the record `named`, an ID or COMMIT:ID, said about `path` when the checkout has no such record.
@@ -770,4 +835,23 @@ fn init(repo: &Repo, key: &Path, user: &str, until: Option<Date>) -> Result<()> 
         "\nEverything here is open now. Lock what a person must read with `countersign tier PATH locked`,\nthen run `countersign` to audit and sign."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_of_the_outline_has_its_colors() {
+        // Also where `NO_COLOR` is set, which is asked before there is any.
+        ratatui::crossterm::style::force_color_output(true);
+        let names = code::outline("a.rs", b"pub fn one() {}\n").unwrap();
+        let (plain, colored) = (
+            outlined(&names[0]).to_string(),
+            in_color(&outlined(&names[0])),
+        );
+        assert_eq!(plain, "■ fn one");
+        assert!(colored.starts_with("\x1b[38;2;") && colored.contains("m■ fn \x1b["));
+        assert!(colored.ends_with("one"), "{colored:?}");
+    }
 }
