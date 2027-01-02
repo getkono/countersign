@@ -212,12 +212,24 @@ impl App {
 
     /// Sign with the new key from now on, when the list that has it in the place of the old one is signed. Says
     /// whether that is so now.
-    pub fn switch_key(&mut self) -> bool {
-        let (color, text) = match switch_key(&self.repo, &self.report.signers) {
+    ///
+    /// `asked` is the file of --key. It is forgotten when its key is the retired one, and stays otherwise, as
+    /// somebody asked for that key.
+    pub fn switch_key(&mut self, asked: &mut Option<PathBuf>) -> bool {
+        let signers = &self.report.signers;
+        let (color, text) = match switch_key(&self.repo, signers) {
             Ok(None) => return false,
             Ok(Some(file)) => {
+                // One that cannot be read stays too, so that signing says so and uses no other key.
+                asked.take_if(|asked| {
+                    Key::read(asked).is_ok_and(|key| signers.is_retired(key.fingerprint()))
+                });
                 let file = visible_line(&file.display().to_string());
-                (None, format!("From now on you sign with {file} here."))
+                let text = match asked {
+                    Some(_) => format!("From now on you sign with {file} here without --key."),
+                    None => format!("From now on you sign with {file} here."),
+                };
+                (None, text)
             }
             Err(err) => (Some(RED), format!("{err:#}")),
         };

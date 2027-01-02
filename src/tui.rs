@@ -2289,9 +2289,7 @@ pub fn run(repo: Repo, rev: Option<&str>, mut key: Option<PathBuf>) -> Result<()
     let open = || read(&Repo { root: root.clone() }, rev).and_then(show);
     let mut app = open()?;
     // Somebody else may have signed the list.
-    if app.switch_key() {
-        key = None;
-    }
+    app.switch_key(&mut key);
     app.read_names();
     let watch = {
         let (one, two) = (root.clone(), root.clone());
@@ -2430,9 +2428,7 @@ pub fn run(repo: Repo, rev: Option<&str>, mut key: Option<PathBuf>) -> Result<()
                             watch.was_read();
                             let old = std::mem::replace(&mut app, fresh);
                             app.after_signing(old, count);
-                            if app.switch_key() {
-                                key = None;
-                            }
+                            app.switch_key(&mut key);
                         }
                         Err(err) => break Err(err),
                     },
