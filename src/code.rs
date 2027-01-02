@@ -136,12 +136,8 @@ pub struct Signature {
     pub lines: Vec<String>,
 }
 
-/// What belongs to a definition. Each text has its offset beside it.
-struct Around {
-    doc: Vec<(usize, String)>,
-    attributes: Vec<(usize, String)>,
-    span: Span,
-}
+/// Some of the text, and its offset.
+type Part<'a> = (usize, &'a str);
 
 /// A name before it is known what it is in.
 struct Found {
@@ -215,126 +211,145 @@ impl<'a> Code<'a> {
         found
     }
 
-    /// What the definitions of `name` on each of these lines say.
+    /// What the definitions of `name` on each of these lines say. The file is gone through once for all.
     pub fn signatures(
         &self,
         outlines: &mut OutlineExtractor,
         name: &str,
         lines: &[usize],
     ) -> Vec<Option<Signature>> {
-        let found = self.found(outlines);
-        let signature = |line: &usize| {
-            let is_it = |found: &&Found| found.name == name && found.line == *line;
-            self.signature(found.iter().find(is_it)?)
+        let starts = LineIndex::new(self.text);
+        let offset = |place: LineCol| {
+            let start = starts.start_of(place.line)?.0;
+            let mut before = self.text[start..].char_indices();
+            let at = before.nth(place.col as usize);
+            Some(at.map_or(self.text.len(), |(at, _)| start + at))
         };
-        lines.iter().map(signature).collect()
+        let mut on_line = BTreeMap::new();
+        for found in self.found(outlines) {
+            if found.name == name {
+                on_line.entry(found.line).or_insert(found);
+            }
+        }
+        // By where each starts and ends, which of `lines` it is for.
+        let mut wanted: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (nth, line) in lines.iter().enumerate() {
+            let place = on_line.get(line).and_then(|found| {
+                let (start, end) = (offset(found.start)?, offset(found.end)?);
+                Some((start, end))
+            });
+            if let Some(place) = place {
+                wanted.entry(place).or_default().push(nth);
+            }
+        }
+        let mut said = vec![None; lines.len()];
+        self.tree.walk(|node| {
+            let (start, end) = (node.span().start.0, node.span().end.0);
+            if let Some(all) = wanted.remove(&(start, end)) {
+                let signature = self.signature(node);
+                for nth in all {
+                    said[nth] = Some(signature.clone());
+                }
+            }
+            if wanted.is_empty() {
+                return WalkControl::Stop;
+            }
+            let next = wanted.range((start, 0)..).next();
+            if next.is_some_and(|((next, _), _)| *next < end) {
+                WalkControl::Descend
+            } else {
+                WalkControl::SkipSubtree
+            }
+        });
+        said
     }
 
-    fn signature(&self, of: &Found) -> Option<Signature> {
-        let starts = LineIndex::new(self.text);
-        let place = |at| starts.line_col(self.text, at);
-        let is_it = |span: Span| (place(span.start), place(span.end)) == (of.start, of.end);
-        let mut found = None;
-        self.tree.walk(|node| {
-            let span = node.span();
-            let (first, last) = (starts.row_at(span.start), starts.row_at(span.end));
-            if found.is_some() || last < of.start.line || first > of.end.line {
-                return WalkControl::SkipSubtree;
-            }
-            if is_it(span) {
-                found = Some(self.around(node));
-            }
-            WalkControl::Descend
-        });
-        let Around {
-            mut doc,
-            attributes,
-            span,
-        } = found?;
+    /// What the definition at `node` says.
+    fn signature(&self, node: &WalkNode<'_>) -> Signature {
+        let own = node.span();
+        let top = with_around(node);
+        let top = top.as_ref().unwrap_or(node);
+        let span = top.span();
+        let (mut doc, attributes) = self.above(top);
         let mut text = String::new();
         let mut at = span.start.0;
-        self.tree.walk(|node| {
-            let place = node.span();
-            if place.end <= span.start || place.start >= span.end {
-                return WalkControl::SkipSubtree;
-            }
+        // Only what is in the definition, as it may itself be in the head of a function with a body.
+        let mut left = Vec::new();
+        let mut inner = None;
+        loop {
+            let node = inner.as_ref().unwrap_or(top);
             let has_body = FUNCTIONS.contains(&node.kind()) || HOLDERS.contains(&node.kind());
-            let body = node.child_span("body").filter(|_| has_body);
-            // What is defined may itself be in such a body.
-            let Some(body) = body.filter(|body| body.start >= span.start) else {
-                return WalkControl::Descend;
-            };
-            if is_it(place) && doc.is_empty() {
-                doc.extend(self.docstring(node));
+            if let Some(body) = node.child_span("body").filter(|_| has_body) {
+                if node.span() == own && doc.is_empty() {
+                    doc.extend(self.docstring(node));
+                }
+                text += &self.text[at..body.start.0];
+                at = body.end.0;
+                if body.end < span.end || VALUES.contains(&node.kind()) {
+                    let is_block = self.text[body.start.0..].starts_with('{');
+                    text += if is_block { "{…}" } else { "…" };
+                }
+            } else {
+                let first = left.len();
+                left.extend(node.children());
+                left[first..].reverse();
             }
-            text += &self.text[at..body.start.0];
-            at = body.end.0;
-            if body.end < span.end || VALUES.contains(&node.kind()) {
-                let is_block = self.text[body.start.0..].starts_with('{');
-                text += if is_block { "{…}" } else { "…" };
+            inner = left.pop();
+            if inner.is_none() {
+                break;
             }
-            WalkControl::SkipSubtree
-        });
+        }
         text += &self.text[at..span.end.0];
-        let lines = |said: Vec<(usize, String)>| {
+        let lines = |said: Vec<Part>| {
             let lines = said.iter().flat_map(|(at, said)| self.dedent(*at, said));
             lines.collect::<Vec<_>>()
         };
         let text = self.dedent(span.start.0, text.trim_end());
-        Some(Signature {
+        Signature {
             doc: lines(doc),
             lines: [lines(attributes), text].concat(),
-        })
+        }
     }
 
-    /// What belongs to the definition at `node`.
-    fn around(&self, node: &WalkNode<'_>) -> Around {
-        let mut top: Option<WalkNode<'_>> = None;
-        while let Some(parent) = top.as_ref().unwrap_or(node).parent() {
-            let kind = top.as_ref().unwrap_or(node).kind();
-            // One that holds several of them is not about this one.
-            let same = parent.children().filter(|child| child.kind() == kind);
-            if !AROUND.contains(&parent.kind()) || same.count() > 1 {
-                break;
-            }
-            top = Some(parent);
-        }
-        let top = top.as_ref().unwrap_or(node);
-        let span = top.span();
+    /// The comments and the attributes right above `top`, each with its offset.
+    fn above(&self, top: &WalkNode<'_>) -> (Vec<Part<'a>>, Vec<Part<'a>>) {
         let (mut doc, mut attributes) = (Vec::new(), Vec::new());
-        let mut next = span.start.0;
+        let mut next = top.span().start.0;
         let above: Vec<_> = top.parent().map_or(Vec::new(), |parent| {
             let children = parent.children().map(|child| (child.kind(), child.span()));
-            children.filter(|(_, at)| at.end <= span.start).collect()
+            children.take_while(|(_, at)| at.end.0 <= next).collect()
         });
+        // Where a comment ends that is behind something else on its line, and so goes with that.
+        let mut behind = None;
         for (kind, place) in above.into_iter().rev() {
             // A comment may have the line break after it in it.
             let at = place.start.0;
-            let said = self.text[at..place.end.0].trim_end();
-            let gap = &self.text[at + said.len()..next];
-            if gap.matches('\n').count() > 1 {
-                break;
-            }
-            if kind == "attribute_item" {
-                attributes.push((at, said.to_owned()));
-            } else if kind.ends_with("comment") && self.indent(at).1 {
-                doc.push((at, said.to_owned()));
-            } else {
+            let end = at + self.text[at..place.end.0].trim_end().len();
+            if self.text[end..next].matches('\n').count() > 1 {
                 break;
             }
             next = at;
+            let is_comment = kind.ends_with("comment");
+            if is_comment && !self.indent(at).1 {
+                behind.get_or_insert(end);
+                continue;
+            }
+            let said = (at, &self.text[at..behind.take().unwrap_or(end)]);
+            if is_comment {
+                doc.push(said);
+            } else if matches!(kind, "attribute_item" | "decorator") {
+                attributes.push(said);
+            } else {
+                break;
+            }
         }
         doc.reverse();
         attributes.reverse();
-        Around {
-            doc,
-            attributes,
-            span,
-        }
+        (doc, attributes)
     }
 
     /// The string that a function in Python starts with, and its offset.
-    fn docstring(&self, node: &WalkNode<'_>) -> Option<(usize, String)> {
+    fn docstring(&self, node: &WalkNode<'_>) -> Option<Part<'a>> {
         if node.kind() != "function_definition" {
             return None;
         }
@@ -344,7 +359,7 @@ impl<'a> Code<'a> {
         let is_string = first.kind() == "string"
             || first.kind() == "expression_statement" && first.has_child_kind("string");
         let text = first.text(self.text).filter(|_| is_string)?;
-        Some((first.span().start.0, text.to_owned()))
+        Some((first.span().start.0, text))
     }
 
     /// The spaces that the line of `at` starts with, and whether `at` is right after them.
@@ -553,6 +568,21 @@ impl<'a> Code<'a> {
         });
         found
     }
+}
+
+/// The outermost node that is still about the definition at `node` alone, when that is another one.
+fn with_around<'tree>(node: &WalkNode<'tree>) -> Option<WalkNode<'tree>> {
+    let mut top: Option<WalkNode<'tree>> = None;
+    while let Some(parent) = top.as_ref().unwrap_or(node).parent() {
+        let kind = top.as_ref().unwrap_or(node).kind();
+        // One that holds several of them is not about this one.
+        let same = parent.children().filter(|child| child.kind() == kind);
+        if !AROUND.contains(&parent.kind()) || same.count() > 1 {
+            break;
+        }
+        top = Some(parent);
+    }
+    top
 }
 
 fn flatten(symbols: Vec<Symbol>, found: &mut Vec<Found>) {
@@ -786,6 +816,63 @@ export class B {
                 "static int\nsay(int a)",
             ),
             ("a.sh", "# Runs.\na() {\n  b\n}\n", "a", "# Runs.", "a()"),
+            // In the head of a function, whose body comes after it.
+            (
+                "a.ts",
+                "function open(opts: { onDone(): void }) { b(); }\n",
+                "onDone",
+                "",
+                "onDone(): void",
+            ),
+            (
+                "a.js",
+                "function f(a = function g() { b(); }, c = class D { e() { b(); } }) { b(); }\n",
+                "g",
+                "",
+                "function g() {…}",
+            ),
+            (
+                "a.js",
+                "function f(a = function g() { b(); }, c = class D { e() { b(); } }) { b(); }\n",
+                "D",
+                "",
+                "class D { e() {…} }",
+            ),
+            (
+                "a.c",
+                "int f(struct S { int a; } s) { return 1; }\n",
+                "S",
+                "",
+                "struct S { int a; }",
+            ),
+            (
+                "a.rs",
+                "fn f(a: [u8; { const N: usize = 1; N }]) { b() }\n",
+                "N",
+                "",
+                "const N: usize = 1;",
+            ),
+            (
+                "a.ts",
+                "class A {\n  a() {} // not about it\n  /** Says. */\n  @Input() // why\n  @Other()\n  deco() { b(); }\n  /** One. */ @Input() line() {}\n}\n",
+                "deco",
+                "/** Says. */",
+                "@Input() // why\n@Other()\ndeco()",
+            ),
+            (
+                "a.ts",
+                "class A {\n  /** One. */ @Input() line() {}\n}\n",
+                "line",
+                "/** One. */",
+                "@Input()\nline()",
+            ),
+            (
+                "a.rs",
+                "fn a() {} // not about it\n/// Says.\n#[allow(dead_code)] // why\n#[inline] /* and */ // so\nfn b() {}\n",
+                "b",
+                "/// Says.",
+                "#[allow(dead_code)] // why\n#[inline] /* and */ // so\nfn b()",
+            ),
         ] {
             let expected = (doc.to_owned(), said.to_owned());
             assert_eq!(signature(path, text, name), expected, "{path}: {name}");
