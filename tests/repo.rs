@@ -3773,7 +3773,7 @@ fn init_keeps_git_from_converting_line_ends() {
     });
 }
 
-/// The steps in the README, for a setup from before `init` wrote the attributes.
+/// The steps in `docs/records.md`, for a setup from before `init` wrote the attributes.
 #[test]
 fn a_converted_clone_is_repaired_with_the_attributes() {
     let repo = Fixture::audited("sha256");
