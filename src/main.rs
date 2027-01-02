@@ -469,9 +469,9 @@ fn define(repo: &Repo, said: &str) -> Result<()> {
     let here = in_repo(repo, Path::new("."))?;
     let index = Index::on_disk(repo, None)?;
     warn_of_skipped(&index, "definitions");
-    let found = index.explained(name, owner, &here);
+    let found = index.explained(name, owner, &here, usize::MAX);
     for (at, Definition { place, signature }) in
-        found.map_err(anyhow::Error::msg)?.iter().enumerate()
+        found.map_err(anyhow::Error::msg)?.found.iter().enumerate()
     {
         if at > 0 {
             println!();

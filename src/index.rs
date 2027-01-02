@@ -59,6 +59,14 @@ pub struct Definition {
     pub signature: Signature,
 }
 
+/// What a name here is.
+pub struct Explained {
+    /// Where it is defined, the nearest first.
+    pub found: Vec<Definition>,
+    /// How many more there are.
+    pub more: usize,
+}
+
 /// What to look for, when a name is given as `Owner::name`: the name, and the last owner before it.
 pub fn named(said: &str) -> (&str, Option<&str>) {
     match said.rsplit_once("::") {
@@ -221,6 +229,11 @@ impl Index {
     ///
     /// With `of`, what the code says it belongs to, only the ones in that, if there are any.
     pub fn defined(&self, name: &str, of: Option<&str>, from: &str) -> Vec<Place> {
+        let sites = self.sites(name, of, from).into_iter();
+        sites.map(|site| self.place(site)).collect()
+    }
+
+    fn sites(&self, name: &str, of: Option<&str>, from: &str) -> Vec<&Site> {
         let sites = self.names.get(name).map_or(&[][..], Vec::as_slice);
         let belongs = |site: &&Site| {
             of.is_some_and(|of| {
@@ -242,27 +255,29 @@ impl Index {
                 site.line,
             )
         });
-        let place = |site: &Site| {
-            let Source { path, text } = &self.sources[site.file];
-            Place {
-                path: path.clone(),
-                line: site.line,
-                kind: site.kind,
-                within: site.within.clone(),
-                text: text.lines().nth(site.line - 1).unwrap_or("").to_owned(),
-            }
-        };
-        found.into_iter().map(place).collect()
+        found
     }
 
-    /// The same, with what each definition says. Or else why there is nothing to say, as for a name from
-    /// the standard library or a dependency.
+    fn place(&self, site: &Site) -> Place {
+        let Source { path, text } = &self.sources[site.file];
+        Place {
+            path: path.clone(),
+            line: site.line,
+            kind: site.kind,
+            within: site.within.clone(),
+            text: text.lines().nth(site.line - 1).unwrap_or("").to_owned(),
+        }
+    }
+
+    /// The same, at most `most` of them, with what each definition says. Or else why there is nothing to
+    /// say, as for a name from the standard library or a dependency.
     pub fn explained(
         &self,
         name: &str,
         of: Option<&str>,
         from: &str,
-    ) -> Result<Vec<Definition>, String> {
+        most: usize,
+    ) -> Result<Explained, String> {
         let shown = visible_line(name);
         if !self.has(name) {
             return Err(format!("No definition of {shown} in this repository."));
@@ -274,7 +289,12 @@ impl Index {
                 "No definition of {of} in this repository, so none of {of}::{shown}."
             ));
         }
-        Ok(self.signed(name, self.defined(name, of, from)))
+        let mut sites = self.sites(name, of, from);
+        let more = sites.len().saturating_sub(most);
+        sites.truncate(most);
+        let places = sites.into_iter().map(|site| self.place(site)).collect();
+        let found = self.signed(name, places);
+        Ok(Explained { found, more })
     }
 
     /// Whether code here may mean something of its own by `owner::`.

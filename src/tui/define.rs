@@ -8,7 +8,7 @@ use countersign_core::visible::{in_word, original};
 
 use super::*;
 use crate::code::words;
-use crate::index::{Definition, Index, Place};
+use crate::index::{Definition, Explained, Index, Place};
 use crate::preview::shown_at;
 
 /// How many definitions a box has at most.
@@ -60,15 +60,15 @@ enum Target {
 }
 
 impl Defined {
-    fn new(name: &str, found: &[Definition], index: &Index) -> Self {
+    fn new(name: &str, Explained { found, more }: &Explained, index: &Index) -> Self {
         let shown = visible_line(name);
-        let title = match found.len() {
+        let title = match found.len() + more {
             1 => format!(" {shown} "),
             many => format!(" {shown}: {many} definitions "),
         };
         let mut lines = Vec::new();
         let mut links = Vec::new();
-        for Definition { place, signature } in found.iter().take(MOST) {
+        for Definition { place, signature } in found {
             if !lines.is_empty() {
                 lines.push((String::new(), MUTED));
             }
@@ -92,8 +92,7 @@ impl Defined {
                 lines.push((shown, color));
             }
         }
-        if found.len() > MOST {
-            let more = found.len() - MOST;
+        if *more > 0 {
             lines.push((String::new(), MUTED));
             let more = format!("and {more} more, which `countersign define` prints too");
             lines.push((more, MUTED));
@@ -251,10 +250,10 @@ impl App {
             return false;
         };
         let from = self.nodes[self.selected].path.clone();
-        match index.explained(name, owner, &from) {
-            Ok(found) => {
-                let mut open = Defined::new(name, &found, &index);
-                let paths = found.iter().take(MOST).map(|found| &found.place.path);
+        match index.explained(name, owner, &from, MOST) {
+            Ok(explained) => {
+                let mut open = Defined::new(name, &explained, &index);
+                let paths = explained.found.iter().map(|found| &found.place.path);
                 let paths: BTreeSet<&String> = paths.chain([&from]).collect();
                 open.about = paths.into_iter().filter_map(|p| self.about(p)).collect();
                 self.mode = Mode::Define(Box::new(open));
