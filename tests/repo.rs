@@ -4652,6 +4652,65 @@ fn outline_goes_on_when_a_file_is_where_a_folder_was() {
     assert!(said.contains("fn some   3"), "{said}");
 }
 
+#[test]
+fn define_prints_what_a_name_is() {
+    let repo = linked();
+    let define = |name| repo.cli(&["define", name]);
+    let far = "b/deep/far.rs:3  fn\n  pub fn far()\n";
+    assert_eq!(define("far"), (0, far.to_owned()));
+    let make = |line, side| format!("b/sides.rs:{line}  fn in {side}\n  fn make()\n");
+    let both = format!("{}\n{}", make(3, "Left"), make(6, "Right"));
+    assert_eq!(define("make"), (0, both.clone()));
+    for (name, said) in [
+        ("Left::make", make(3, "Left")),
+        ("a::Right::make", make(6, "Right")),
+        // There is no such thing in it, as with what it has from a trait.
+        ("far::make", both),
+    ] {
+        assert_eq!(define(name), (0, said), "{name}");
+    }
+    for (name, why) in [
+        ("String", "No definition of String in this repository."),
+        (
+            "String::make",
+            "No definition of String in this repository, so none of String::make.",
+        ),
+        ("x\u{202e}", "No definition of x⟨U+202E⟩ in"),
+        ("", "No definition of"),
+    ] {
+        let (code, said) = define(name);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(why), "{said}");
+    }
+
+    // As it is on disk, with what a terminal hides spelled out, and the nearest first.
+    repo.write(
+        "a/new.rs",
+        "/// A \u{202e}doc.\n///\n#[inline]\npub fn far(\n\ta: u8,\n) {\n    a\n}\n",
+    );
+    let new = "\
+a/new.rs:4  fn
+  /// A ⟨U+202E⟩doc.
+  ///
+  #[inline]
+  pub fn far(
+  ⇥   a: u8,
+  )
+";
+    let from = |folder: &str| {
+        let out = repo.program(&repo.root().join(folder));
+        let out = { out }.args(["define", "far"]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(from("a"), format!("{new}\n{far}"));
+    assert_eq!(from("b"), format!("{far}\n{new}"));
+
+    repo.write("b/large.rs", &"// far\n".repeat(200_000));
+    let (code, said) = define("far");
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("not searched for definitions"), "{said}");
+}
+
 /// Press a key that needs the names of the code, until they have been read.
 fn press_with_names(app: &mut App, code: KeyCode) -> String {
     for _ in 0..600 {
