@@ -147,15 +147,15 @@ impl Written {
         self.old == self.new
     }
 
-    /// Write the edit, unless the file is no longer the one it was made for.
-    pub(crate) fn write(&self, repo: &Repo) -> Result<()> {
-        let Self { file, old, new } = self;
+    /// Write `to`, unless the file is no longer `from`.
+    fn replace(&self, repo: &Repo, from: &str, to: &str) -> Result<()> {
+        let file = self.file;
         let path = repo.root.join(file);
         let now = std::fs::read_to_string(&path);
-        if now.with_context(|| format!("could not read {file}"))? != *old {
+        if now.with_context(|| format!("could not read {file}"))? != from {
             bail!("{file} changed in the meantime; nothing was written");
         }
-        std::fs::write(&path, new).with_context(|| format!("could not write {file}"))
+        std::fs::write(&path, to).with_context(|| format!("could not write {file}"))
     }
 }
 
@@ -196,7 +196,14 @@ impl Change {
 
     /// Write the edit, unless the file is no longer the one it was made for.
     pub fn write(&self, repo: &Repo) -> Result<()> {
-        self.edit.write(repo)
+        let Written { old, new, .. } = &self.edit;
+        self.edit.replace(repo, old, new)
+    }
+
+    /// Write the file as it was before the edit, unless it is no longer what the edit made of it.
+    pub fn take_back(&self, repo: &Repo) -> Result<()> {
+        let Written { old, new, .. } = &self.edit;
+        self.edit.replace(repo, new, old)
     }
 }
 
