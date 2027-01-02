@@ -33,6 +33,10 @@ pub struct Kind {
     pub deprecated: Date,
     /// The last day on which it signs. What it signed until then can still be verified.
     pub last: Date,
+    /// Whether what it signed until then counts by itself. Otherwise it counts only where a signature of a kind
+    /// that does has named it by its SHA-256. This is for a kind whose signatures somebody could forge, and only
+    /// once its last day is over.
+    pub counts_alone: bool,
 }
 
 impl Kind {
@@ -42,6 +46,7 @@ impl Kind {
             name,
             deprecated: date(2026, 12, 30),
             last: date(2027, 12, 31),
+            counts_alone: true,
         }
     }
 
@@ -51,6 +56,7 @@ impl Kind {
             name,
             deprecated: date(2029, 1, 1),
             last: date(2032, 12, 31),
+            counts_alone: true,
         }
     }
 
@@ -87,9 +93,10 @@ pub fn better(today: Date) -> String {
     })
 }
 
-/// Every kind of key that may sign.
+/// Every kind of key that is known. Until when one signs and whether what it signed counts are apart.
 ///
-/// What is here must be verified from now on, by every later version: records are kept for years. A new kind needs
+/// What is here must be verified from now on, by every later version: records are kept for years. So none is ever
+/// taken out. To phase one out, let it no longer count alone. A new kind needs
 /// no new format of the list of signers, because an older countersign exits 2 over a kind that it does not know,
 /// and says to update. Any OpenSSH from 8.2 on signs with these.
 pub static KINDS: [Kind; 7] = [
@@ -241,6 +248,15 @@ impl Key {
     /// How long keys like this one sign. Nothing when only its fingerprint is known.
     pub fn rule(&self) -> Option<&'static Kind> {
         Kind::of(self.kind())
+    }
+
+    /// Whether what it signed counts by itself.
+    pub(crate) fn counts_alone(&self) -> bool {
+        #[cfg(test)]
+        if tests::is_phased_out(self) {
+            return false;
+        }
+        self.rule().is_some_and(|kind| kind.counts_alone)
     }
 
     /// The SHA-256 of the key, as OpenSSH writes it.
@@ -542,8 +558,25 @@ pub fn try_out(repo: &Repo, key: &Path) -> Result<Key> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, PoisonError};
+
     use super::*;
+
+    /// Keys to treat as if their kind was phased out, by fingerprint. Each test has its own, and every thread
+    /// that checks signatures sees them.
+    static PHASED_OUT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+    pub(crate) fn phase_out(key: &Key) {
+        let mut all = PHASED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+        all.insert(key.fingerprint.clone());
+    }
+
+    pub(super) fn is_phased_out(key: &Key) -> bool {
+        let all = PHASED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+        all.contains(&key.fingerprint)
+    }
 
     const MESSAGE: &[u8] = include_bytes!("../tests/signatures/message");
 

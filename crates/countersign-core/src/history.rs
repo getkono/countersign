@@ -8,7 +8,7 @@ use std::fs;
 
 use anyhow::{Context, Result, bail};
 
-use crate::audit::{File, Followed, approved_lists, day, follow, name, signed_list};
+use crate::audit::{File, Followed, approved_lists, day, follow_as_then, name, signed_list};
 use crate::config::{CONFIG, Config, RECORDS, SIGNERS};
 use crate::git::{Repo, sha256};
 use crate::parallel;
@@ -50,8 +50,8 @@ enum What {
     Signed,
     /// A record that was gone or altered is back.
     Restored,
-    /// Signed by a key that was not on the list.
-    Refused,
+    /// Signed by a key that was not on the list, or that this says something else about.
+    Refused(&'static str),
     /// This says why it cannot be read or believed.
     Broken(String),
     Deleted,
@@ -583,7 +583,8 @@ fn standings(
         let mut here: Vec<&Record> = here.into_iter().map(|(_, record)| record).collect();
         here.sort_by_cached_key(|record| record::order(record));
         // A list that is not in the clone cannot vouch for anyone.
-        let standing = match follow(&here, |pin| signed_list(repo, pin)) {
+        // Kinds of keys that no longer count by themselves did then.
+        let standing = match follow_as_then(&here, |pin| signed_list(repo, pin)) {
             Ok(Followed::Nothing) => Standing::Nothing,
             Ok(Followed::Changes(steps)) => {
                 let lists = steps.into_iter();
@@ -674,7 +675,7 @@ impl Judge {
 
     fn might_sign(&self, commit: usize, record: &Record) -> bool {
         let lists = self.lists(commit);
-        lists.iter().any(|list| list.counts(record))
+        lists.iter().any(|list| list.admits(record))
     }
 
     /// Whether losing `record` loses something that counted. A withdrawal does, whoever signed it.
@@ -779,7 +780,7 @@ impl Judge {
                 What::Broken(why.clone()),
                 Some(if there { Repair::Open } else { Repair::Gone }),
             ),
-            Ok(record) if !self.might_sign(commit, record) => {
+            Ok(record) if !self.might_sign(commit, record) || !self.now.vouches_for(record) => {
                 let repair = if self.now.counts(record) {
                     Repair::MaySign
                 } else if !there {
@@ -789,7 +790,12 @@ impl Judge {
                 } else {
                     Repair::Open
                 };
-                (What::Refused, Some(repair))
+                let why = if self.now.vouches_for(record) {
+                    "who was not on the list"
+                } else {
+                    "with a kind of key that no longer counts by itself"
+                };
+                (What::Refused(why), Some(repair))
             }
             Ok(_) => {
                 let mut parents = self.parents[commit].iter();
@@ -841,13 +847,13 @@ impl Judge {
                 && before.iter().all(|parent| match self.standing(*parent) {
                     Standing::Nothing => true,
                     standing @ Standing::Lists(_) => {
-                        standing.last().is_some_and(|list| list.counts(record))
+                        standing.last().is_some_and(|list| list.admits(record))
                     }
                     Standing::Unclear => {
                         let mut first = self.introduced[&version].iter();
                         first.any(|at| {
                             let list = self.standing(*at).last();
-                            list.is_some_and(|list| list.counts(record))
+                            list.is_some_and(|list| list.admits(record))
                         })
                     }
                 })
@@ -965,10 +971,7 @@ impl Event {
             What::Removed(file) => (Tone::Muted, format!("removed {file}")),
             What::Signed => (Tone::Plain, format!("{said}, record {id}")),
             What::Restored => (Tone::Plain, format!("restored record {id}, {said}")),
-            What::Refused => (
-                Tone::Wrong,
-                format!("! {said}, who was not on the list, record {id}"),
-            ),
+            What::Refused(why) => (Tone::Wrong, format!("! {said}, {why}, record {id}")),
             What::Broken(why) => (Tone::Wrong, format!("! {}", why.replace('\n', " "))),
             What::Deleted | What::Altered => {
                 let how = match self.what {

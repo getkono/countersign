@@ -258,6 +258,14 @@ enum SignerCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// List the records that a signature of the list of signers can vouch for
+    ///
+    /// Those are by kinds of key that end sooner than that of somebody else who may change the list. Once such
+    /// a kind no longer counts by itself, only what somebody vouched for still counts.
+    ///
+    /// To vouch for them, audit signers.toml in the review, also when its content is audited already, and sign
+    /// with the key that lasts longer.
+    Vouch,
     /// Put another key in the place of the one you sign with
     ///
     /// The new key signs something first, to see that it works. Once the list is signed, which the old key can
@@ -716,8 +724,23 @@ fn keep(
     Ok(true)
 }
 
+/// Print what a signature of the list can vouch for.
+fn list_vouching(repo: &Repo) -> Result<()> {
+    let report = audit::report(repo, &config(repo)?, "HEAD")?;
+    if report.vouching.is_empty() {
+        println!("There is nothing to vouch for with the keys on the list.");
+        return Ok(());
+    }
+    say(&report.vouching_rows());
+    println!(
+        "\nRun `countersign`, press `a` on {SIGNERS}, and sign with the key that lasts longer."
+    );
+    Ok(())
+}
+
 fn change_signers(repo: &Repo, step: SignerCommand, signing: Option<&Path>) -> Result<bool> {
     let (step, yes) = match step {
+        SignerCommand::Vouch => return list_vouching(repo).map(|()| true),
         SignerCommand::Keep {
             who,
             records,
@@ -820,6 +843,13 @@ fn print(report: &Report, trust: &Trust) {
     }
     for (_, text) in report.endings.iter().filter(|(over, _)| !over) {
         println!("  ending   {text}");
+    }
+    if !report.vouching.is_empty() {
+        let which = match report.vouching.len() {
+            1 => "1 record is by a kind of key that ends".to_owned(),
+            many => format!("{many} records are by kinds of key that end"),
+        };
+        println!("  vouch    {which} sooner than others here. See `countersign signer vouch`");
     }
     for file in &report.files {
         let path = visible_path(&file.entry.path);

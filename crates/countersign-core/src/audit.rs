@@ -6,9 +6,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{CONFIG, Config, Row, SIGNERS, Tier, together};
 use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
-use crate::kept::{self, Retiring};
+use crate::kept::{self, Kept, Retiring};
+use crate::key::Key;
 use crate::record::{self, Body, Frozen, Kind, Pin, Record, Removal};
-use crate::signers::{NEEDS_KEYS, Roll, Signers, today};
+use crate::signers::{NEEDS_KEYS, Roll, Signers, Vouching, today};
 use crate::visible::{visible_line, visible_path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +94,8 @@ pub struct Exact {
     pub base: Option<String>,
     /// What approving the list of signers says about the keys it retires. Empty for any other file.
     pub frozen: Vec<Frozen>,
+    /// The SHA-256 of each record that approving the list of signers can vouch for. Empty for any other file.
+    pub vouched: Vec<String>,
 }
 
 pub struct Report {
@@ -120,6 +123,8 @@ pub struct Report {
     pub frozen: Vec<Frozen>,
     /// The same keys, with all of their records to choose from.
     pub retiring: Vec<Retiring>,
+    /// What a signature of the list of signers can vouch for, oldest first.
+    pub vouching: Vec<Vouching>,
     /// The signers blob the next change of signers must be compared with.
     pub signers_base: Option<String>,
     /// When the newest record was made. The next one must be later to count as newer.
@@ -194,6 +199,35 @@ impl Report {
         rows
     }
 
+    /// The SHA-256 of each record that a signature of the list of signers by `key` vouches for.
+    pub fn vouched_by(&self, key: &Key) -> Vec<String> {
+        let Some(kind) = key.rule().filter(|_| key.counts_alone()) else {
+            return Vec::new();
+        };
+        let theirs = self.vouching.iter().filter(|one| one.lasts < kind.last);
+        theirs.map(|one| one.record.digest.clone()).collect()
+    }
+
+    /// What a signature of the list of signers can vouch for, in words for the screen.
+    pub fn vouching_rows(&self) -> Vec<(Row, String)> {
+        let text = match self.vouching.len() {
+            0 => return Vec::new(),
+            1 => "Somebody whose kind of key lasts longer can vouch for this record by signing the list:"
+                .to_owned(),
+            many => format!(
+                "Somebody whose kind of key lasts longer can vouch for these {many} records by signing the \
+                 list:"
+            ),
+        };
+        let mut rows = vec![(Row::Heading, text)];
+        let label = |one: &Vouching| format!("  {}", one.record.label());
+        rows.extend(self.vouching.iter().map(|one| (Row::Text, label(one))));
+        let text = "They go on counting then when what their own kind signed no longer counts by itself. Look for \
+                    any you do not know.";
+        rows.push((Row::Text, text.to_owned()));
+        rows
+    }
+
     /// The key that `who` stands for, by its fingerprint or the name of somebody, when the list as written
     /// retires it and nobody has signed that yet.
     pub fn one_retiring(&self, who: &str) -> Result<&Retiring> {
@@ -245,6 +279,12 @@ impl Report {
             } else {
                 Vec::new()
             },
+            vouched: if is_signers {
+                let all = self.vouching.iter();
+                all.map(|one| one.record.digest.clone()).collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -266,6 +306,8 @@ pub struct ListChange {
     pub on: String,
     /// The list it approved.
     pub signers: Signers,
+    /// How many earlier records it vouches for.
+    pub vouched: usize,
 }
 
 /// The signers a person has approved, followed from the first record to the last.
@@ -276,6 +318,9 @@ struct Trust {
     /// The list the first of them approved.
     first: Roll,
     roll: Roll,
+    /// Whether nobody vouched yet for some of the changes that the approved list rests on, although what such a
+    /// key signed no longer counts by itself.
+    is_forgeable: bool,
 }
 
 impl Trust {
@@ -329,9 +374,29 @@ pub(crate) struct Step<'a> {
 ///
 /// Each change must be signed by a key that governs the list before it. The first is trusted. Where several
 /// start from the same list, `Changes::settle` says which one counts.
+///
+/// A change by a kind of key that no longer counts by itself needs a later one that vouches for it. While nobody
+/// has vouched for the first signature, all are followed, so that somebody on the list still can: see
+/// `is_forgeable`.
 pub(crate) fn follow<'a>(
     records: &[&'a Record],
     list: impl Fn(&Pin) -> Result<Signers>,
+) -> Result<Followed<'a>> {
+    follow_by(records, list, |record| record.needs_vouching)
+}
+
+/// The same, as it was when what every kind of key signed still counted by itself.
+pub(crate) fn follow_as_then<'a>(
+    records: &[&'a Record],
+    list: impl Fn(&Pin) -> Result<Signers>,
+) -> Result<Followed<'a>> {
+    follow_by(records, list, |_| false)
+}
+
+fn follow_by<'a>(
+    records: &[&'a Record],
+    list: impl Fn(&Pin) -> Result<Signers>,
+    needs_vouching: impl Fn(&Record) -> bool,
 ) -> Result<Followed<'a>> {
     let mut changes: Vec<(&Record, &Pin)> = records
         .iter()
@@ -349,6 +414,7 @@ pub(crate) fn follow<'a>(
             }
         }
     }
+    // One that nobody vouched for is one of them too. Without it, any stranger could take its place.
     let first = match firsts[..] {
         [] => return Ok(Followed::Nothing),
         [first] => first,
@@ -361,14 +427,14 @@ pub(crate) fn follow<'a>(
     let first = changes.remove(first);
     changes.insert(0, first);
 
-    let changes = Changes::new(changes, list)?;
+    let changes = Changes::new(changes, list, needs_vouching)?;
     Ok(match changes.settle() {
         Ok(steps) => {
             let mut roll = Roll::default();
             let steps = steps.into_iter().map(|step| {
                 let (record, pin) = changes.all[step];
                 let list = changes.lists[step].clone().unwrap_or_default();
-                roll = roll.then(list, &record.body.frozen);
+                roll = roll.then(list, record);
                 let roll = roll.clone();
                 Step { record, pin, roll }
             });
@@ -391,22 +457,80 @@ struct Changes<'a> {
     all: Vec<(&'a Record, &'a Pin)>,
     /// The list that each of them approved, if a key from a list before it signed it, for the same repository.
     lists: Vec<Option<Signers>>,
+    /// Those before each of them that it may follow. All of them approved the same list.
+    froms: Vec<Vec<usize>>,
+    /// Whether each of them needs another one to vouch for it, because somebody could forge what its key signs.
+    forgeable: Vec<bool>,
+    /// Whether nobody vouches for it who could change the list before it, so that whoever does may have come to
+    /// the list by it.
+    unbacked: Vec<bool>,
+    /// The keys that signed those.
+    weak: BTreeSet<&'a str>,
 }
 
 impl<'a> Changes<'a> {
     fn new(
         all: Vec<(&'a Record, &'a Pin)>,
         list: impl Fn(&Pin) -> Result<Signers>,
+        needs_vouching: impl Fn(&Record) -> bool,
     ) -> Result<Self> {
-        let lists = vec![Some(list(all[0].1)?)];
-        let mut new = Self { all, lists };
+        let forgeable: Vec<bool> = all
+            .iter()
+            .map(|(record, _)| needs_vouching(record))
+            .collect();
+        let weak = all.iter().zip(&forgeable).filter(|(_, weak)| **weak);
+        let weak = weak.map(|((record, _), _)| &*record.key).collect();
+        let mut new = Self {
+            lists: vec![Some(list(all[0].1)?)],
+            froms: vec![Vec::new()],
+            unbacked: vec![false],
+            all,
+            forgeable,
+            weak,
+        };
+        let has_begun = !new.forgeable[0] || new.vouchers(0).next().is_some();
+        // Whether each comes after somebody vouched, or starts from a first signature that needs nobody to.
+        let mut is_firm = vec![!new.forgeable[0]];
         for index in 1..new.all.len() {
             let (record, pin) = new.all[index];
-            let starts = (0..index).any(|from| new.starts(index, from));
-            let approved = starts.then(|| list(pin)).transpose()?;
+            let mut froms: Vec<usize> =
+                (0..index).filter(|from| new.starts(index, *from)).collect();
+            let is_backing = |by: usize| {
+                let key = new.key(by);
+                froms.iter().any(|from| new.is_governed(*from, key))
+            };
+            let unbacked =
+                has_begun && new.forgeable[index] && !new.vouchers(index).any(is_backing);
+            if unbacked {
+                // Only before the first signature that vouches there may be nobody else to do it.
+                let is_named = new.vouchers(index).next().is_some();
+                froms.retain(|from| is_named && !is_firm[*from]);
+            }
+            let approved = (!froms.is_empty()).then(|| list(pin)).transpose()?;
+            is_firm.push(new.vouches(index) || froms.iter().any(|from| is_firm[*from]));
             new.lists.push(approved.filter(|list| list.is_for(record)));
+            new.froms.push(froms);
+            new.unbacked.push(unbacked);
         }
         Ok(new)
+    }
+
+    /// Whether `change` vouches for others, by a key that can.
+    fn vouches(&self, change: usize) -> bool {
+        !self.forgeable[change] && !self.all[change].0.body.vouched.is_empty()
+    }
+
+    /// Those that vouch for `change`.
+    fn vouchers(&self, change: usize) -> impl Iterator<Item = usize> {
+        let digest = &self.all[change].0.digest;
+        let others = (0..self.all.len()).filter(|other| !self.forgeable[*other]);
+        others.filter(move |other| self.all[*other].0.body.vouched.contains(digest))
+    }
+
+    /// Whether `key` may change the list that `change` approved.
+    fn is_governed(&self, change: usize, key: &str) -> bool {
+        let list = self.lists[change].as_ref();
+        list.is_some_and(|list| list.governs(key))
     }
 
     fn key(&self, change: usize) -> &'a str {
@@ -414,10 +538,9 @@ impl<'a> Changes<'a> {
     }
 
     /// Whether `key` may change the list that `change` approved. One that was limited or retired is as good as
-    /// dropped here.
+    /// dropped here, and so is one whose signatures somebody could forge.
     fn has(&self, change: usize, key: &str) -> bool {
-        let list = self.lists[change].as_ref();
-        list.is_some_and(|list| list.governs(key))
+        !self.weak.contains(key) && self.is_governed(change, key)
     }
 
     /// Whether `change` starts from the list that `from` approved, signed by a key on it for the same repository.
@@ -429,9 +552,24 @@ impl<'a> Changes<'a> {
             && list.is_some_and(|list| list.governs(&record.key) && list.is_for(record))
     }
 
-    /// The same, when the list that `change` approved is for that repository too.
+    /// The same, when somebody vouched for it where that is needed, and the list that `change` approved is for that
+    /// repository too.
     fn follows(&self, change: usize, from: usize) -> bool {
-        self.lists[change].is_some() && self.starts(change, from)
+        self.lists[change].is_some() && self.froms[change].contains(&from)
+    }
+
+    /// Whether `line` may come back with its change at `back` to the list it started from.
+    ///
+    /// Somebody could forge a way onto the list, vouch there for what they like, and leave the list as it was. So
+    /// the first signature in the line that vouches must come after that, and name each change before it that
+    /// nobody else backs.
+    fn may_return(&self, line: &[usize], back: usize) -> bool {
+        let mut unbacked = line[..=back].iter().filter(|at| self.unbacked[**at]);
+        let first = line.iter().position(|change| self.vouches(*change));
+        let named = first
+            .filter(|first| *first > back)
+            .map(|first| &self.all[line[first]].0.body.vouched);
+        unbacked.all(|at| named.is_some_and(|named| named.contains(&self.all[*at].0.digest)))
     }
 
     /// The changes that count, from the first to the last, or two that nothing settles.
@@ -476,7 +614,8 @@ impl<'a> Changes<'a> {
     /// drops the key that signed the earlier one, and nobody there drops a key that led to that.
     fn holds(&self, line: &[usize], other: usize) -> std::result::Result<(), usize> {
         // The same list is back later in this line, and `other` was held against what follows there.
-        if line.iter().any(|change| self.follows(other, *change)) {
+        let back = line.iter().position(|change| self.follows(other, *change));
+        if back.is_some_and(|back| self.may_return(line, back)) {
             return Ok(());
         }
         let led = if line[0] < other {
@@ -504,6 +643,17 @@ impl<'a> Changes<'a> {
     }
 }
 
+/// Whether a change in `steps` was signed by a kind of key that no longer counts by itself, and none that follows
+/// vouches for it.
+fn is_forgeable(steps: &[Step]) -> bool {
+    steps.iter().enumerate().any(|(at, step)| {
+        let digest = &step.record.digest;
+        let mut later = steps[at + 1..].iter().map(|step| step.record);
+        step.record.needs_vouching
+            && !later.any(|by| !by.needs_vouching && by.body.vouched.contains(digest))
+    })
+}
+
 /// The list of signers that `pin` names, as this clone has it.
 pub(crate) fn signed_list(repo: &Repo, pin: &Pin) -> Result<Signers> {
     let bytes = repo.blob(&pin.blob)?;
@@ -528,9 +678,10 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
             changes: Vec::new(),
             first: Roll::default(),
             roll: match current {
-                Some(_) => Roll::new(written()?, &[]),
+                Some(_) => Roll::new(written()?),
                 None => Roll::default(),
             },
+            is_forgeable: false,
         }),
         Followed::Changes(steps) => {
             let Step { record, pin, roll } = &steps[steps.len() - 1];
@@ -544,6 +695,7 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
                     by: name(before, &step.record.key),
                     on: day(step.record),
                     signers: step.roll.signers.clone(),
+                    vouched: step.record.body.vouched.len(),
                 }
             });
             Ok(Trust {
@@ -551,6 +703,7 @@ fn trust(repo: &Repo, records: &[Record], current: Option<&Entry>) -> Result<Tru
                 changes: changes.collect(),
                 first: steps[0].roll.clone(),
                 roll: roll.clone(),
+                is_forgeable: is_forgeable(&steps),
             })
         }
     }
@@ -784,6 +937,12 @@ fn judge(
             "{SIGNERS} is for another repository. Put back `repository = \"{id}\"`, which never changes"
         ));
     }
+    if trust.is_forgeable {
+        problems.push(format!(
+            "{SIGNERS} rests on signatures by a kind of key that no longer count by themselves. Somebody on the \
+             list with a key of another kind has to vouch for them, by signing it again"
+        ));
+    }
     // No file changes state by the clock. Somebody has to say what still counts of a key that is over.
     let endings = trust.roll.signers.endings(today());
     let over = endings.iter().filter(|(over, _)| *over);
@@ -796,6 +955,25 @@ fn judge(
         }
         None => Vec::new(),
     };
+    // What somebody chose to leave out is nothing to vouch for.
+    let is_left_out = |one: &Kept| {
+        let mut records = retiring.iter().flat_map(|key| &key.records);
+        records.any(|record| record.digest == one.digest && !record.counts)
+    };
+    let vouching = match &trust.approved {
+        Some(_) => trust
+            .roll
+            .vouching(records, |record| trust.is_change(record)),
+        None => Vec::new(),
+    };
+    let vouching = vouching.into_iter().filter(|one| {
+        let is_change = trust
+            .changes
+            .iter()
+            .any(|change| change.digest == one.record.digest);
+        is_change || !is_left_out(&one.record)
+    });
+    let vouching = vouching.collect();
     let mut unused = Vec::new();
     for rule in config.unused(&paths) {
         let key = visible_line(&rule.key);
@@ -833,6 +1011,11 @@ fn judge(
             let state = match entry.path.as_str() {
                 _ if !tier.reviewed() => State::Unreviewed,
                 SIGNERS => match &trust.approved {
+                    // There is no diff, as what it says is not what has to be signed.
+                    Some(ok) if trust.is_forgeable && ok.pin.holds(&entry) => State::Changed {
+                        base: None,
+                        on: ok.on.clone(),
+                    },
                     Some(ok) if ok.pin.holds(&entry) => State::Audited {
                         by: ok.by.clone(),
                         on: ok.on.clone(),
@@ -905,6 +1088,7 @@ fn judge(
         changes: trust.changes,
         frozen: retiring.iter().map(Retiring::frozen).collect(),
         retiring,
+        vouching,
         signers_base: trust.approved.map(|ok| ok.pin.blob),
         newest: records.last().map(|record| record.body.created),
     })
@@ -1276,10 +1460,13 @@ mod tests {
         };
         let mut body = Body::new(ID, Kind::Audit, None, vec![pin], Vec::new());
         body.created = jiff::Timestamp::from_second(second).unwrap();
+        let id = format!("{second}-{key}-{}-{to}", base.unwrap_or_default());
         Record {
-            id: format!("{second}-{key}-{to}"),
+            digest: id.clone(),
+            id,
             key: Key::fake(key).fingerprint().to_owned(),
-            digest: String::new(),
+            lasts: Key::fake(key).rule().unwrap().last,
+            needs_vouching: false,
             body,
         }
     }
@@ -1289,6 +1476,7 @@ mod tests {
         let mut records: Vec<&Record> = records.iter().collect();
         records.sort_by_cached_key(|record| record::order(record));
         match follow(&records, |pin| Ok(keys(&pin.blob))).unwrap() {
+            Followed::Changes(steps) if is_forgeable(&steps) => None,
             Followed::Changes(steps) => Some(steps[steps.len() - 1].pin.blob.clone()),
             Followed::Unclear(_) => None,
             Followed::Nothing => panic!("there is a first signature"),
@@ -1356,5 +1544,489 @@ mod tests {
             }
         }
         assert!(kept > 1000 && unclear > 100, "{kept} {unclear}");
+    }
+
+    /// Every change that counts, in order.
+    fn line(records: &[Record]) -> Vec<String> {
+        let mut records: Vec<&Record> = records.iter().collect();
+        records.sort_by_cached_key(|record| record::order(record));
+        match follow(&records, |pin| Ok(keys(&pin.blob))).unwrap() {
+            Followed::Changes(steps) => steps.iter().map(|step| step.record.id.clone()).collect(),
+            _ => panic!("nothing settles it"),
+        }
+    }
+
+    /// Whoever can forge what `a` signs, whose kind no longer counts by itself, and has a key `z` of their own.
+    #[test]
+    fn a_forged_change_never_changes_who_may_sign() {
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        let weak = |mut record: Record| {
+            record.needs_vouching = true;
+            record
+        };
+        let (mut kept, mut unclear) = (0, 0);
+        for _ in 0..20_000 {
+            // `b` came to the list by a change of `a`, and vouches for all there is. Then the list may go on. It may
+            // have been the same one twice before, with or without `b`.
+            let lists: &[&str] = match random.below(3) {
+                0 => &["a0", "ab0"],
+                1 => &["a0", "a1", "a0", "ab0"],
+                _ => &["a0", "ab0", "ab1", "ab0"],
+            };
+            let mut records = vec![weak(change("a", None, "a0", 100))];
+            for (at, pair) in lists.windows(2).enumerate() {
+                let second = 120 + 20 * at as i64;
+                records.push(weak(change("a", Some(pair[0]), pair[1], second)));
+            }
+            let named = |records: &[Record]| -> Vec<String> {
+                records.iter().map(|record| record.digest.clone()).collect()
+            };
+            let mut vouch = change("b", Some("ab0"), "ab0", 200);
+            vouch.body = vouch.body.vouching(named(&records));
+            records.push(vouch);
+            if random.below(2) == 0 {
+                records.push(change(
+                    "b",
+                    Some("ab0"),
+                    ["abc0", "b0"][random.below(2)],
+                    220,
+                ));
+            }
+            let last_list = settled(&records).unwrap();
+            let before = line(&records);
+            assert_eq!(before.len(), records.len());
+
+            let (mut last, mut second) = ("a0", 0);
+            for _ in 0..=random.below(4) {
+                let lists = ["a0", "ab0", "abc0", "b0", "az0", "z0", "abz0", "bz0"];
+                // Half of them go on from the one before, which is how to get anywhere.
+                let from = if second > 0 && random.below(2) == 0 {
+                    second += 1 + random.below(20) as i64;
+                    last
+                } else {
+                    second = 90 + random.below(150) as i64;
+                    lists[random.below(lists.len())]
+                };
+                let to = lists[random.below(lists.len())];
+                last = to;
+                let mut forged = if random.below(4) > if from.contains('z') { 0 } else { 2 } {
+                    change("z", Some(from), to, second)
+                } else {
+                    weak(change("a", Some(from), to, second))
+                };
+                if !forged.needs_vouching {
+                    // It can name whatever there is, the real ones included.
+                    forged.body = forged.body.vouching(named(&records));
+                }
+                records.push(forged);
+            }
+            match settled(&records) {
+                Some(after) => {
+                    let ids: Vec<&String> = records.iter().map(|record| &record.id).collect();
+                    assert_eq!(after, last_list, "{ids:?}");
+                    // Nothing forged is in the line, so what it vouches for does not count either.
+                    let line = line(&records);
+                    assert!(
+                        line.iter().all(|id| before.contains(id)),
+                        "{ids:?} {line:?}"
+                    );
+                    kept += 1;
+                }
+                None => unclear += 1,
+            }
+        }
+        assert!(kept > 1000 && unclear > 100, "{kept} {unclear}");
+    }
+
+    /// A repository where `old` signed the list first and audited `a/one.rs`, then put `new` on the list too.
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let new = Self {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            std::fs::create_dir(new.repo().root).unwrap();
+            new.run("git", &["init", "-q", "-b", "master"]);
+            // Two kinds, one of which lasts longer.
+            for (name, kind, bits) in [
+                ("old", "ed25519", "256"),
+                ("new", "ecdsa", "384"),
+                ("thief", "ecdsa", "384"),
+            ] {
+                let file = new.file(name);
+                let file = file.to_str().unwrap();
+                new.run(
+                    "ssh-keygen",
+                    &["-q", "-t", kind, "-b", bits, "-N", "", "-C", "", "-f", file],
+                );
+            }
+            new.write(CONFIG, "version = 1\n[files]\n'a/' = 'locked'\n");
+            new.write("a/one.rs", "one\n");
+            new.list(&["old"]);
+            new.commit();
+            new.sign("old", &[SIGNERS, CONFIG, "a/one.rs"], &[]);
+            new.commit();
+            new.list(&["old", "new"]);
+            new.commit();
+            new.sign("old", &[SIGNERS], &[]);
+            new.commit();
+            assert!(new.problems() == [""; 0]);
+            new
+        }
+
+        fn repo(&self) -> Repo {
+            Repo {
+                root: self.dir.path().join("repo"),
+            }
+        }
+
+        fn file(&self, key: &str) -> std::path::PathBuf {
+            self.dir.path().join(key)
+        }
+
+        fn key(&self, name: &str) -> Key {
+            Key::read(&self.file(name)).unwrap()
+        }
+
+        fn run(&self, program: &str, args: &[&str]) {
+            let mut program = std::process::Command::new(program);
+            for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("GIT_")) {
+                program.env_remove(name);
+            }
+            let program = program.current_dir(self.repo().root).args(args);
+            let program = program.env("GIT_CONFIG_GLOBAL", "/dev/null");
+            assert!(program.status().unwrap().success(), "{args:?}");
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.repo().root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn list(&self, names: &[&str]) {
+            let people = names.iter().map(|name| {
+                let key = self.key(name);
+                format!("[signer.{name}]\nkeys = ['{}']\n", key.line())
+            });
+            let people: String = people.collect();
+            self.write(
+                SIGNERS,
+                &format!("version = 2\nrepository = '{ID}'\n{people}"),
+            );
+        }
+
+        fn commit(&self) {
+            self.run("git", &["add", "-A"]);
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            self.run("git", &[&who[..], &["commit", "-q", "-m", "x"]].concat());
+        }
+
+        fn report(&self) -> Report {
+            let config = Config::parse(&read(&self.repo(), CONFIG).unwrap()).unwrap();
+            report(&self.repo(), &config, "HEAD").unwrap()
+        }
+
+        /// Sign `paths` as they are, and vouch for `vouched`. Dated in 2027, while both kinds sign.
+        fn sign(&self, key: &str, paths: &[&str], vouched: &[String]) {
+            let report = self.report();
+            let files = report.files.iter();
+            let files: Vec<&File> = files
+                .filter(|file| paths.contains(&&*file.entry.path))
+                .collect();
+            let mut body = report.body(Kind::Audit, None, &files);
+            body.created = "2027-01-01T00:00:00Z".parse().unwrap();
+            let body = body.after(report.newest).vouching(vouched.to_vec());
+            record::sign(&self.repo(), &self.file(key), &body, |_| true).unwrap();
+        }
+
+        /// Sign the list with `names` on it as what comes after the one that `base` names, or as the first one,
+        /// this many seconds into 2027. The list in the checkout stays as it is.
+        fn sign_list(
+            &self,
+            key: &str,
+            base: Option<&str>,
+            names: &[&str],
+            second: i64,
+            vouched: &[String],
+        ) -> Pin {
+            let now = read(&self.repo(), SIGNERS).unwrap();
+            self.list(names);
+            let entry = self.repo().worktree_entry(SIGNERS).unwrap().unwrap();
+            let bytes = std::fs::read(self.repo().root.join(SIGNERS)).unwrap();
+            let pin = Pin {
+                path: entry.path,
+                mode: entry.mode,
+                blob: entry.blob,
+                sha256: Some(sha256(&bytes)),
+                base: base.map(str::to_owned),
+            };
+            let mut body = Body::new(ID, Kind::Audit, None, vec![pin.clone()], Vec::new());
+            let start: jiff::Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
+            body.created = start + jiff::SignedDuration::from_secs(second);
+            let body = body.vouching(vouched.to_vec());
+            record::sign(&self.repo(), &self.file(key), &body, |_| true).unwrap();
+            self.write(SIGNERS, &now);
+            self.commit();
+            pin
+        }
+
+        /// The SHA-256 of every record there is, oldest first.
+        fn digests(&self) -> Vec<String> {
+            let records = record::load(&self.repo()).unwrap().0;
+            records.into_iter().map(|record| record.digest).collect()
+        }
+
+        /// What blocks, except that the last day of the other kind is over, which the clock decides.
+        fn problems(&self) -> Vec<String> {
+            let report = self.report();
+            let blocks = report.files.iter().filter(|file| file.blocks());
+            let blocks = blocks.map(|file| file.entry.path.clone());
+            let problems = report.problems.iter().cloned().chain(blocks);
+            problems
+                .filter(|text| !text.starts_with("the last day of"))
+                .collect()
+        }
+
+        fn vouch(&self) {
+            let vouched = self.report().vouched_by(&self.key("new"));
+            self.sign("new", &[SIGNERS], &vouched);
+            self.commit();
+        }
+
+        /// What a file is, by how it starts.
+        fn state(&self, path: &str) -> State {
+            let report = self.report();
+            let file = report.files.iter().find(|file| file.entry.path == path);
+            file.unwrap().state.clone()
+        }
+
+        fn phase_out(&self) {
+            crate::key::tests::phase_out(&self.key("old"));
+        }
+
+        /// How many problems the history has that nobody repaired, and all of it.
+        fn log(&self) -> (usize, String) {
+            let history = crate::history::History::load(&self.repo()).unwrap();
+            let rows = history.rows("").into_iter().map(|row| row.text + "\n");
+            (history.open(), rows.collect())
+        }
+    }
+
+    #[test]
+    fn what_somebody_vouched_for_outlives_its_kind_of_key() {
+        let repo = Fixture::new();
+        // The first signature, which also audits the file, and the change that added the other key.
+        assert_eq!(repo.report().vouching.len(), 2);
+        assert!(repo.report().vouched_by(&repo.key("old")).is_empty());
+        repo.vouch();
+        assert!(repo.report().vouching.is_empty());
+        repo.phase_out();
+        let report = repo.report();
+        assert_eq!(repo.problems(), [""; 0]);
+        assert_eq!(report.refused, [""; 0]);
+        assert_eq!(report.changes.len(), 3);
+        assert_eq!(repo.log().0, 0);
+
+        // Whatever comes with that kind of key now could be forged.
+        repo.write("a/one.rs", "evil\n");
+        repo.commit();
+        repo.sign("old", &["a/one.rs"], &[]);
+        repo.commit();
+        assert!(matches!(repo.state("a/one.rs"), State::Changed { .. }));
+        let refused = repo.report().refused;
+        assert!(
+            refused[0].contains("no longer counts by itself"),
+            "{refused:?}"
+        );
+        let (open, said) = repo.log();
+        assert_eq!(open, 1);
+        assert!(
+            said.contains("with a kind of key that no longer counts by itself"),
+            "{said}"
+        );
+
+        // So is a list with another key, also when that key vouches for it.
+        repo.list(&["old", "new", "thief"]);
+        repo.commit();
+        repo.sign("old", &[SIGNERS], &[]);
+        repo.commit();
+        let records = record::load(&repo.repo()).unwrap().0;
+        let all: Vec<String> = records.iter().map(|record| record.digest.clone()).collect();
+        // What the list would say if the change counted, which is the base that the thief needs.
+        let forged = records.last().unwrap().body.files[0].clone();
+        let pin = Pin {
+            base: Some(forged.blob.clone()),
+            ..forged
+        };
+        let body = Body::new(ID, Kind::Audit, None, vec![pin], Vec::new()).vouching(all);
+        let body = body.after(records.last().map(|record| record.body.created));
+        record::sign(&repo.repo(), &repo.file("thief"), &body, |_| true).unwrap();
+        let report = repo.report();
+        assert!(
+            report
+                .signers
+                .name(repo.key("thief").fingerprint())
+                .is_none()
+        );
+        assert!(matches!(repo.state(SIGNERS), State::Changed { .. }));
+        assert!(matches!(repo.state("a/one.rs"), State::Changed { .. }));
+        assert_eq!(report.changes.len(), 3);
+    }
+
+    #[test]
+    fn a_kind_that_nobody_vouched_for_blocks_until_somebody_does() {
+        let repo = Fixture::new();
+        repo.phase_out();
+        let report = repo.report();
+        let problem = report
+            .problems
+            .iter()
+            .any(|one| one.contains("has to vouch for them"));
+        assert!(problem, "{:?}", report.problems);
+        assert!(matches!(
+            repo.state(SIGNERS),
+            State::Changed { base: None, .. }
+        ));
+        assert_eq!(repo.state("a/one.rs"), State::New);
+        assert!(repo.log().0 > 0);
+
+        // To sign the list again is not enough.
+        repo.sign("new", &[SIGNERS], &[]);
+        repo.commit();
+        assert!(!repo.problems().is_empty());
+        // Nor is it when the same kind vouches for itself.
+        let vouched = repo.report().vouched_by(&repo.key("new"));
+        assert_eq!(vouched.len(), 2);
+        repo.sign("old", &[SIGNERS], &vouched);
+        repo.commit();
+        assert!(!repo.problems().is_empty());
+
+        repo.vouch();
+        assert_eq!(repo.problems(), [""; 0]);
+        assert_eq!(repo.log().0, 0);
+    }
+
+    #[test]
+    fn a_forged_way_onto_the_list_and_back_vouches_for_nothing() {
+        let repo = Fixture::new();
+        let base = repo.report().signers_base.unwrap();
+        repo.sign_list("new", Some(&base), &["old", "new"], 100, &repo.digests());
+        let real: Vec<String> = repo
+            .report()
+            .changes
+            .into_iter()
+            .map(|one| one.id)
+            .collect();
+        assert_eq!(real.len(), 3);
+        repo.phase_out();
+        assert_eq!(repo.problems(), [""; 0]);
+
+        // The thief audits a file with the forged key, comes to the list with it before anybody vouched, vouches
+        // for both, and leaves the list as it was.
+        repo.write("a/one.rs", "evil\n");
+        repo.commit();
+        repo.sign("old", &["a/one.rs"], &[]);
+        let with_thief = ["old", "new", "thief"];
+        let forged = repo.sign_list("old", Some(&base), &with_thief, 10, &[]);
+        let all = repo.digests();
+        repo.sign_list("thief", Some(&forged.blob), &["old", "new"], 20, &all);
+        let report = repo.report();
+        let changes: Vec<String> = report.changes.into_iter().map(|one| one.id).collect();
+        assert_eq!(changes, real);
+        assert!(matches!(repo.state("a/one.rs"), State::Changed { .. }));
+        assert_eq!(repo.problems(), ["a/one.rs"]);
+        // The audit and both changes.
+        assert_eq!(report.refused.len(), 3, "{:?}", report.refused);
+        assert!(repo.log().0 > 0);
+
+        // One that nobody vouches for does not even speak against the real change from the same list.
+        let records = record::load(&repo.repo()).unwrap().0;
+        let first = records.iter().find(|record| record.id == real[0]).unwrap();
+        let mut pins = first.body.files.iter();
+        let first = &pins.find(|pin| pin.path == SIGNERS).unwrap().blob;
+        repo.sign_list("old", Some(first), &with_thief, 5, &[]);
+        let changes = repo.report().changes.into_iter().map(|one| one.id);
+        assert_eq!(changes.collect::<Vec<_>>(), real);
+    }
+
+    #[test]
+    fn a_stranger_never_takes_the_place_of_the_first_signature() {
+        let repo = Fixture::new();
+        repo.sign_list("thief", None, &["thief"], 100, &[]);
+        let why = || {
+            let config = Config::parse(&read(&repo.repo(), CONFIG).unwrap()).unwrap();
+            let report = report(&repo.repo(), &config, "HEAD");
+            report.err().map(|err| format!("{err:#}"))
+        };
+        let before = why().unwrap();
+        assert!(before.contains("more than one first signature"), "{before}");
+        repo.phase_out();
+        assert_eq!(why(), Some(before));
+    }
+
+    #[test]
+    fn a_later_change_by_the_old_kind_needs_somebody_from_before_it() {
+        for (by, counts) in [("new", true), ("thief", false)] {
+            let repo = Fixture::new();
+            repo.vouch();
+            let base = repo.report().signers_base.unwrap();
+            let names = ["old", "new", "thief"];
+            repo.list(&names);
+            let pin = repo.sign_list("old", Some(&base), &names, 100, &[]);
+            assert_eq!(repo.report().vouching.len(), 1);
+            repo.sign_list(by, Some(&pin.blob), &names, 200, &repo.digests());
+            assert_eq!(repo.report().changes.len(), 5);
+            repo.phase_out();
+            let report = repo.report();
+            assert_eq!(report.changes.len(), if counts { 5 } else { 3 }, "{by}");
+            let thief = repo.key("thief");
+            assert_eq!(report.signers.is_active(thief.fingerprint()), counts);
+            assert_eq!(repo.problems().is_empty(), counts, "{by}");
+        }
+    }
+
+    #[test]
+    fn a_change_that_lost_against_another_is_not_offered() {
+        let repo = Fixture::new();
+        let base = repo.report().signers_base.unwrap();
+        let names = ["old", "new", "thief"];
+        repo.list(&names);
+        repo.sign_list("old", Some(&base), &names, 100, &[]);
+        // It starts from the same list, and is later.
+        repo.sign_list("old", Some(&base), &["old"], 200, &[]);
+        let lost = repo.digests().pop().unwrap();
+        let report = repo.report();
+        let changes: Vec<&String> = report.changes.iter().map(|one| &one.digest).collect();
+        let offered = report.vouching.iter().map(|one| &one.record.digest);
+        let offered: Vec<&String> = offered.collect();
+        assert_eq!(offered, changes);
+        assert!(offered.len() == 3 && !offered.contains(&&lost));
+    }
+
+    #[test]
+    fn a_record_that_was_left_out_is_not_vouched_for() {
+        let repo = Fixture::new();
+        let (old, new) = (repo.key("old"), repo.key("new"));
+        let text = format!(
+            "version = 2\nrepository = '{ID}'\n[signer.old]\nretired = ['{}']\n[signer.new]\nkeys = ['{}']\n",
+            old.line(),
+            new.line()
+        );
+        repo.write("a/two.rs", "two\n");
+        repo.commit();
+        repo.sign("old", &["a/two.rs"], &[]);
+        repo.write(SIGNERS, &text);
+        repo.commit();
+        assert_eq!(repo.report().vouching.len(), 3);
+        kept::choose(&repo.repo(), old.fingerprint(), Some(&[])).unwrap();
+        // Changes of the signers hold whatever is chosen.
+        let report = repo.report();
+        let changes: Vec<&String> = report.changes.iter().map(|change| &change.id).collect();
+        let offered: Vec<&String> = report.vouching.iter().map(|one| &one.record.id).collect();
+        assert_eq!(offered, changes);
     }
 }
