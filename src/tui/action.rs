@@ -99,6 +99,8 @@ pub enum Action {
     Change {
         forward: bool,
     },
+    /// Show this line, counted from 0 with those that were taken out.
+    Line(usize),
     Uses,
     Outline,
     MoveOutline(isize),
@@ -251,7 +253,7 @@ impl App {
                 KeyCode::Char('l') | KeyCode::Right => Action::Into,
                 KeyCode::Char('h') | KeyCode::Left => Action::Out,
                 KeyCode::Char('E') => Action::OpenAll,
-                KeyCode::Char('C') => Action::CloseAll,
+                KeyCode::Char('z') => Action::CloseAll,
                 _ => return on_any_key(key, page),
             },
             KeyCode::Char('o') => Action::Outline,
@@ -261,8 +263,6 @@ impl App {
             KeyCode::Tab => Action::Name { forward: true },
             KeyCode::BackTab => Action::Name { forward: false },
             KeyCode::Char(' ') => Action::Scroll(page),
-            KeyCode::Char('c') => Action::Change { forward: true },
-            KeyCode::Char('C') => Action::Change { forward: false },
             KeyCode::Char('z') => Action::Fold,
             KeyCode::Enter => Action::Follow,
             KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Left => Action::Close,
@@ -279,7 +279,13 @@ impl App {
             Mode::Pick(_) | Mode::Versions(_) if wheel => Some(Action::Move(by)),
             Mode::Pick(pick) => Some(pick.row_at(at).map_or(Action::Close, Action::Choose)),
             Mode::Versions(open) => Some(open.row_at(at).map_or(Action::Close, Action::Choose)),
-            Mode::History(view) if view.is_difference() => wheel.then_some(Action::Scroll(by)),
+            Mode::History(view) if view.is_difference() => {
+                if wheel {
+                    Some(Action::Scroll(by))
+                } else {
+                    self.button_at(at)
+                }
+            }
             Mode::History(_) if wheel => Some(Action::Move(by)),
             Mode::History(view) => view.row_at(at).map(Action::Choose),
             Mode::Tier(_) if wheel => None,
@@ -293,6 +299,13 @@ impl App {
                 None
             }
         }
+    }
+
+    /// What a click on something that can be clicked does, outside of the text and the lists.
+    fn button_at(&self, at: Position) -> Option<Action> {
+        let mut buttons = self.buttons.iter();
+        let button = buttons.find(|(area, _)| area.contains(at));
+        button.map(|(_, action)| *action)
     }
 
     fn on_browse_mouse(&self, at: Position, by: isize) -> Option<Action> {
@@ -322,9 +335,8 @@ impl App {
                 in_preview.then_some(Action::Scroll(by))
             };
         }
-        let button = self.buttons.iter().find(|(area, _)| area.contains(at));
-        if let Some((_, action)) = button {
-            return Some(*action);
+        if let Some(action) = self.button_at(at) {
+            return Some(action);
         }
         if in_tree {
             let row = self.top + row_in(self.tree_area);
@@ -466,10 +478,15 @@ impl App {
                 self.reading = true;
             }
             Action::Name { forward } if !in_tree => self.next_name(forward),
-            Action::Change { forward } if !in_tree => {
-                if !self.text().is_some_and(|text| text.change(forward)) {
-                    let which = if forward { "after" } else { "before" };
-                    self.message = Some((AMBER, format!("No change {which} this line.")));
+            Action::Change { forward } => {
+                self.load();
+                if let Some(message) = to_change(self.text(), forward) {
+                    self.message = Some(message);
+                }
+            }
+            Action::Line(line) => {
+                if let Some(text) = self.text() {
+                    text.show(line);
                 }
             }
             Action::Uses if !in_tree => self.list_uses(),
@@ -512,6 +529,21 @@ impl App {
     }
 }
 
+/// Go to the next change in `text`, or the one before, or say why there is none.
+pub(super) fn to_change(text: Option<&mut Text>, forward: bool) -> Option<(Color, String)> {
+    let said = match text {
+        Some(text) if text.has_changes() => {
+            if text.change(forward) {
+                return None;
+            }
+            let which = if forward { "after" } else { "before" };
+            format!("No change {which} this line.")
+        }
+        _ => "No changes are marked here.".to_owned(),
+    };
+    Some((AMBER, said))
+}
+
 /// The keys that do the same beside the tree and in an open file.
 fn on_any_key(key: KeyCode, page: isize) -> Option<Action> {
     let action = match key {
@@ -527,6 +559,8 @@ fn on_any_key(key: KeyCode, page: isize) -> Option<Action> {
         KeyCode::Char(key) => match key {
             '?' => Action::Help,
             'V' => Action::Version,
+            'c' => Action::Change { forward: true },
+            'C' => Action::Change { forward: false },
             'f' => Action::Whole,
             'n' => Action::Seek { forward: true },
             'N' => Action::Seek { forward: false },

@@ -2977,7 +2977,7 @@ fn three_to_review() -> (Fixture, App) {
     }
     repo.commit("edit");
     let mut app = checkout(&repo);
-    press(&mut app, "Cnn");
+    press(&mut app, "znn");
     press(&mut app, "N");
     assert!(screen(&mut app).contains("╮╭ a/one.rs"));
     (repo, app)
@@ -5822,7 +5822,8 @@ fn next_action(action: Action) -> Option<Action> {
         Action::Follow => Action::Point { row: 0, column: 0 },
         Action::Point { .. } => Action::Name { forward: true },
         Action::Name { .. } => Action::Change { forward: true },
-        Action::Change { .. } => Action::Uses,
+        Action::Change { .. } => Action::Line(0),
+        Action::Line(_) => Action::Uses,
         Action::Uses => Action::Outline,
         Action::Outline => Action::MoveOutline(1),
         Action::MoveOutline(_) => Action::Fold,
@@ -5942,7 +5943,6 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
             Action::Follow
             | Action::Point { .. }
             | Action::Name { .. }
-            | Action::Change { .. }
             | Action::Uses
             | Action::Fold
             | Action::Aside
@@ -5952,7 +5952,9 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
             Action::Quit => Some((state, Flow::Quit)),
             Action::Reload => Some((state, Flow::Reload)),
             Action::Edit => Some((state, Flow::Edit)),
-            Action::Move(_)
+            Action::Change { .. }
+            | Action::Line(_)
+            | Action::Move(_)
             | Action::Scroll(_)
             | Action::Every
             | Action::Seek { .. }
@@ -6002,7 +6004,10 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
         (History, Action::Accept) => to(Difference),
         (History, Action::History) => to(Tree),
         (History, Action::Choose(_) | Action::Seek { .. } | Action::All | Action::From) => stays,
-        (Difference, Action::Split | Action::Scroll(_) | Action::Change { .. }) => stays,
+        (
+            Difference,
+            Action::Split | Action::Scroll(_) | Action::Change { .. } | Action::Line(_),
+        ) => stays,
         (Pick | Tier | Signers | Versions | History | Difference, Action::Move(_)) => stays,
         _ => None,
     }
@@ -7324,7 +7329,7 @@ fn a_search_finds_text_in_a_file_and_paths_in_the_tree() {
     );
 
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    press(&mut app, "C/OTHER");
+    press(&mut app, "z/OTHER");
     assert!(screen(&mut app).contains("is not here"));
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(!screen(&mut app).contains("other.rs"));

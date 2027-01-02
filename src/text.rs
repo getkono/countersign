@@ -1,5 +1,6 @@
 //! The lines of a file or a diff in rows that fit the pane, and where the reader is in them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use countersign_core::notes::Note;
@@ -22,10 +23,40 @@ pub struct Shown {
     pub text: usize,
     /// Its number in the file, from 1. A line that was taken out has none.
     pub number: Option<usize>,
-    /// Whether it was added or taken out since the last audit.
-    pub changed: bool,
+    /// Its number in the version this is compared with, if it has one there.
+    pub old: Option<usize>,
+    /// What happened to it since the last audit, if anything did.
+    pub change: Option<Change>,
     /// Side by side, the old line and the column its text starts in.
     pub beside: Option<(Line<'static>, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Added,
+    Removed,
+    /// An old line has a new one in its place.
+    Both,
+}
+
+/// Which lines of a file were on the screen, whichever way it was shown.
+#[derive(Default)]
+pub struct Seen {
+    new: BTreeSet<usize>,
+    /// Those of the versions it was compared with, by the title of each comparison.
+    old: BTreeMap<String, BTreeSet<usize>>,
+}
+
+/// Where the changes are, from the reader and from what is on the screen.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Around {
+    pub all: usize,
+    /// How many start at the reader or above, and whether the reader is in the last one of them.
+    pub at: usize,
+    pub inside: bool,
+    /// How many are all above the screen, and the line to go to for the nearest.
+    pub above: Option<(usize, usize)>,
+    pub below: Option<(usize, usize)>,
 }
 
 /// The least width to show two versions side by side in.
@@ -128,6 +159,8 @@ struct Row {
     /// The line it is from, or the first one it stands for.
     from: usize,
     kind: RowKind,
+    /// Whether it was on the screen since the lines were broken into rows.
+    seen: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,6 +189,8 @@ fn aside(mark: char, text: String, column: usize, color: Color) -> Line<'static>
 /// A file or a diff, broken into rows that fit the pane, so nothing sits past its edge.
 pub struct Text {
     lines: Vec<Shown>,
+    /// The lines of each change. What did not change is between any two of them.
+    changes: Vec<Range<usize>>,
     folds: Vec<Fold>,
     /// Each with its line, and whether that says what it did when the note was made.
     notes: Vec<(usize, bool, Note)>,
@@ -177,9 +212,17 @@ pub struct Text {
 impl Text {
     /// Starts at the first change, or at the top when there is none.
     pub fn new(lines: Vec<Shown>) -> Self {
-        let first = lines.iter().position(|line| line.changed);
+        let mut changes: Vec<Range<usize>> = Vec::new();
+        for (at, _) in lines.iter().enumerate().filter(|(_, l)| l.change.is_some()) {
+            match changes.last_mut() {
+                Some(last) if last.end == at => last.end += 1,
+                _ => changes.push(at..at + 1),
+            }
+        }
+        let first = changes.first().map(|change| change.start);
         Self {
             lines,
+            changes,
             folds: Vec::new(),
             notes: Vec::new(),
             rows: Vec::new(),
@@ -193,19 +236,24 @@ impl Text {
         }
     }
 
-    /// Put rows of ours above the file, and start there. They have a `>` where the numbers are.
+    /// Put rows of ours above the file, and start there. They have a `>` where the numbers are, and are no
+    /// change of the file.
     pub fn say_first(&mut self, rows: impl Iterator<Item = (String, Color)>) {
         let column = self.lines.first().map_or(4, |line| line.text).max(2);
         let shown = rows.map(|(said, color)| Shown {
             line: aside('>', said, column, color),
             text: column,
             number: None,
-            changed: true,
+            old: None,
+            change: None,
             beside: None,
         });
         let before = self.lines.len();
         self.lines.splice(0..0, shown);
         let added = self.lines.len() - before;
+        for change in &mut self.changes {
+            *change = change.start + added..change.end + added;
+        }
         for fold in &mut self.folds {
             (fold.first, fold.last) = (fold.first + added, fold.last + added);
         }
@@ -222,7 +270,8 @@ impl Text {
             .into_iter()
             .filter_map(|(first, last)| {
                 let (first, last) = (index(first)?, index(last)?);
-                let kept = self.lines[first..=last].iter().any(|line| line.changed);
+                let mut inside = self.lines[first..=last].iter();
+                let kept = inside.any(|line| line.change.is_some());
                 (!kept).then_some(Fold {
                     first,
                     last,
@@ -358,6 +407,7 @@ impl Text {
                     beside: None,
                     from,
                     kind,
+                    seen: false,
                 }
             };
             let Some(Fold { first, last, .. }) = fold else {
@@ -611,18 +661,128 @@ impl Text {
     /// Go to the next change, or the one before. Says whether there is one.
     pub fn change(&mut self, forward: bool) -> bool {
         let at = self.at();
-        let starts = |line: &usize| {
-            self.lines[*line].changed && !line.checked_sub(1).is_some_and(|b| self.lines[b].changed)
-        };
+        let mut starts = self.changes.iter().map(|change| change.start);
         let found = if forward {
-            (at + 1..self.lines.len()).find(starts)
+            starts.find(|start| *start > at)
         } else {
-            (0..at).rev().find(starts)
+            starts.rfind(|start| *start < at)
         };
         if let Some(line) = found {
-            self.target = Some((line, None));
+            self.show(line);
         }
         found.is_some()
+    }
+
+    pub fn has_changes(&self) -> bool {
+        !self.changes.is_empty()
+    }
+
+    /// Go to a line by its index, as `bar` and `around` have it.
+    pub fn show(&mut self, line: usize) {
+        if let Some(last) = self.lines.len().checked_sub(1) {
+            self.target = Some((line.min(last), None));
+        }
+    }
+
+    /// The first row of a change, and the one after its last.
+    fn rows_of(&self, change: &Range<usize>) -> (usize, usize) {
+        let end = self.rows.partition_point(|row| row.from < change.end);
+        (self.row(change.start), end)
+    }
+
+    /// Where the changes are, unless there are none or it was not drawn yet.
+    pub fn around(&self) -> Option<Around> {
+        if self.changes.is_empty() || self.rows.is_empty() {
+            return None;
+        }
+        let here = self.at();
+        let at = self.changes.partition_point(|change| change.start <= here);
+        let inside = at
+            .checked_sub(1)
+            .is_some_and(|last| self.changes[last].contains(&here));
+        let all = self.changes.len();
+        let above = self
+            .changes
+            .partition_point(|change| self.rows_of(change).1 <= self.top);
+        let bottom = self.top + self.height;
+        let shown = self
+            .changes
+            .partition_point(|change| self.rows_of(change).0 < bottom);
+        let start = |index: usize| self.changes[index].start;
+        Some(Around {
+            all,
+            at,
+            inside,
+            above: above.checked_sub(1).map(|last| (above, start(last))),
+            below: (shown < all).then(|| (all - shown, start(shown))),
+        })
+    }
+
+    /// For each of `height` cells that stand for the whole file: the line to go to, and what changed there.
+    pub fn bar(&self, height: u16) -> Vec<(usize, Option<Change>)> {
+        let (height, all) = (usize::from(height), self.rows.len());
+        if all == 0 {
+            return Vec::new();
+        }
+        let cells = (0..height).map(|cell| (self.rows[cell * all / height].from, None));
+        let mut cells: Vec<(usize, Option<Change>)> = cells.collect();
+        for (at, row) in self.rows.iter().enumerate() {
+            let change = self.lines[row.from].change;
+            let (Some(change), Some(cell)) = (change, cells.get_mut(at * height / all)) else {
+                continue;
+            };
+            match cell.1 {
+                None => *cell = (row.from, Some(change)),
+                Some(was) if was != change => cell.1 = Some(Change::Both),
+                Some(_) => {}
+            }
+        }
+        cells
+    }
+
+    /// Add the lines that are on the screen to `seen`, once all rows of them were. `title` says what this is
+    /// compared with.
+    pub fn see(&mut self, title: &str, seen: &mut Seen) {
+        let end = self.rows.len().min(self.top + self.height);
+        let Some(shown) = self.rows.get_mut(self.top..end) else {
+            return;
+        };
+        shown.iter_mut().for_each(|row| row.seen = true);
+        let mut from = self.top;
+        while from < end {
+            let line = self.rows[from].from;
+            let (first, last) = self.rows_of(&(line..line + 1));
+            from = last;
+            let mut rows = self.rows[first..last].iter();
+            let is_seen = |row: &Row| match row.kind {
+                RowKind::Line => row.seen,
+                RowKind::Fold => false,
+                RowKind::Note => true,
+            };
+            if !rows.all(is_seen) {
+                continue;
+            }
+            let Shown { number, old, .. } = &self.lines[line];
+            seen.new.extend(number);
+            if old.is_some() {
+                let lines = seen.old.entry(title.to_owned()).or_default();
+                lines.extend(old);
+            }
+        }
+    }
+
+    /// How many changes have a line that is not in `seen`, and how many there are.
+    pub fn unseen(&self, title: &str, seen: &Seen) -> (usize, usize) {
+        let old = seen.old.get(title);
+        let is_seen = |line: &Shown| {
+            line.number.is_none_or(|number| seen.new.contains(&number))
+                && line
+                    .old
+                    .is_none_or(|number| old.is_some_and(|old| old.contains(&number)))
+        };
+        let changes = self.changes.iter();
+        let unseen = changes.filter(|change| !self.lines[(*change).clone()].iter().all(is_seen));
+        (unseen.count(), self.changes.len())
     }
 
     /// The number of the line the reader is at, or of the next one when that was taken out.
@@ -802,7 +962,8 @@ mod tests {
             }),
             text: 0,
             number: Some(index + 1),
-            changed: changed.contains(&index),
+            old: None,
+            change: changed.contains(&index).then_some(Change::Added),
             beside: None,
         };
         Text::new((0..lines).map(line).collect())
@@ -894,7 +1055,8 @@ mod tests {
                 line: Line::from(format!(" 1  {shown}")),
                 text: 4,
                 number: Some(1),
-                changed: false,
+                old: None,
+                change: None,
                 beside: None,
             }]);
             let area = Rect::new(0, 0, width, 40);
@@ -934,7 +1096,8 @@ mod tests {
             line: Line::from(*said),
             text: 0,
             number: Some(index + 1),
-            changed: false,
+            old: None,
+            change: None,
             beside: None,
         });
         let mut text = Text::new(lines.collect());

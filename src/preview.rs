@@ -23,7 +23,7 @@ use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Widget};
 
 use crate::code::{Code, Name, VARIANT};
-use crate::text::{Shown, Text};
+use crate::text::{Change as Changed, Seen, Shown, Text};
 
 static THEME: LazyLock<Theme> = LazyLock::new(Theme::dark);
 
@@ -292,6 +292,19 @@ impl Preview {
             Body::Note(_) => None,
             Body::Text(text) => Some(text),
         }
+    }
+
+    /// Add the lines that are on the screen to `seen`.
+    pub fn see(&mut self, seen: &mut Seen) {
+        if let Body::Text(text) = &mut self.body {
+            text.see(&self.title, seen);
+        }
+    }
+
+    /// How many changes have a line that is not in `seen`, and how many there are.
+    pub fn unseen(&self, seen: &Seen) -> (usize, usize) {
+        let text = self.text_ref();
+        text.map_or((0, 0), |text| text.unseen(&self.title, seen))
     }
 
     /// The rows a page moves by, with one left to read on from.
@@ -675,7 +688,8 @@ fn whole(path: &str, text: &str) -> Vec<Shown> {
                 line: Line::from(spans),
                 text: start,
                 number: Some(index + 1),
-                changed: false,
+                old: None,
+                change: None,
                 beside: None,
             }
         })
@@ -730,14 +744,23 @@ fn diff(path: &str, old: &str, new: &str, is_split: bool) -> Vec<Shown> {
                     grey(&mut before);
                     grey(&mut after);
                 }
-                let number = to.and_then(|to| after.to_string().get(..to)?.trim().parse().ok());
+                let change = changed.then_some(match (from, to) {
+                    (None, _) => Changed::Added,
+                    (_, None) => Changed::Removed,
+                    _ => Changed::Both,
+                });
+                let number = |line: &Line, gutter: Option<usize>| {
+                    line.to_string().get(..gutter?)?.trim().parse().ok()
+                };
+                let (old, number) = (number(&before, from), number(&after, to));
                 // Where one side has nothing, it has no number either.
                 let blank = || Line::from(" ".repeat(either));
                 Some(Shown {
                     line: if to.is_some() { after } else { blank() },
                     text: to.unwrap_or(either),
                     number,
-                    changed,
+                    old,
+                    change,
                     beside: Some((
                         if from.is_some() { before } else { blank() },
                         from.unwrap_or(either),
@@ -756,15 +779,20 @@ fn diff(path: &str, old: &str, new: &str, is_split: bool) -> Vec<Shown> {
     texts
         .zip(hunks.flat_map(|hunk| &hunk.lines))
         .map(|((text, mut line), about)| {
-            let changed = about.kind != LineKind::Context;
-            if !changed {
+            let change = match about.kind {
+                LineKind::Context => None,
+                LineKind::Add => Some(Changed::Added),
+                LineKind::Remove => Some(Changed::Removed),
+            };
+            if change.is_none() {
                 grey(&mut line);
             }
             Shown {
                 line,
                 text: text.into(),
                 number: about.new_lineno.map(|number| number as usize),
-                changed,
+                old: about.old_lineno.map(|number| number as usize),
+                change,
                 beside: None,
             }
         })
@@ -1117,7 +1145,7 @@ mod tests {
         assert_eq!(lines.len(), 402);
         for (index, shown) in lines.iter().enumerate() {
             let changed = index == 200 || index == 201;
-            assert_eq!(shown.changed, changed, "{index}");
+            assert_eq!(shown.change.is_some(), changed, "{index}");
             let muted = |span: &Span| span.style == Style::new().fg(crate::tui::MUTED);
             assert_eq!(shown.line.spans.iter().all(muted), !changed, "{index}");
         }

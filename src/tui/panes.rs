@@ -66,7 +66,11 @@ impl App {
         } else {
             (second, first)
         };
-        self.aside_area = draw_open(frame, other, &mut aside.preview, false, split);
+        let (text, places) = draw_open(frame, other, &mut aside.preview, false, split);
+        self.aside_area = text;
+        // A click there gives it the keys, as one in its text does.
+        let places = places.into_iter().map(|(place, _)| (place, Action::Swap));
+        self.buttons.extend(places);
         mine
     }
 
