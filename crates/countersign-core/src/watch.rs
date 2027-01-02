@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::git::{Repo, sha256};
+use crate::kept;
 
 /// The least time between two looks.
 pub const PAUSE: Duration = Duration::from_secs(1);
@@ -126,6 +127,7 @@ fn fingerprint(repo: &Repo, rev: &str) -> Result<String> {
     for path in crate::git::uncommitted(&status) {
         describe(&mut seen, &repo.root.join(path))?;
     }
+    describe(&mut seen, &kept::file(repo)?)?;
     let mut folders = vec![repo.root.join(".countersign")];
     while let Some(folder) = folders.pop() {
         let Ok(files) = std::fs::read_dir(folder) else {

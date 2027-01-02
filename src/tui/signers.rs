@@ -65,6 +65,7 @@ impl Board {
             KeyCode::Char('r') => Some(Action::Retire),
             KeyCode::Char('d') => Some(Action::Drop),
             KeyCode::Char('R') => Some(Action::Rotate),
+            KeyCode::Char('c') => Some(Action::Keep),
             KeyCode::Char('t') => Some(Action::Trust),
             key => self.list.by(key).map(Action::Move),
         }
@@ -183,6 +184,7 @@ impl App {
                 self.confirm_step(step, board);
                 return Flow::Stay;
             }
+            Action::Keep if self.open_keep(&who) => return Flow::Stay,
             Action::Trust => {
                 self.open_trust();
                 return Flow::Stay;

@@ -1,7 +1,7 @@
 //! Notes on lines, for whoever fixes them. They stay in this clone: none is ever signed or committed.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -65,16 +65,19 @@ pub fn change(repo: &Repo, change: impl FnOnce(&mut Vec<Note>)) -> Result<Vec<No
     change(&mut note);
     note.sort();
     let notes = Notes { note };
-    let file = file(repo)?;
+    write_whole(&file(repo)?, &toml::to_string(&notes)?)?;
+    Ok(notes.note)
+}
+
+/// Write all of `text` to a TOML file or nothing, should this be interrupted.
+pub(crate) fn write_whole(file: &Path, text: &str) -> Result<()> {
     let write = || -> Result<()> {
         std::fs::create_dir_all(file.parent().context("no parent folder")?)?;
-        // All of it or nothing, should this be interrupted.
         let whole = file.with_extension(format!("toml.{}", std::process::id()));
-        std::fs::write(&whole, toml::to_string(&notes)?)?;
-        Ok(std::fs::rename(&whole, &file)?)
+        std::fs::write(&whole, text)?;
+        Ok(std::fs::rename(&whole, file)?)
     };
-    write().with_context(|| format!("could not write {}", file.display()))?;
-    Ok(notes.note)
+    write().with_context(|| format!("could not write {}", file.display()))
 }
 
 /// The lines of a file, as a note has them.

@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{CONFIG, Config, Row, SIGNERS, Tier, together};
 use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
+use crate::kept::{self, Retiring};
 use crate::record::{self, Body, Frozen, Kind, Pin, Record, Removal};
 use crate::signers::{NEEDS_KEYS, Roll, Signers, today};
 use crate::visible::{visible_line, visible_path};
@@ -117,8 +118,8 @@ pub struct Report {
     pub changes: Vec<ListChange>,
     /// What a record that approves the list of signers as written has to say about the keys it retires.
     pub frozen: Vec<Frozen>,
-    /// The ID of each record in `frozen`, by its SHA-256.
-    ids: BTreeMap<String, String>,
+    /// The same keys, with all of their records to choose from.
+    pub retiring: Vec<Retiring>,
     /// The signers blob the next change of signers must be compared with.
     pub signers_base: Option<String>,
     /// When the newest record was made. The next one must be later to count as newer.
@@ -185,25 +186,38 @@ impl Report {
 
     /// What comes of signing the list of signers for each key it retires.
     pub fn frozen_rows(&self) -> Vec<(Row, String)> {
-        let mut rows = Vec::new();
-        for Frozen { key, records } in &self.frozen {
-            let name = visible_line(&name(&self.signers, key));
-            let text = match records.len() {
-                0 => format!("{key} of {name} is retired. Nothing it signed counts."),
-                1 => format!("{key} of {name} is retired. This record of it still counts:"),
-                many => format!("{key} of {name} is retired. These {many} records still count:"),
-            };
-            rows.push((Row::Heading, text));
-            if let Some(last) = self.signers.until(key).filter(|_| !records.is_empty()) {
-                let text = "Its last day is {}. The date in a record is only what it says itself.";
-                rows.push((Row::Text, text.replace("{}", &last.to_string())));
-            }
-            for digest in records {
-                let id = self.ids.get(digest).map_or(digest, |id| id);
-                rows.push((Row::Text, format!("  {}", visible_path(id))));
-            }
+        let mut rows: Vec<_> = self.retiring.iter().flat_map(Retiring::rows).collect();
+        if self.retiring.iter().any(|key| !key.records.is_empty()) {
+            let text = "To choose others: `c` in the `S` view, or `countersign signer keep`.";
+            rows.push((Row::Text, text.to_owned()));
         }
         rows
+    }
+
+    /// The key that `who` stands for, by its fingerprint or the name of somebody, when the list as written
+    /// retires it and nobody has signed that yet.
+    pub fn one_retiring(&self, who: &str) -> Result<&Retiring> {
+        let found = self.retiring.iter();
+        let found = found.filter(|key| key.key == who || key.name == who);
+        let found: Vec<&Retiring> = found.collect();
+        let shown = visible_line(who);
+        let mut people = self.signers.people();
+        let is_gone = people.any(|(name, signer)| {
+            name == who && signer.keys.is_empty() && !signer.retired.is_empty()
+        });
+        match found[..] {
+            [key] => Ok(key),
+            [] if self.signers.is_retired(who) || is_gone => bail!(
+                "{shown} is retired already, and the signature of that says which records count. To let none \
+                 of them count, drop the key"
+            ),
+            [] => bail!(
+                "{shown} has no key that is being retired. Retire it first, and choose before the list is signed"
+            ),
+            _ => bail!(
+                "{shown} has more than one key that is being retired. Name one by its fingerprint"
+            ),
+        }
     }
 
     /// What a record says about `file`, which must be there.
@@ -774,7 +788,14 @@ fn judge(
     let endings = trust.roll.signers.endings(today());
     let over = endings.iter().filter(|(over, _)| *over);
     problems.extend(over.map(|(_, text)| text.clone()));
-    let frozen = written.map_or(Vec::new(), |written| trust.roll.freeze(&written, records));
+    let retiring = match &written {
+        Some(written) => {
+            let choices = kept::load(repo)?;
+            let is_change = |record: &Record| trust.is_change(record);
+            trust.roll.freeze(written, records, &choices, is_change)
+        }
+        None => Vec::new(),
+    };
     let mut unused = Vec::new();
     for rule in config.unused(&paths) {
         let key = visible_line(&rule.key);
@@ -882,12 +903,8 @@ fn judge(
         added: Err("nobody asked".to_owned()),
         signers: trust.roll.signers,
         changes: trust.changes,
-        ids: records
-            .iter()
-            .filter(|record| frozen.iter().any(|f| f.records.contains(&record.digest)))
-            .map(|record| (record.digest.clone(), record.id.clone()))
-            .collect(),
-        frozen,
+        frozen: retiring.iter().map(Retiring::frozen).collect(),
+        retiring,
         signers_base: trust.approved.map(|ok| ok.pin.blob),
         newest: records.last().map(|record| record.body.created),
     })

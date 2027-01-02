@@ -12,6 +12,7 @@ use toml_edit::{Array, InlineTable, Item, Table, TableLike};
 use crate::audit;
 use crate::config::{CONFIG, Change, Config, Edit, Row, SIGNERS, Written, from_toml, quoted};
 use crate::git::Repo;
+use crate::kept::{self, Choices, Kept, Retiring};
 use crate::key::{self, Key, better};
 use crate::record::{self, Frozen, Record};
 use crate::visible::visible_line;
@@ -468,7 +469,9 @@ impl Roll {
             return Some(format!("{key} may not sign"));
         };
         let kept = frozen.contains(&record.digest);
-        (!kept).then(|| format!("{key} is retired, and this was not there when it was"))
+        (!kept).then(|| {
+            format!("{key} is retired, and this is not one of its records that still count")
+        })
     }
 
     /// Whether `record` can approve `path`, which is in `area`.
@@ -476,18 +479,31 @@ impl Roll {
         self.counts(record) && self.signers.reaches(&record.key, path, area)
     }
 
-    /// What to say in a record that approves `next`: for each key it retires, the ones of `records` that
-    /// count now.
-    pub fn freeze(&self, next: &Signers, records: &[Record]) -> Vec<Frozen> {
+    /// Each key that `next` retires, with the ones of `records` that count now. Where somebody chose between
+    /// them, only the `choices` go on counting. `is_change` is whether a record changed the list that counts now.
+    pub(crate) fn freeze(
+        &self,
+        next: &Signers,
+        records: &[Record],
+        choices: &Choices,
+        is_change: impl Fn(&Record) -> bool,
+    ) -> Vec<Retiring> {
         let retired = next.keys.iter().filter(|(_, (_, retired))| *retired);
         retired
             .filter(|(key, _)| !self.frozen.contains_key(*key))
             .map(|(key, _)| {
                 let theirs = records.iter().filter(|record| record.key == *key);
                 let theirs = theirs.filter(|record| self.counts(record));
-                Frozen {
+                let chosen = choices.get(key);
+                let stays =
+                    |record: &Record| chosen.is_none_or(|only| only.contains(&record.digest));
+                Retiring {
                     key: key.clone(),
-                    records: theirs.map(|record| record.digest.clone()).collect(),
+                    name: audit::name(&self.signers, key),
+                    last: self.signers.until(key),
+                    records: theirs
+                        .map(|record| Kept::new(record, stays(record), is_change(record)))
+                        .collect(),
                 }
             })
             .collect()
@@ -632,7 +648,13 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
             take(&mut edit, &name, "keys", &key)?;
             list(&mut edit, &name, "retired")?.push(key.line());
             let key = key.fingerprint();
-            after.push((Row::Heading, kept("It", count(key))));
+            let signed = count(key);
+            after.push((Row::Heading, kept("It", signed)));
+            if signed > 0 {
+                let text = "If somebody else may have used the key, choose which of them still count before the \
+                            list is signed: with `countersign signer keep`, or `c` in the `S` view of the review.";
+                after.push((Row::Text, text.to_owned()));
+            }
             format!("Retire {key} of {}. It signs nothing new.", shown(&name))
         }
         Step::Rotate {
@@ -805,6 +827,15 @@ pub fn rotation(repo: &Repo, old: Option<&Path>, new: &Path, until: Option<Date>
 
 /// Write the edit `change` that `plan` made for `step`.
 pub fn write(repo: &Repo, step: &Step, change: &Change) -> Result<()> {
+    // What was chosen for an earlier retirement of the key says nothing about this one.
+    let retired = match step {
+        Step::Retire(who) => Some(Signers::parse(change.old())?.one_key(who)?.1),
+        Step::Rotate { old, .. } => Some(old.clone()),
+        _ => None,
+    };
+    if let Some(key) = retired {
+        kept::choose(repo, key.fingerprint(), None)?;
+    }
     if let Step::Rotate { file, .. } = step {
         repo.run(&["config", NEXT, file])?;
     }
