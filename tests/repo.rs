@@ -4638,6 +4638,20 @@ fn outline_searches_a_file_once_through_a_link_to_its_folder() {
     assert_eq!(repo.cli(&["outline", "link/one.rs"]), direct);
 }
 
+#[test]
+fn outline_goes_on_when_a_file_is_where_a_folder_was() {
+    let repo = visible_names();
+    repo.write("d/k.rs", "fn k() { some() }\n");
+    repo.commit("folder");
+    let before = repo.cli(&["outline", "a/one.rs"]);
+    assert!(before.1.contains("fn some   4"), "{}", before.1);
+    fs::remove_dir_all(repo.root().join("d")).unwrap();
+    repo.write("d", "now a file\n");
+    let (code, said) = repo.cli(&["outline", "a/one.rs"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("fn some   3"), "{said}");
+}
+
 /// Press a key that needs the names of the code, until they have been read.
 fn press_with_names(app: &mut App, code: KeyCode) -> String {
     for _ in 0..600 {
