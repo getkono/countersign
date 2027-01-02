@@ -63,7 +63,7 @@ jobs:
       - id: tag
         env:
           RELEASES: ${{ steps.release.outputs.releases }}
-        run: echo "tag=$(jq -r '.[0].tag // empty' <<<"${RELEASES:-[]}")" >> "$GITHUB_OUTPUT"
+        run: echo "tag=$(jq -r 'map(select(.package_name == "countersign"))[0].tag // empty' <<<"${RELEASES:-[]}")" >> "$GITHUB_OUTPUT"
 
   build:
     needs: publish
