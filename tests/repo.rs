@@ -629,6 +629,36 @@ fn content_that_only_a_merge_has_is_found_after_a_move_to_another_kind_of_blob_i
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn earlier_lists_are_read_from_their_copies_after_a_move_to_another_kind_of_blob_id() {
+    moving(|repo, to| {
+        repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("bob")));
+        repo.sign("alice", Kind::Audit, &[SIGNERS]);
+        repo.commit("list");
+        repo.move_to(to);
+        repo.trust();
+        // A git that tells when it searches the history.
+        let searched = repo.key("searched");
+        let script = format!(
+            "case \" $* \" in *' --full-history '*) : > '{}';; esac\n",
+            searched.display()
+        );
+        let path = programs(&repo, "telling", &[("git", script + &real("git"))]);
+        let (code, said) = repo.cli_with(&path, &["check"]);
+        assert_eq!(code, 0, "{said}");
+        assert!(!searched.exists());
+
+        // A copy that is not what its name says does not count, but the history still has the list.
+        for copy in fs::read_dir(repo.root().join(LISTS)).unwrap() {
+            fs::write(copy.unwrap().path(), "version = 2\n").unwrap();
+        }
+        let (code, said) = repo.cli_with(&path, &["check"]);
+        assert_eq!(code, 0, "{said}");
+        assert!(searched.exists());
+    });
+}
+
 #[test]
 fn a_move_to_another_kind_of_blob_id_approves_nothing_new() {
     // Content that was not audited, a record without a SHA-256, and one with the wrong one.

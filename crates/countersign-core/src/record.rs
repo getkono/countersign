@@ -100,15 +100,18 @@ impl Pin {
 
     /// The content this names, as this clone has it under whatever ID. Nothing checks that it is what was signed.
     pub fn content(&self, repo: &Repo) -> Result<Vec<u8>> {
-        let sha256 = self.sha256.as_deref();
-        let found = repo.content(&self.path, &self.blob, sha256);
-        // The copy has the same content, wherever the list itself is by now.
-        let copy = sha256.filter(|_| found.is_err() && self.path == SIGNERS);
-        let copy = copy.map(|sha256| repo.on_disk(&copy_of_list(sha256)));
-        match copy.transpose()?.flatten() {
-            Some(bytes) => Ok(bytes),
-            None => found,
+        let named = self.sha256.as_deref();
+        if let Some(named) = named.filter(|_| self.path == SIGNERS) {
+            if let Ok(bytes) = repo.blob(&self.blob) {
+                return Ok(bytes);
+            }
+            // The copy has the same content, and to read it is much faster than to search the history.
+            let copy = repo.on_disk(&copy_of_list(named)).ok().flatten();
+            if let Some(bytes) = copy.filter(|bytes| sha256(bytes) == named) {
+                return Ok(bytes);
+            }
         }
+        repo.content(&self.path, &self.blob, named)
     }
 }
 
