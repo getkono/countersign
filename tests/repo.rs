@@ -2041,6 +2041,41 @@ fn a_change_of_the_signers_holds_when_its_record_is_not_kept() {
 }
 
 #[test]
+fn a_choice_needs_one_key_and_something_it_signed() {
+    let repo = shared();
+    let second = ["-q", "-t", "ed25519", "-N", "", "-f", "second"];
+    run(repo.dir.path(), "ssh-keygen", &second);
+    let keys = format!("['{}', '{}']", repo.public("bob"), repo.public("second"));
+    let list = |kind: &str| format!("{}[signer.bob]\n{kind} = {keys}\n", repo.signer("alice"));
+    repo.write(SIGNERS, &list("keys"));
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.commit("another key for bob");
+    repo.write(SIGNERS, &list("retired"));
+    assert_eq!(repo.report().retiring.len(), 2);
+    let (code, said) = repo.cli(&["signer", "keep", "bob", "--all", "--yes"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(
+        said.contains(
+            "bob has more than one key that is being retired. Name one by its fingerprint"
+        ),
+        "{said}"
+    );
+    let bob = repo.fingerprint("bob");
+    assert_eq!(repo.cli(&["signer", "keep", &bob, "--all", "--yes"]).0, 0);
+
+    let mut app = checkout(&repo);
+    for (keys, why) in [
+        ("Sjjc", "has more than one key that is being retired"),
+        ("jc", "signed nothing that counts"),
+    ] {
+        press(&mut app, keys);
+        assert_eq!(app.state(), Doing::Signers);
+        let said = screen_at(&mut app, 200);
+        assert!(said.contains(why), "{said}");
+    }
+}
+
+#[test]
 fn the_tui_chooses_which_records_of_a_retired_key_stay() {
     let (repo, [_, _, three]) = stolen();
     let mut app = checkout(&repo);
@@ -2098,6 +2133,69 @@ fn the_tui_chooses_which_records_of_a_retired_key_stay() {
     let said = screen_at(&mut fresh, 200);
     assert!(said.contains("Signed 1 file."), "{said}");
     assert!(!said.contains("cannot be undone"), "{said}");
+}
+
+#[test]
+fn a_choice_that_no_longer_fits_is_no_step_any_more() {
+    let (repo, [one, ..]) = stolen();
+    let bob = repo.fingerprint("bob");
+    let lost =
+        format!("These steps cannot be undone or redone any more: the choice of records by {bob}.");
+    let none_chosen = || {
+        assert_eq!(repo.cli(&["signer", "retire", "bob", "--yes"]).0, 0);
+        let mut app = checkout(&repo);
+        press(&mut app, "Sjjca");
+        assert_eq!(press(&mut app, "\n"), Flow::Undone);
+        update(&repo, &mut app);
+        assert!(repo.report().frozen[0].records.is_empty());
+        app
+    };
+    let choose_one = || {
+        assert_eq!(repo.cli(&["signer", "keep", "bob", &one, "--yes"]).0, 0);
+    };
+    let put_back = || repo.git(&["checkout", "--", SIGNERS]);
+    put_back();
+
+    // Somebody chose others, seen when everything is read again.
+    let mut app = none_chosen();
+    choose_one();
+    update(&repo, &mut app);
+    let said = screen_at(&mut app, 240);
+    assert!(said.contains(&lost), "{said}");
+    assert!(step(&mut app, 'z').contains("nothing to undo"));
+    put_back();
+
+    // The same, seen only in the moment of undoing.
+    let mut app = none_chosen();
+    choose_one();
+    ctrl(&mut app, 'z');
+    let said = screen_at(&mut app, 240);
+    assert!(
+        said.contains(&format!("Nothing was changed. {lost}")),
+        "{said}"
+    );
+    assert_eq!(repo.report().frozen[0].records.len(), 1);
+    put_back();
+
+    // The key is no longer being retired.
+    let mut app = none_chosen();
+    put_back();
+    update(&repo, &mut app);
+    let said = screen_at(&mut app, 240);
+    assert!(said.contains(&lost), "{said}");
+
+    // Nor is it when the choice would be made again.
+    let mut app = none_chosen();
+    assert_eq!(ctrl_flow(&mut app, 'z'), Flow::Undone);
+    put_back();
+    update(&repo, &mut app);
+    ctrl(&mut app, 'y');
+    let said = screen_at(&mut app, 240);
+    assert!(
+        said.contains(&format!("Nothing was changed. {lost}")),
+        "{said}"
+    );
+    assert!(repo.report().retiring.is_empty());
 }
 
 #[test]
