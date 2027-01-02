@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use countersign::tui::{Action, App, Flow, State as Doing};
+use countersign::tui::{AMBER, Action, App, Flow, GREEN, RED, State as Doing};
 use countersign_core::audit::{self, Report, State};
 use countersign_core::config::{CONFIG, Config, LISTS, RECORDS, SIGNERS, Tier};
 use countersign_core::git::{Behind, Repo};
@@ -20,6 +20,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::style::Color;
 use tempfile::TempDir;
 
 const FILES: &str =
@@ -2977,7 +2978,7 @@ fn three_to_review() -> (Fixture, App) {
     }
     repo.commit("edit");
     let mut app = checkout(&repo);
-    press(&mut app, "Cnn");
+    press(&mut app, "znn");
     press(&mut app, "N");
     assert!(screen(&mut app).contains("╮╭ a/one.rs"));
     (repo, app)
@@ -5822,7 +5823,8 @@ fn next_action(action: Action) -> Option<Action> {
         Action::Follow => Action::Point { row: 0, column: 0 },
         Action::Point { .. } => Action::Name { forward: true },
         Action::Name { .. } => Action::Change { forward: true },
-        Action::Change { .. } => Action::Uses,
+        Action::Change { .. } => Action::Line(0),
+        Action::Line(_) => Action::Uses,
         Action::Uses => Action::Outline,
         Action::Outline => Action::MoveOutline(1),
         Action::MoveOutline(_) => Action::Fold,
@@ -5942,7 +5944,6 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
             Action::Follow
             | Action::Point { .. }
             | Action::Name { .. }
-            | Action::Change { .. }
             | Action::Uses
             | Action::Fold
             | Action::Aside
@@ -5952,7 +5953,9 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
             Action::Quit => Some((state, Flow::Quit)),
             Action::Reload => Some((state, Flow::Reload)),
             Action::Edit => Some((state, Flow::Edit)),
-            Action::Move(_)
+            Action::Change { .. }
+            | Action::Line(_)
+            | Action::Move(_)
             | Action::Scroll(_)
             | Action::Every
             | Action::Seek { .. }
@@ -6002,7 +6005,10 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
         (History, Action::Accept) => to(Difference),
         (History, Action::History) => to(Tree),
         (History, Action::Choose(_) | Action::Seek { .. } | Action::All | Action::From) => stays,
-        (Difference, Action::Split | Action::Scroll(_) | Action::Change { .. }) => stays,
+        (
+            Difference,
+            Action::Split | Action::Scroll(_) | Action::Change { .. } | Action::Line(_),
+        ) => stays,
         (Pick | Tier | Signers | Versions | History | Difference, Action::Move(_)) => stays,
         _ => None,
     }
@@ -7324,7 +7330,7 @@ fn a_search_finds_text_in_a_file_and_paths_in_the_tree() {
     );
 
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    press(&mut app, "C/OTHER");
+    press(&mut app, "z/OTHER");
     assert!(screen(&mut app).contains("is not here"));
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(!screen(&mut app).contains("other.rs"));
@@ -7366,6 +7372,225 @@ fn ctrl_f_opens_the_same_search_as_the_slash() {
     ctrl(&mut app, 'f');
     press(&mut app, "other\n");
     assert!(screen(&mut app).contains("╮╭ b/other.rs"));
+}
+
+/// 200 audited lines. Since then line 20 is another, one was added after 100, and 180 was taken out.
+fn three_changes() -> (Fixture, App) {
+    let repo = Fixture::new("sha256");
+    let line = |line: u32| format!("line {line}.\n");
+    repo.write("a/one.rs", &(1..=200).map(line).collect::<String>());
+    repo.commit("long");
+    repo.sign_all("alice");
+    let now = (1..=200).map(|at| match at {
+        20 => "other 20.\n".to_owned(),
+        100 => line(at) + "added.\n",
+        180 => String::new(),
+        _ => line(at),
+    });
+    repo.write("a/one.rs", &now.collect::<String>());
+    repo.commit("edit");
+    let app = checkout(&repo);
+    (repo, app)
+}
+
+/// What the scrollbar has beside the text: how far down each marked cell is, and its color.
+fn marks_on_bar(app: &mut App) -> Vec<(u16, Color)> {
+    let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let marked = |row: &u16| ["▐", "█"].contains(&buffer[(109, *row)].symbol());
+    let rows = (0..24).filter(marked);
+    rows.map(|row| (row, buffer[(109, row)].fg)).collect()
+}
+
+#[test]
+fn the_changes_of_a_file_are_on_its_scrollbar_and_its_frame() {
+    let (_repo, mut app) = three_changes();
+    // Beside the tree it starts at the first change too.
+    let said = screen(&mut app);
+    assert!(
+        said.contains("other 20.") && said.contains(" change 1 of 3 ↓ 2 below ─"),
+        "{said}"
+    );
+    let bar = marks_on_bar(&mut app);
+    let colors: Vec<Color> = bar.iter().map(|(_, color)| *color).collect();
+    assert_eq!(colors, [AMBER, GREEN, RED]);
+    let to = |app: &mut App, at| mouse(app, MouseEventKind::Down(MouseButton::Left), (at, 109));
+    to(&mut app, bar[2].0);
+    let said = screen(&mut app);
+    assert!(
+        said.contains("-line 180.") && said.contains(" change 3 of 3 ↑ 2 above ─"),
+        "{said}"
+    );
+    // Where nothing changed a click goes to that part of the file.
+    to(&mut app, bar[2].0 - 2);
+    let said = screen(&mut app);
+    assert!(said.contains(" after change 2 of 3 "), "{said}");
+    press(&mut app, "CC");
+
+    // The hints go to the nearest change that is off the screen, and the keys to the next one.
+    click(&mut app, "↓ 2 below");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("+added.") && said.contains(" change 2 of 3 ↑ 1 above ↓ 1 below "),
+        "{said}"
+    );
+    click(&mut app, "↑ 1 above");
+    assert!(screen(&mut app).contains(" change 1 of 3 "));
+    assert_eq!(app.state(), Doing::Tree);
+    press(&mut app, "cc");
+    assert!(screen(&mut app).contains(" change 3 of 3 "));
+    press(&mut app, "c");
+    assert!(screen(&mut app).contains("No change after this line."));
+    press(&mut app, "C");
+    assert!(screen(&mut app).contains(" change 2 of 3 "));
+
+    // An open file has the same.
+    press(&mut app, "lg");
+    let said = screen(&mut app);
+    assert!(said.contains(" before change 1 of 3 "), "{said}");
+    press(&mut app, "c");
+    assert!(screen(&mut app).contains(" change 1 of 3 "));
+    // Shown whole, nothing is marked.
+    press(&mut app, "fc");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("No changes are marked here.") && !said.contains("of 3"),
+        "{said}"
+    );
+    assert_eq!(marks_on_bar(&mut app), []);
+}
+
+#[test]
+fn a_narrow_frame_still_has_the_hints() {
+    let (_repo, mut app) = three_changes();
+    screen(&mut app);
+    press(&mut app, "c");
+    for (width, part) in [(62, " change 2 of 3 ↑1 ↓1 "), (48, " 2/3 ↑1 ↓1 ")] {
+        let said = screen_at(&mut app, width);
+        assert!(said.contains(part), "{said}");
+    }
+    for width in 1..48 {
+        screen_at(&mut app, width);
+        screen_of(&mut app, width, 4);
+    }
+}
+
+#[test]
+fn a_comparison_in_the_history_has_its_changes_on_the_frame_too() {
+    let (_repo, mut app) = three_changes();
+    press(&mut app, "H\n");
+    let said = screen(&mut app);
+    assert!(said.contains(" change 1 of 3 ↓ 2 below "), "{said}");
+    click(&mut app, "↓ 2 below");
+    assert!(screen(&mut app).contains(" change 2 of 3 "));
+    let bar = marks_on_bar(&mut app);
+    let last = (bar[2].0, 109);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), last);
+    assert!(screen(&mut app).contains(" change 3 of 3 "));
+    assert_eq!(app.state(), Doing::Difference);
+}
+
+#[test]
+fn marking_warns_of_changes_that_were_never_on_the_screen() {
+    let said_after = |keys: &[&str]| {
+        let (_repo, mut app) = three_changes();
+        screen(&mut app);
+        for keys in keys {
+            press(&mut app, keys);
+            screen_at(&mut app, 200);
+        }
+        press(&mut app, "a");
+        assert_eq!(marked(&app), ["Audit a/one.rs"]);
+        screen(&mut app)
+    };
+    let said = said_after(&[]);
+    assert!(
+        said.contains(
+            "Marked a/one.rs as audited, but 2 of its 3 changes were never all on the screen."
+        ),
+        "{said}"
+    );
+    let said = said_after(&["c"]);
+    assert!(
+        said.contains("1 of its 3 changes was never all on the screen"),
+        "{said}"
+    );
+    // However it was shown, and in whichever pane.
+    for keys in [
+        &["c", "c"] as &[&str],
+        &["l", "c", "d", "c", "d"],
+        &["c", "c", "f"],
+        &["c", "c", "f", "f"],
+        &["l", "|", "c", "c", "|"],
+    ] {
+        let said = said_after(keys);
+        assert!(!said.contains("never all"), "{keys:?}: {said}");
+    }
+    // The whole file has nothing of what was taken out.
+    let said = said_after(&["l", "f", "G"]);
+    assert!(said.contains("were never all on the screen"), "{said}");
+}
+
+#[test]
+fn marking_warns_by_what_the_pane_from_beside_shows() {
+    // One pane shows the file whole and the other what changed in it, either way round.
+    for keys in [["l", "f", "|", "f"], ["l", "|", "f", "g"]] {
+        let (_repo, mut app) = three_changes();
+        screen_at(&mut app, 200);
+        for keys in keys {
+            press(&mut app, keys);
+            screen_at(&mut app, 200);
+        }
+        ctrl(&mut app, 'w');
+        screen_at(&mut app, 200);
+        press(&mut app, "a");
+        assert_eq!(marked(&app), ["Audit a/one.rs"]);
+        let said = screen_at(&mut app, 200);
+        assert!(
+            said.contains("2 of its 3 changes were never all on the screen"),
+            "{keys:?}: {said}"
+        );
+    }
+}
+
+#[test]
+fn a_long_change_counts_as_shown_once_all_of_it_was() {
+    let repo = Fixture::audited("sha256");
+    let lines: String = (1..=50).map(|line| format!("// line {line}.\n")).collect();
+    repo.write("a/one.rs", &lines);
+    repo.commit("edit");
+    for (pages, warns) in [(1, true), (4, false)] {
+        let mut app = checkout(&repo);
+        screen(&mut app);
+        // What is below a box was not seen.
+        press(&mut app, "l?");
+        screen(&mut app);
+        press(&mut app, "?");
+        for _ in 0..pages {
+            screen(&mut app);
+            press(&mut app, " ");
+        }
+        press(&mut app, "a");
+        let said = screen(&mut app);
+        let warned = said.contains("but its only change was never all on the screen.");
+        assert_eq!(warned, warns, "{said}");
+    }
+}
+
+#[test]
+fn what_was_shown_is_kept_when_another_file_changes() {
+    let (repo, mut app) = three_changes();
+    screen(&mut app);
+    for _ in 0..2 {
+        press(&mut app, "c");
+        screen(&mut app);
+    }
+    pull(&repo, "b/other.rs", "// new\n");
+    update(&repo, &mut app);
+    press(&mut app, "a");
+    let said = screen(&mut app);
+    assert!(!said.contains("never all"), "{said}");
 }
 
 #[test]

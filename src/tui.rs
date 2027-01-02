@@ -34,7 +34,7 @@ use ratatui::widgets::{
 use crate::code::Name;
 use crate::list::List;
 use crate::preview::{Preview, change_rows, compared, config_effects, signer_effects, wrap};
-use crate::text::{ROOM, Text};
+use crate::text::{Around, Change, ROOM, Seen, Text};
 use crate::version;
 
 mod action;
@@ -51,6 +51,7 @@ mod trust;
 mod undo;
 mod versions;
 
+use action::to_change;
 pub use action::{Action, State};
 use history::View;
 use names::{Left, Names, Pick};
@@ -86,7 +87,8 @@ const KEYS: &str = "\
 ← h            close, or go to the folder above
 n N            next, previous file to review
 g G            first, last
-E C            open, close all folders
+c C            next, previous change in the file
+E z            open, close all folders
 .              choose any file, or pass over them again
 t              change the tier of a file or folder
 T              the tier of all that no nearer entry covers
@@ -104,6 +106,7 @@ pgup pgdn      scroll the file beside the tree
 
 # Mouse
 Click a file, a folder, the text or a key below.
+Click the scrollbar or the frame to go to a change.
 Hold shift to select text.";
 
 const READING: &str = "\
@@ -304,6 +307,8 @@ pub struct App {
     undo: Undo,
     /// By node. They are kept, so going back to a file finds it as it was left.
     previews: BTreeMap<usize, Preview>,
+    /// By node too: what was on the screen of each file.
+    seen: BTreeMap<usize, Seen>,
     /// Files shown whole although they were audited before.
     whole: BTreeSet<usize>,
     /// What each of these files is compared with, instead of the last audit.
@@ -378,6 +383,7 @@ impl App {
             withdrawals: BTreeMap::new(),
             undo: Undo::default(),
             previews: BTreeMap::new(),
+            seen: BTreeMap::new(),
             whole: BTreeSet::new(),
             against: BTreeMap::new(),
             split: false,
@@ -498,6 +504,9 @@ impl App {
             if let Some(preview) = old.previews.remove(&from).filter(|_| same) {
                 self.previews.insert(to, preview);
                 self.show_notes(to);
+            }
+            if let Some(seen) = old.seen.remove(&from).filter(|_| same) {
+                self.seen.insert(to, seen);
             }
             if let Some(version) = old.against.remove(&from) {
                 self.against.insert(to, version);
@@ -877,6 +886,16 @@ impl App {
         if hidden > 0 {
             but.push(format!("{hidden} lines are still folded away there"));
         }
+        match self.unseen() {
+            (0, _) => {}
+            (_, 1) => but.push("its only change was never all on the screen".to_owned()),
+            (1, all) => but.push(format!(
+                "1 of its {all} changes was never all on the screen"
+            )),
+            (some, all) => but.push(format!(
+                "{some} of its {all} changes were never all on the screen"
+            )),
+        }
         let mut news = Vec::new();
         if !but.is_empty() {
             let path = visible_path(&self.report.files[index].entry.path);
@@ -897,6 +916,34 @@ impl App {
         if !news.is_empty() {
             self.message = Some((color, news.join(" ")));
         }
+    }
+
+    /// Remember what is on the screen of the files that are shown.
+    fn see(&mut self) {
+        if let Some(preview) = self.previews.get_mut(&self.selected) {
+            preview.see(self.seen.entry(self.selected).or_default());
+        }
+        if let Some(aside) = self.aside.as_mut().filter(|_| self.reading) {
+            aside.preview.see(self.seen.entry(aside.node).or_default());
+        }
+    }
+
+    /// How many changes of the selected file were never all on the screen, and how many it has.
+    ///
+    /// Also while it is shown whole, which says nothing of what was taken out. What the pane shows decides
+    /// that and not `whole`, as a pane that was beside this one may show the file the other way.
+    fn unseen(&mut self) -> (usize, usize) {
+        let (Some(preview), Some(seen)) = (
+            self.previews.get(&self.selected),
+            self.seen.get(&self.selected),
+        ) else {
+            return (0, 0);
+        };
+        let is_gone = self.current().is_some_and(|(_, file)| file.gone);
+        if preview.is_compared() || is_gone {
+            return preview.unseen(seen);
+        }
+        self.read_as(self.selected, false).unseen(seen)
     }
 
     /// Ask why the selected file is waived, or take that back.
@@ -1267,6 +1314,10 @@ impl App {
             Mode::Versions(_) => self.draw_versions(frame),
             Mode::Browse | Mode::History(_) | Mode::Search(_) | Mode::Leave => {}
         }
+        // A box may cover some of it.
+        if matches!(self.mode, Mode::Browse | Mode::Search(_) | Mode::Leave) {
+            self.see();
+        }
         if matches!(self.arrival, Arrival::Unshown) {
             self.arrival = Arrival::Shown(Instant::now());
         }
@@ -1459,6 +1510,11 @@ impl App {
 
     /// What to show for a row of the tree.
     fn read_node(&self, index: usize) -> Preview {
+        self.read_as(index, self.whole.contains(&index))
+    }
+
+    /// The same, as the `whole` file or as what changed in it.
+    fn read_as(&self, index: usize, whole: bool) -> Preview {
         let node = &self.nodes[index];
         let Some(file) = node.file.map(|file| &self.report.files[file]) else {
             let note = match (node.locked, node.waiting) {
@@ -1472,7 +1528,6 @@ impl App {
         if file.tier == Tier::Generated {
             return Preview::note(visible_path(path), GENERATED);
         }
-        let whole = self.whole.contains(&index);
         let against = self.against.get(&index);
         let mut preview =
             Preview::load(&self.repo, file, whole, self.is_uncommitted(file), against);
@@ -1504,7 +1559,9 @@ impl App {
     fn draw_preview(&mut self, frame: &mut Frame, area: Rect) {
         self.load();
         if let Some(preview) = self.previews.get_mut(&self.selected) {
-            self.preview_area = draw_open(frame, area, preview, self.reading, self.split);
+            let (text, places) = draw_open(frame, area, preview, self.reading, self.split);
+            self.preview_area = text;
+            self.buttons.extend(places);
         }
     }
 
@@ -1728,8 +1785,8 @@ impl App {
             let whole = self.whole.contains(&self.selected);
             let does = if whole { "changes" } else { "plain" };
             button(Action::Whole, "f", does, MUTED);
-            if self.reading && !whole {
-                button(Action::Change { forward: true }, "c", "next change", MUTED);
+            if !whole {
+                button(Action::Change { forward: true }, "c", "change", MUTED);
             }
         }
         if self.reading && folds {
@@ -1757,20 +1814,19 @@ impl App {
         if self.undo.can_redo() {
             button(Action::Redo, "ctrl-y", "redo", MUTED);
         }
-        self.buttons = buttons;
+        self.buttons.append(&mut buttons);
         frame.render_widget(Line::from(spans), area);
     }
 }
 
-/// Draw a file in a pane, and return where its text is.
-/// Draw a file in a frame, and return where its lines are.
+/// Draw a file in a frame, and return where its lines are and what a click on the frame does.
 fn draw_open(
     frame: &mut Frame,
     area: Rect,
     preview: &mut Preview,
     reading: bool,
     split: bool,
-) -> Rect {
+) -> (Rect, Vec<(Rect, Action)>) {
     let color = if reading { ACCENT } else { MUTED };
     let rows = title_rows(&preview.title, area);
     let title = if rows.is_empty() {
@@ -1810,9 +1866,21 @@ fn draw_open(
             frame.render_widget(cut_to(head, place.width), place.intersection(area));
         }
     }
-    if let Some((top, height, all)) = preview.text().and_then(|text| text.position()) {
+    let mut places = Vec::new();
+    let Some(text) = preview.text_ref() else {
+        return (body, places);
+    };
+    // What is left of the frame below, between its corners.
+    let mut room = Rect {
+        x: area.x + 2.min(area.width),
+        y: area.bottom().saturating_sub(1),
+        width: area.width.saturating_sub(4),
+        height: 1,
+    }
+    .intersection(area);
+    if let Some((top, height, all)) = text.position() {
         let last = all - height;
-        let hidden = preview.text().map_or(0, |text| text.hidden());
+        let hidden = text.hidden();
         let seen = match hidden {
             0 => format!(" {}% ", (top + height) * 100 / all),
             _ => format!(" {}%, {hidden} folded ", (top + height) * 100 / all),
@@ -1823,6 +1891,7 @@ fn draw_open(
             width: seen.len() as u16,
             height: 1,
         };
+        room.width = room.width.saturating_sub(end.width + 1);
         frame.render_widget(seen.fg(color), end.intersection(area));
         let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
@@ -1839,8 +1908,89 @@ fn draw_open(
             .position(top)
             .viewport_content_length(height);
         frame.render_stateful_widget(bar, edge, &mut state);
+        let cells = edge.rows().zip(text.bar(edge.height));
+        for (row, (line, change)) in cells {
+            let cell = Rect {
+                x: body.right(),
+                width: 1,
+                ..row
+            }
+            .intersection(area);
+            places.push((cell, Action::Line(line)));
+            let Some(change) = change else {
+                continue;
+            };
+            let color = match change {
+                Change::Added => GREEN,
+                Change::Removed => RED,
+                Change::Both => AMBER,
+            };
+            if let Some(cell) = frame.buffer_mut().cell_mut(cell.as_position()) {
+                // Wider than the line beside it, and wider still where that is what is on the screen.
+                let shown = cell.symbol() == "┃";
+                cell.set_symbol(if shown { "█" } else { "▐" }).set_fg(color);
+            }
+        }
     }
-    body
+    if let Some(around) = text.around() {
+        places.extend(draw_changes(frame, room, &around, color));
+    }
+    (body, places)
+}
+
+/// Say in `area` which change the reader is at and how many are off the screen, and return where a click goes
+/// to those.
+fn draw_changes(
+    frame: &mut Frame,
+    area: Rect,
+    around: &Around,
+    color: Color,
+) -> Vec<(Rect, Action)> {
+    let Around {
+        all, at, inside, ..
+    } = *around;
+    let here = match at {
+        0 => format!(" before change 1 of {all} "),
+        _ if inside => format!(" change {at} of {all} "),
+        _ => format!(" after change {at} of {all} "),
+    };
+    let hints = [("↑", around.above, "above"), ("↓", around.below, "below")];
+    let hints =
+        hints.map(|(arrow, hint, side)| hint.map(|(count, line)| (arrow, count, side, line)));
+    let long =
+        hints.map(|hint| hint.map(|(arrow, count, side, _)| format!("{arrow} {count} {side} ")));
+    let short = hints.map(|hint| hint.map(|(arrow, count, ..)| format!("{arrow}{count} ")));
+    let width = |here: &str, said: &[Option<String>]| {
+        let said = said.iter().flatten().map(|said| said.chars().count());
+        here.chars().count() + said.sum::<usize>()
+    };
+    let room = usize::from(area.width);
+    let (here, said) = if width(&here, &long) <= room {
+        (here, long)
+    } else if width(&here, &short) <= room {
+        (here, short)
+    } else {
+        // The number is the last to go, as the hints are what can be clicked.
+        let here = format!(" {at}/{all} ");
+        let fits = width(&here, &short) <= room;
+        (if fits { here } else { " ".to_owned() }, short)
+    };
+    let mut x = area.x;
+    let mut put = |said: &str, color: Color| {
+        let width = said.chars().count() as u16;
+        let place = Rect::new(x, area.y, width, 1).intersection(area);
+        frame.render_widget(said.fg(color), place);
+        x = x.saturating_add(width);
+        place
+    };
+    put(&here, color);
+    let mut places = Vec::new();
+    for (said, hint) in said.iter().zip(hints) {
+        if let (Some(said), Some((.., line))) = (said, hint) {
+            places.push((put(said, AMBER), Action::Line(line)));
+        }
+    }
+    places
 }
 
 /// What the marked words of a help text look like: `# ` starts a heading.

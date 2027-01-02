@@ -280,7 +280,8 @@ impl App {
             return;
         };
         if let Some(open) = &mut view.difference {
-            draw_open(frame, area, &mut open.preview, true, self.split);
+            let (_, places) = draw_open(frame, area, &mut open.preview, true, self.split);
+            self.buttons.extend(places);
             return;
         }
         let title = if view.all || view.path.is_empty() {
@@ -345,10 +346,8 @@ fn in_difference(text: &mut Text, action: Action) -> Option<(Color, String)> {
     match action {
         Action::Move(by) => text.step(by),
         Action::Scroll(by) => text.scroll(by),
-        Action::Change { forward } if !text.change(forward) => {
-            let which = if forward { "after" } else { "before" };
-            return Some((AMBER, format!("No change {which} this line.")));
-        }
+        Action::Line(line) => text.show(line),
+        Action::Change { forward } => return to_change(Some(text), forward),
         _ => {}
     }
     None

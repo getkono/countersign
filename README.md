@@ -73,9 +73,14 @@ withdraws it. All of this ends with the review. On the command line, run `counte
 
 ### Reading a file
 
-A file you audited before is shown whole, with what did not change in grey. `c` goes to the next change, and
-`f` turns the marking off and on. On the right is an outline: press `o` to choose from it.
-The frame names the function that goes on above the first line you see.
+A file you audited before is shown whole, with what did not change in grey, and opens at its first change. `c`
+goes to the next change and `C` to the one before, beside the tree as well. `f` turns the marking off and on.
+The scrollbar has every change in green where lines were added, red where they were taken out, and yellow for
+both. The frame says which change you are at, and how many are above and below what you see. Click either to go
+there. `a` warns when a change was never all on the screen, and marks the file all the same.
+
+On the right is an outline: press `o` to choose from it. The frame names the function that goes on above the
+first line you see.
 
 | Key | In an open file |
 | --- | --- |
