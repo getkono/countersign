@@ -1895,12 +1895,11 @@ fn whoever_retires_a_key_chooses_which_records_stay() {
         assert!(said.contains(&format!("refused  record {id}")), "{said}");
     }
     // The signature decided it, and no choice after that lets more in.
-    let all = ["signer", "keep", "bob", "--all", "--yes"];
-    assert_eq!(repo.cli(&all).0, 2);
-    let mine = repo.fingerprint("bob");
-    let (code, said) = repo.cli(&["signer", "keep", &mine, "--all", "--yes"]);
-    assert_eq!(code, 2, "{said}");
-    assert!(said.contains("is retired already"), "{said}");
+    for who in ["bob", &repo.fingerprint("bob")] {
+        let (code, said) = repo.cli(&["signer", "keep", who, "--all", "--yes"]);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("is retired already"), "{said}");
+    }
     fs::remove_dir_all(repo.root().join(".git/countersign")).unwrap();
     assert_eq!(repo.waiting(), ["a/three.rs", "a/two.rs"]);
     // Somebody else may audit them again.

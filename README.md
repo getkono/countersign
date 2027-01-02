@@ -405,8 +405,8 @@ an earlier date. This also means that an old release can fail when you check it 
 An end date does not stop a thief. A key without `only` may change this list, its own last day included.
 
 `countersign signer` prints the list, and `signer add`, `until`, `limit`, `retire`, `rotate` and `drop` change it after showing the
-edit. `signer keep` chooses what still counts of a retired key, below. In the review, `S` does the same. Commit a signed list before you change it again: each change is checked
-against the one before.
+edit. `signer keep` chooses what still counts of a retired key, below. In the review, `S` does the same. Commit a
+signed list before you change it again: each change is checked against the one before.
 
 When somebody else may have used a key, choose which of its records stay:
 

@@ -201,9 +201,13 @@ impl Report {
         let found = found.filter(|key| key.key == who || key.name == who);
         let found: Vec<&Retiring> = found.collect();
         let shown = visible_line(who);
+        let mut people = self.signers.people();
+        let is_gone = people.any(|(name, signer)| {
+            name == who && signer.keys.is_empty() && !signer.retired.is_empty()
+        });
         match found[..] {
             [key] => Ok(key),
-            [] if self.signers.is_retired(who) => bail!(
+            [] if self.signers.is_retired(who) || is_gone => bail!(
                 "{shown} is retired already, and the signature of that says which records count. To let none \
                  of them count, drop the key"
             ),
