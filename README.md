@@ -84,6 +84,11 @@ file, press `o` to go through it. The file scrolls along, `enter` stays there an
 It gets narrower with the window, and goes when less than 40 columns would be left for the text. The frame names the
 function that goes on above the first line you see.
 
+Each name in it has what it is in the color that has in code. `■` marks what is public and `□` what only some
+others can use, like `pub(crate)` or `protected`. No mark means private, or that the definition does not say, as in
+the `impl` of a trait. Rust, Go, JavaScript and TypeScript have these marks. The number on the right is how many
+lines have that name, the one that defines it included. `u` lists them.
+
 `countersign outline PATH` prints the outline of a file as it is on disk, with the line of each name. It exits 2
 when it does not know the language.
 

@@ -7,11 +7,11 @@ use std::path::Path;
 use anyhow::Result;
 use countersign_core::git::{Entry, Repo, SUBMODULE};
 use countersign_core::parallel;
-use countersign_core::visible::in_word;
+use countersign_core::visible::{in_word, visible_line};
 use karet_syntax::OutlineExtractor;
 use karet_treesitter::ParserPool;
 
-use crate::code::{Code, IMPL, Name};
+use crate::code::{Code, Name, runs};
 
 /// Larger files are data. They are left out, and `Index::skipped` says how many.
 const LARGEST: u64 = 1 << 20;
@@ -41,14 +41,40 @@ pub struct Place {
     pub text: String,
 }
 
+impl Place {
+    /// What is defined there and what in, with a gap after it, or nothing.
+    pub fn what(&self) -> String {
+        match &self.within {
+            _ if self.kind.is_empty() => String::new(),
+            Some(within) => format!("{} in {}  ", self.kind, visible_line(within)),
+            None => format!("{}  ", self.kind),
+        }
+    }
+}
+
 pub struct Index {
     sources: Vec<Source>,
     names: HashMap<String, Vec<Site>>,
+    /// How many lines have each of the names.
+    uses: HashMap<String, usize>,
     /// How many files are too large to be in here.
     pub skipped: usize,
 }
 
 impl Index {
+    /// The same of every file as it is on disk, without those that git ignores.
+    pub fn on_disk(repo: &Repo) -> Result<Self> {
+        let paths: BTreeSet<String> = repo.files()?.into_iter().collect();
+        let entry = |path: &String| Entry {
+            path: path.clone(),
+            mode: String::new(),
+            blob: String::new(),
+            sha256: None,
+        };
+        let entries: Vec<Entry> = paths.iter().map(entry).collect();
+        Self::read(repo, &entries, &paths)
+    }
+
     /// Read `entries`, those in `uncommitted` from the working tree.
     pub fn read(repo: &Repo, entries: &[Entry], uncommitted: &BTreeSet<String>) -> Result<Self> {
         let mut skipped = 0;
@@ -100,9 +126,11 @@ impl Index {
                 });
             }
         }
+        let uses = count(&sources, &names)?;
         Ok(Self {
             sources,
             names,
+            uses,
             skipped,
         })
     }
@@ -143,6 +171,11 @@ impl Index {
             }
         }
         found
+    }
+
+    /// How many lines `used` finds for `name`, when that is defined anywhere.
+    pub fn uses(&self, name: &str) -> Option<usize> {
+        self.uses.get(name).copied()
     }
 
     /// Whether `name` is defined anywhere.
@@ -209,10 +242,66 @@ fn definitions(sources: &[Source]) -> Result<Vec<Vec<Name>>> {
         |(pool, outlines), Source { path, text }| {
             let code = Code::parse(pool, path, text);
             let mut names = code.map_or(Vec::new(), |code| code.names(outlines));
-            names.retain(|name| ![IMPL, "#", "·"].contains(&name.kind));
+            names.retain(Name::can_be_used);
             Ok(names)
         },
     )
+}
+
+/// How many lines of `sources` have each of `names` as a whole word, in one pass over the text.
+fn count(sources: &[Source], names: &HashMap<String, Vec<Site>>) -> Result<HashMap<String, usize>> {
+    // A name like `a-b` is more than one word. Each is looked for where its first word is.
+    let mut by_word: HashMap<&str, Vec<(usize, &str)>> = HashMap::new();
+    for name in names.keys() {
+        if let Some((at, word)) = runs(name, in_word).next() {
+            by_word.entry(word).or_default().push((at, name));
+        }
+    }
+    let found = parallel::map(
+        sources,
+        || (),
+        |(), Source { text, .. }| {
+            // The last line that has the name, and how many do.
+            let mut found: HashMap<&str, (usize, usize)> = HashMap::new();
+            let (mut line, mut counted) = (1, 0);
+            for (at, word) in runs(text, in_word) {
+                let Some(names) = by_word.get(word) else {
+                    continue;
+                };
+                for (before, name) in names {
+                    let Some(start) = at.checked_sub(*before) else {
+                        continue;
+                    };
+                    let end = start + name.len();
+                    if text.get(start..end) != Some(name)
+                        || *before > 0 && text[..start].ends_with(in_word)
+                        || text[end..].starts_with(in_word)
+                    {
+                        continue;
+                    }
+                    if counted < start {
+                        line += text[counted..start].matches('\n').count();
+                        counted = start;
+                    }
+                    // Where one name starts before another, that may be a line above.
+                    let here = line - text[start..counted].matches('\n').count();
+                    let (last, lines) = found.entry(name).or_default();
+                    if *last != here {
+                        (*last, *lines) = (here, *lines + 1);
+                    }
+                }
+            }
+            let found = found.into_iter();
+            Ok(found
+                .map(|(name, (_, lines))| (name, lines))
+                .collect::<Vec<_>>())
+        },
+    )?;
+    let mut all = HashMap::new();
+    for (name, lines) in found.into_iter().flatten() {
+        *all.entry(name.to_owned()).or_default() += lines;
+    }
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -240,6 +329,7 @@ mod tests {
                 source("b.md", "\r\nnone\r\non\r\n"),
             ],
             names: HashMap::from([("on".to_owned(), vec![site])]),
+            uses: HashMap::new(),
             skipped: 0,
         };
         let found = index.used("on");
@@ -254,5 +344,36 @@ mod tests {
             ("b.md", 3, "", "on"),
         ];
         assert_eq!(found, all);
+    }
+
+    #[test]
+    fn as_many_uses_are_counted_as_are_listed() {
+        let text = "on on\non-off on\n\n.on-off { é_on }\nx.on-off\noff on-\noff .\non\u{301} é";
+        let sources = ["a", "b"].map(|path| Source {
+            path: path.to_owned(),
+            text: text.to_owned(),
+        });
+        let listed = [
+            ("on", 6),
+            ("off", 5),
+            ("on-off", 3),
+            (".on-off", 1),
+            ("on-\noff", 1),
+            ("é_on", 1),
+            ("é", 1),
+        ];
+        let names: HashMap<_, _> = listed.map(|(name, _)| (name.to_owned(), Vec::new())).into();
+        let mut index = Index {
+            uses: count(&sources, &names).unwrap(),
+            sources: sources.into(),
+            names,
+            skipped: 0,
+        };
+        for (name, lines) in listed {
+            assert_eq!(index.used(name).len(), 2 * lines, "{name}");
+            assert_eq!(index.uses(name), Some(2 * lines), "{name}");
+        }
+        index.sources.clear();
+        assert_eq!(index.uses("gone"), None);
     }
 }

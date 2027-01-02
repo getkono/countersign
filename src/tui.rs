@@ -126,7 +126,8 @@ u              list where it is used
 ctrl-o         back to before the jump
                (or backspace)
 o              the outline: the file scrolls along,
-               enter to stay there, esc to go back
+               enter to stay there, esc to go back,
+               u to list where the name is used
 m              write a note on this line
 ctrl-z ctrl-y  undo, redo
 e              open your editor at this line
@@ -162,7 +163,11 @@ s  Sign what you marked. Until then nothing
 ≡ generated, for other tools to review
 · open, nobody has to read it
 + the same, new since the config changed
-? undecided, blocks until you press t";
+? undecided, blocks until you press t
+
+# In the outline
+■ public         □ for some, like pub(crate)
+On the right: how many lines have that name.";
 
 const WAIVING: &str = "\
 Lets this exact version ship although nobody audited it. Your reason
@@ -1765,6 +1770,7 @@ impl App {
         if self.reading && self.outlining {
             button(Action::Close, "esc", "go back", MUTED);
             button(Action::Accept, "enter", "stay there", MUTED);
+            button(Action::Uses, "u", "uses", MUTED);
         } else if self.reading {
             button(Action::Close, "esc", "files", MUTED);
             button(Action::Edit, "e", "edit", MUTED);
@@ -2320,6 +2326,10 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                 terminal = start();
                 let text = "This no longer notices changes. Press r to read the checkout again.";
                 app.message = Some((RED, text.to_owned()));
+                break Ok(Flow::Stay);
+            }
+            // The outline has how often each name is used once they are read.
+            if app.take_names() {
                 break Ok(Flow::Stay);
             }
             match event::poll(TICK) {

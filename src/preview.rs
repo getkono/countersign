@@ -10,7 +10,7 @@ use countersign_core::git::{Entry, Repo, SUBMODULE, sha256};
 use countersign_core::record::Pin;
 use countersign_core::signers::{self, Signers};
 use countersign_core::visible::{GAP, original, visible, visible_line, visible_path};
-use karet_core::{BytePos, HighlightSpan, Highlights, ThemeRole, TokenSpan};
+use karet_core::{BytePos, HighlightSpan, Highlights, StandardToken, ThemeRole, TokenSpan};
 use karet_diff::view::{DiffPalette, side_by_side_lines, unified_lines};
 use karet_diff::{DiffOptions, LineKind, PreparedDiff, diff_text, side_by_side_row, unified_row};
 use karet_syntax::LayeredHighlighter;
@@ -22,10 +22,34 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Widget};
 
-use crate::code::{Code, Name};
+use crate::code::{Code, HEADING, IMPL, Name, OTHER, Visibility};
 use crate::text::{Change as Changed, Seen, Shown, Text};
 
 static THEME: LazyLock<Theme> = LazyLock::new(Theme::dark);
+
+/// A row of an outline: who can use the name, what it is in the color that has in code, and the name.
+pub fn outlined(name: &Name) -> Line<'static> {
+    let token = match name.kind {
+        "fn" => StandardToken::Function,
+        "mod" => StandardToken::Namespace,
+        "const" | "static" => StandardToken::Constant,
+        IMPL => StandardToken::Keyword,
+        HEADING => StandardToken::MarkupHeading,
+        OTHER => StandardToken::Property,
+        _ => StandardToken::Type,
+    };
+    let color = THEME.color(token.id()).to_ratatui();
+    let mark = match name.visibility {
+        Some(Visibility::Public) => '■',
+        Some(Visibility::Restricted) => '□',
+        None => ' ',
+    };
+    Line::from(vec![
+        Span::raw("  ".repeat(name.depth)),
+        format!("{mark} {} ", name.kind).fg(color),
+        Span::raw(visible_line(&name.name)),
+    ])
+}
 
 enum Body {
     Note(String),

@@ -4444,6 +4444,98 @@ fn the_tree_view_has_the_outline_too() {
     assert!(!screen(&mut app).contains(" outline "));
 }
 
+/// A file whose names some or all may use, and one that uses them.
+fn visible_names() -> Fixture {
+    let repo = Fixture::new("sha256");
+    let text =
+        "pub struct Top;\npub(crate) fn some() {}\nmod own {}\nconst N: u8 = 1;\nimpl Top {}\n";
+    repo.write("a/one.rs", text);
+    repo.write(
+        "b/uses.rs",
+        "// some\nfn go(_: Top) {\n    some(some());\n}\n",
+    );
+    repo.commit("names");
+    repo
+}
+
+#[test]
+fn the_outline_shows_who_can_use_a_name_and_how_often_it_is_used() {
+    let repo = visible_names();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn\n");
+    let row = |said: &str, text: &str| {
+        let rows = said.lines().filter_map(|row| row.rsplit('│').nth(1));
+        let row = rows.into_iter().find(|row| row.contains(text));
+        let row = row.unwrap_or_else(|| panic!("no {text}: {said}"));
+        row.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    // No numbers until the names are read, which a key may come before.
+    let said = screen(&mut app);
+    assert_eq!(row(&said, "■ type Top"), "■ type Top");
+
+    // Each kind has the color of such a name in code, and another one than the rest.
+    let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let color = |text: &str| {
+        let (row, column) = find(&said, text);
+        buffer[(column + 3, row)].fg
+    };
+    let kinds = [
+        "│■ type",
+        "│□ fn",
+        "│  mod own",
+        "│  const N",
+        "│  impl Top",
+    ]
+    .map(color);
+    for (at, color) in kinds.iter().enumerate() {
+        assert!(!kinds[..at].contains(color), "{kinds:?}");
+    }
+    let (at, column) = find(&said, "struct Top");
+    assert_eq!(buffer[(column + 7, at)].fg, kinds[0]);
+
+    press(&mut app, "oj");
+    assert!(screen(&mut app).contains("u uses"));
+    let said = press_with_names(&mut app, KeyCode::Char('u'));
+    for part in [
+        " some: on 3 lines of 2 files ",
+        "a/one.rs:2  fn  pub(crate) fn some() {}",
+        "b/uses.rs:3  some(some());",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // It goes back to the outline, which has the numbers now.
+    press(&mut app, "q");
+    assert_eq!(app.state(), Doing::Outline);
+    let said = screen(&mut app);
+    for (text, all) in [
+        ("■ type Top", "■ type Top 3"),
+        ("□ fn some", "□ fn some 3"),
+        ("mod own", "mod own 1"),
+        ("const N", "const N 1"),
+        ("impl Top", "impl Top"),
+    ] {
+        assert_eq!(row(&said, text), all, "{said}");
+    }
+    // A use that is chosen ends the look, and two steps lead back to where that began.
+    press(&mut app, "u");
+    press(&mut app, "j\n");
+    assert_eq!(app.state(), Doing::File);
+    assert!(screen(&mut app).contains(" b/uses.rs "));
+    ctrl(&mut app, 'o');
+    assert!(screen(&mut app).contains(" a/one.rs "));
+
+    // An `impl` is no name.
+    press(&mut app, "oGu");
+    assert_eq!(app.state(), Doing::Outline);
+    assert!(screen(&mut app).contains("Code does not use Top by its name."));
+
+    // The numbers go before the names do.
+    assert_eq!(row(&screen_at(&mut app, 58), "fn some"), "□ fn some 3");
+    assert_eq!(row(&screen_at(&mut app, 24), "fn some"), "□ fn some");
+}
+
 #[test]
 fn outline_prints_what_a_file_defines() {
     let repo = Fixture::new("sha256");
