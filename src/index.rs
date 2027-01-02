@@ -63,8 +63,12 @@ pub struct Index {
 
 impl Index {
     /// The same of every file as it is on disk, without those that git ignores.
-    pub fn on_disk(repo: &Repo) -> Result<Self> {
-        let paths: BTreeSet<String> = repo.files()?.into_iter().collect();
+    ///
+    /// The file at `asked` is in it also when git ignores it or it is large.
+    pub fn on_disk(repo: &Repo, asked: &str) -> Result<Self> {
+        let asked = without_links(repo, asked).unwrap_or_else(|| asked.to_owned());
+        let mut paths: BTreeSet<String> = repo.files()?.into_iter().collect();
+        paths.insert(asked.clone());
         let entry = |path: &String| Entry {
             path: path.clone(),
             mode: String::new(),
@@ -72,11 +76,21 @@ impl Index {
             sha256: None,
         };
         let entries: Vec<Entry> = paths.iter().map(entry).collect();
-        Self::read(repo, &entries, &paths)
+        Self::build(repo, &entries, &paths, Some(&asked))
     }
 
     /// Read `entries`, those in `uncommitted` from the working tree.
     pub fn read(repo: &Repo, entries: &[Entry], uncommitted: &BTreeSet<String>) -> Result<Self> {
+        Self::build(repo, entries, uncommitted, None)
+    }
+
+    /// The same, with the uncommitted file at `asked` however large it is.
+    fn build(
+        repo: &Repo,
+        entries: &[Entry],
+        uncommitted: &BTreeSet<String>,
+        asked: Option<&str>,
+    ) -> Result<Self> {
         let mut skipped = 0;
         let mut contents: Vec<(String, Vec<u8>)> = Vec::new();
         let mut blobs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
@@ -86,7 +100,11 @@ impl Index {
         {
             if uncommitted.contains(path) || path.starts_with(".countersign/") {
                 match repo.on_disk(path)? {
-                    Some(content) if content.len() as u64 > LARGEST => skipped += 1,
+                    Some(content)
+                        if content.len() as u64 > LARGEST && asked != Some(path.as_str()) =>
+                    {
+                        skipped += 1;
+                    }
                     Some(content) => contents.push((path.clone(), content)),
                     None => {}
                 }
@@ -220,6 +238,15 @@ impl Index {
         };
         found.into_iter().map(place).collect()
     }
+}
+
+/// `path` as git has it when a folder in it is a link to another one here, so that no file is read twice.
+fn without_links(repo: &Repo, path: &str) -> Option<String> {
+    let full = repo.root.join(path);
+    let folder = full.parent()?.canonicalize().ok()?;
+    let real = folder.join(full.file_name()?);
+    let inside = real.strip_prefix(repo.root.canonicalize().ok()?).ok()?;
+    inside.to_str().map(str::to_owned)
 }
 
 /// Whether the file at `path` is what code calls the module `name`.

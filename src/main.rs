@@ -413,7 +413,7 @@ fn outline(repo: &Repo, path: &Path, used: Option<&str>) -> Result<()> {
         if !same.any(code::Name::can_be_used) {
             bail!("code does not use {name} by its name");
         }
-        let index = Index::on_disk(repo)?;
+        let index = Index::on_disk(repo, &path)?;
         for place in index.used(used) {
             let what = place.what();
             let (path, text) = (visible_path(&place.path), visible_line(place.text.trim()));
@@ -426,7 +426,7 @@ fn outline(repo: &Repo, path: &Path, used: Option<&str>) -> Result<()> {
         println!("{shown} defines nothing.");
         return Ok(());
     }
-    let index = Index::on_disk(repo)?;
+    let index = Index::on_disk(repo, &path)?;
     let has_color = std::io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|set| set.is_empty());
     let last = names.iter().map(|name| name.line).max().unwrap_or(0);

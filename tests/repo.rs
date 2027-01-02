@@ -4611,6 +4611,33 @@ b/uses.rs:3  some(some());
     );
 }
 
+#[test]
+fn outline_searches_the_file_it_is_about_whatever_that_is() {
+    let repo = visible_names();
+    repo.write(".gitignore", "*.gen.rs\n");
+    let long = "x".repeat(1 << 20);
+    for (path, name, rest) in [
+        ("b/one.gen.rs", "ignored", ""),
+        ("b/large.rs", "large", &*long),
+    ] {
+        repo.write(path, &format!("fn {name}() {{}}\n// {rest}\n"));
+        let line = format!("{path}:1  fn  fn {name}() {{}}\n");
+        assert_eq!(repo.cli(&["outline", path, "--uses", name]), (0, line));
+        let all = format!("1    fn {name}  1\n");
+        assert_eq!(repo.cli(&["outline", path]), (0, all));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn outline_searches_a_file_once_through_a_link_to_its_folder() {
+    let repo = visible_names();
+    std::os::unix::fs::symlink("a", repo.root().join("link")).unwrap();
+    let direct = repo.cli(&["outline", "a/one.rs"]);
+    assert_eq!(direct.0, 0, "{}", direct.1);
+    assert_eq!(repo.cli(&["outline", "link/one.rs"]), direct);
+}
+
 /// Press a key that needs the names of the code, until they have been read.
 fn press_with_names(app: &mut App, code: KeyCode) -> String {
     for _ in 0..600 {
