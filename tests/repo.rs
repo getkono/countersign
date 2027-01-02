@@ -7333,6 +7333,42 @@ fn a_search_finds_text_in_a_file_and_paths_in_the_tree() {
 }
 
 #[test]
+fn ctrl_f_opens_the_same_search_as_the_slash() {
+    let repo = Fixture::audited("sha256");
+    let lines: String = (1..=90).map(|n| format!("// line {n}\n")).collect();
+    repo.write("a/one.rs", &format!("{lines}fn needle() {{}}\n"));
+    repo.commit("edit");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+
+    // In an open file it finds text, also while the outline is chosen from.
+    for (keys, state) in [("l", Doing::File), ("o", Doing::Outline)] {
+        press(&mut app, keys);
+        assert_eq!(app.state(), state);
+        ctrl(&mut app, 'f');
+        assert_eq!(app.state(), Doing::Search);
+        press(&mut app, "need");
+        // Once more it types nothing and leaves the search open.
+        ctrl(&mut app, 'f');
+        press(&mut app, "le");
+        let said = screen(&mut app);
+        assert!(
+            said.contains("fn needle()") && said.contains("/needle"),
+            "{said}"
+        );
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!screen(&mut app).contains("// line 90"));
+    }
+
+    // In the tree it finds a path.
+    press(&mut app, "qq");
+    assert_eq!(app.state(), Doing::Tree);
+    ctrl(&mut app, 'f');
+    press(&mut app, "other\n");
+    assert!(screen(&mut app).contains("╮╭ b/other.rs"));
+}
+
+#[test]
 fn the_frame_says_which_function_goes_on() {
     let repo = Fixture::new("sha256");
     let body: String = (1..=90)

@@ -219,6 +219,7 @@ impl App {
             KeyCode::Char('u') => Some(Action::Scroll(-self.page() / 2)),
             KeyCode::Char('o') | KeyCode::Backspace => Some(Action::Back),
             KeyCode::Char('w') => Some(Action::Swap),
+            KeyCode::Char('f') => Some(Action::Search),
             KeyCode::Char('z') => Some(Action::Undo),
             KeyCode::Char('y') => Some(Action::Redo),
             _ => None,

@@ -86,7 +86,7 @@ The frame names the function that goes on above the first line you see.
 | `ctrl-o` | Go back to before the jump |
 | `b` | Compare with any version that was ever signed, instead of the last audit |
 | `d` | Old and new side by side, or in one column. It takes 120 columns |
-| `/` | Find text. In the tree, find a path |
+| `/`, `ctrl-f` | Find text. In the tree, find a path |
 | <code>&#124;</code> | A second file beside this one. `ctrl-w` goes to the other, and a jump opens there |
 | `m` | Write a note on this line |
 | `e` | Open your editor at this line |
