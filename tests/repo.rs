@@ -4444,6 +4444,98 @@ fn the_tree_view_has_the_outline_too() {
     assert!(!screen(&mut app).contains(" outline "));
 }
 
+/// A file whose names some or all may use, and one that uses them.
+fn visible_names() -> Fixture {
+    let repo = Fixture::new("sha256");
+    let text =
+        "pub struct Top;\npub(crate) fn some() {}\nmod own {}\nconst N: u8 = 1;\nimpl Top {}\n";
+    repo.write("a/one.rs", text);
+    repo.write(
+        "b/uses.rs",
+        "// some\nfn go(_: Top) {\n    some(some());\n}\n",
+    );
+    repo.commit("names");
+    repo
+}
+
+#[test]
+fn the_outline_shows_who_can_use_a_name_and_how_often_it_is_used() {
+    let repo = visible_names();
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    press(&mut app, "nnn\n");
+    let row = |said: &str, text: &str| {
+        let rows = said.lines().filter_map(|row| row.rsplit('│').nth(1));
+        let row = rows.into_iter().find(|row| row.contains(text));
+        let row = row.unwrap_or_else(|| panic!("no {text}: {said}"));
+        row.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    // No numbers until the names are read, which a key may come before.
+    let said = screen(&mut app);
+    assert_eq!(row(&said, "■ type Top"), "■ type Top");
+
+    // Each kind has the color of such a name in code, and another one than the rest.
+    let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let color = |text: &str| {
+        let (row, column) = find(&said, text);
+        buffer[(column + 3, row)].fg
+    };
+    let kinds = [
+        "│■ type",
+        "│□ fn",
+        "│  mod own",
+        "│  const N",
+        "│  impl Top",
+    ]
+    .map(color);
+    for (at, color) in kinds.iter().enumerate() {
+        assert!(!kinds[..at].contains(color), "{kinds:?}");
+    }
+    let (at, column) = find(&said, "struct Top");
+    assert_eq!(buffer[(column + 7, at)].fg, kinds[0]);
+
+    press(&mut app, "oj");
+    assert!(screen(&mut app).contains("u uses"));
+    let said = press_with_names(&mut app, KeyCode::Char('u'));
+    for part in [
+        " some: on 3 lines of 2 files ",
+        "a/one.rs:2  fn  pub(crate) fn some() {}",
+        "b/uses.rs:3  some(some());",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // It goes back to the outline, which has the numbers now.
+    press(&mut app, "q");
+    assert_eq!(app.state(), Doing::Outline);
+    let said = screen(&mut app);
+    for (text, all) in [
+        ("■ type Top", "■ type Top 3"),
+        ("□ fn some", "□ fn some 3"),
+        ("mod own", "mod own 1"),
+        ("const N", "const N 1"),
+        ("impl Top", "impl Top"),
+    ] {
+        assert_eq!(row(&said, text), all, "{said}");
+    }
+    // A use that is chosen ends the look, and two steps lead back to where that began.
+    press(&mut app, "u");
+    press(&mut app, "j\n");
+    assert_eq!(app.state(), Doing::File);
+    assert!(screen(&mut app).contains(" b/uses.rs "));
+    ctrl(&mut app, 'o');
+    assert!(screen(&mut app).contains(" a/one.rs "));
+
+    // An `impl` is no name.
+    press(&mut app, "oGu");
+    assert_eq!(app.state(), Doing::Outline);
+    assert!(screen(&mut app).contains("Code does not use Top by its name."));
+
+    // The numbers go before the names do.
+    assert_eq!(row(&screen_at(&mut app, 58), "fn some"), "□ fn some 3");
+    assert_eq!(row(&screen_at(&mut app, 24), "fn some"), "□ fn some");
+}
+
 #[test]
 fn outline_prints_what_a_file_defines() {
     let repo = Fixture::new("sha256");
@@ -4455,7 +4547,7 @@ fn outline_prints_what_a_file_defines() {
     repo.write("a/words.txt", "fn no() {}\n");
     repo.write("a/binary.rs", "fn no() {}\0");
     let outline = |path| repo.cli(&["outline", path]);
-    let all = " 1  type Top\n 2  type Two\n 5  impl Top\n10    fn deep\n";
+    let all = " 1    type Top   2\n 2    type Two   1\n 5    impl Top\n10      fn deep  1\n";
     assert_eq!(outline("a/one.rs"), (0, all.to_owned()));
     let (code, said) = outline("a/new.toml");
     assert_eq!(code, 0, "{said}");
@@ -4475,6 +4567,89 @@ fn outline_prints_what_a_file_defines() {
         assert_eq!(code, 2, "{said}");
         assert!(said.contains(why), "{why}: {said}");
     }
+}
+
+#[test]
+fn outline_marks_who_can_use_a_name_and_lists_its_uses() {
+    let repo = visible_names();
+    // As it is on disk, committed or not, but nothing that is ignored.
+    repo.write("b/new.rs", "fn new() { some() }\n");
+    repo.write(".gitignore", "*.log\n");
+    repo.write("b/old.log", "some\n");
+    let all = "\
+1  ■ type Top  3
+2  □ fn some   4
+3    mod own   1
+4    const N   1
+5    impl Top
+";
+    assert_eq!(repo.cli(&["outline", "a/one.rs"]), (0, all.to_owned()));
+    let uses = |name| repo.cli(&["outline", "a/one.rs", "--uses", name]);
+    let lines = "\
+a/one.rs:2  fn  pub(crate) fn some() {}
+b/new.rs:1  fn new() { some() }
+b/uses.rs:1  // some
+b/uses.rs:3  some(some());
+";
+    assert_eq!(uses("some"), (0, lines.to_owned()));
+    for (name, why) in [("go", "a/one.rs defines no go"), ("Top", "")] {
+        let (code, said) = uses(name);
+        assert_eq!(code, if why.is_empty() { 0 } else { 2 }, "{said}");
+        assert!(said.contains(why), "{said}");
+    }
+    // An `impl` has no name of its own, and what is too large to be searched is said.
+    repo.write("a/only.rs", "impl Top {}\n");
+    let (code, said) = repo.cli(&["outline", "a/only.rs", "--uses", "Top"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("code does not use Top by its name"), "{said}");
+    repo.write("b/large.txt", &"some\n".repeat(300_000));
+    let (code, said) = repo.cli(&["outline", "a/one.rs"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("fn some   4") && said.contains("over 1 MiB"),
+        "{said}"
+    );
+}
+
+#[test]
+fn outline_searches_the_file_it_is_about_whatever_that_is() {
+    let repo = visible_names();
+    repo.write(".gitignore", "*.gen.rs\n");
+    let long = "x".repeat(1 << 20);
+    for (path, name, rest) in [
+        ("b/one.gen.rs", "ignored", ""),
+        ("b/large.rs", "large", &*long),
+    ] {
+        repo.write(path, &format!("fn {name}() {{}}\n// {rest}\n"));
+        let line = format!("{path}:1  fn  fn {name}() {{}}\n");
+        assert_eq!(repo.cli(&["outline", path, "--uses", name]), (0, line));
+        let all = format!("1    fn {name}  1\n");
+        assert_eq!(repo.cli(&["outline", path]), (0, all));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn outline_searches_a_file_once_through_a_link_to_its_folder() {
+    let repo = visible_names();
+    std::os::unix::fs::symlink("a", repo.root().join("link")).unwrap();
+    let direct = repo.cli(&["outline", "a/one.rs"]);
+    assert_eq!(direct.0, 0, "{}", direct.1);
+    assert_eq!(repo.cli(&["outline", "link/one.rs"]), direct);
+}
+
+#[test]
+fn outline_goes_on_when_a_file_is_where_a_folder_was() {
+    let repo = visible_names();
+    repo.write("d/k.rs", "fn k() { some() }\n");
+    repo.commit("folder");
+    let before = repo.cli(&["outline", "a/one.rs"]);
+    assert!(before.1.contains("fn some   4"), "{}", before.1);
+    fs::remove_dir_all(repo.root().join("d")).unwrap();
+    repo.write("d", "now a file\n");
+    let (code, said) = repo.cli(&["outline", "a/one.rs"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("fn some   3"), "{said}");
 }
 
 /// Press a key that needs the names of the code, until they have been read.

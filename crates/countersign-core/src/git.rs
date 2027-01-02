@@ -1,7 +1,7 @@
 //! Reads through the `git` CLI, so SHA-1 and SHA-256 repositories work alike.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 
@@ -136,7 +136,10 @@ impl Repo {
         };
         match read {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            // The latter when a folder above it is a file now.
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(None)
+            }
             Err(err) => Err(err).with_context(|| format!("could not read {}", visible_line(path))),
         }
     }

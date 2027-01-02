@@ -3,13 +3,17 @@
 //! Going through it scrolls the file along. That is only a look until a name is chosen: leaving
 //! the outline without that goes back to where the reader was.
 
+use super::names::Names;
 use super::*;
+use crate::preview::outlined;
 
 /// How wide the outline is at least and at most. In between it takes a third.
 const LEAST: u16 = 16;
 const MOST: u16 = 34;
 /// What is left of the text beside it, without the frame.
 const TEXT: u16 = 40;
+/// What a row keeps for what it names, or else the outline has no numbers.
+const NAME: u16 = 10;
 
 /// Where the reader was before the outline scrolled the file.
 pub(super) struct Before {
@@ -139,6 +143,22 @@ impl App {
         }
     }
 
+    /// List where the chosen name is used.
+    pub(super) fn list_outlined_uses(&mut self) {
+        let Some(name) = self.outline().get(self.outline_list.at).cloned() else {
+            return;
+        };
+        if name.can_be_used() {
+            self.list_uses_of(name.name, Some(name.line));
+        } else {
+            let text = format!(
+                "Code does not use {} by its name.",
+                visible_line(&name.name)
+            );
+            self.message = Some((AMBER, text));
+        }
+    }
+
     /// Draw the outline of the selected file, if there is one, and return what is left of `area`.
     pub(super) fn draw_outline(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         self.outline_area = Rect::default();
@@ -160,14 +180,28 @@ impl App {
         frame.render_widget(block, right);
         self.outline_area = inner;
         self.outline_list.fit(inner.height, names.len());
+        // There are none before the names in the code are read.
+        let index = match &self.names {
+            Names::Read(index) => Some(index),
+            _ => None,
+        };
+        let uses = |name: &Name| index?.uses(&name.name).filter(|_| name.can_be_used());
+        let most = names.iter().filter_map(uses).max();
+        let digits = most.map_or(0, |most| most.to_string().len() as u16 + 1);
+        let digits = if inner.width < NAME + digits {
+            0
+        } else {
+            digits
+        };
         let shown = names.iter().enumerate().skip(self.outline_list.top);
         for (place, (index, name)) in inner.rows().zip(shown) {
-            let row = Line::from(vec![
-                Span::raw("  ".repeat(name.depth)),
-                format!(" {} ", name.kind).fg(MUTED),
-                Span::raw(visible_line(&name.name)),
-            ]);
-            frame.render_widget(cut_to(row, place.width), place);
+            let [left, right] =
+                Layout::horizontal([Constraint::Fill(1), Constraint::Length(digits)]).areas(place);
+            frame.render_widget(cut_to(outlined(name), left.width), left);
+            if let Some(uses) = uses(name) {
+                let uses = Line::from(uses.to_string().fg(MUTED));
+                frame.render_widget(uses.right_aligned(), right);
+            }
             if index == self.outline_list.at {
                 let style = Style::new().bg(SELECTED).add_modifier(Modifier::BOLD);
                 frame.buffer_mut().set_style(place, style);

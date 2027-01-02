@@ -87,20 +87,27 @@ impl App {
         }
     }
 
-    fn receive_names(&mut self) {
-        if matches!(self.names, Names::Unread) {
-            self.read_names();
-        }
+    /// Take the names over when they are read by now. Says whether they came, or failed to.
+    pub(super) fn take_names(&mut self) -> bool {
         if let Names::Reading(names) = &self.names {
             match names.try_recv() {
                 Ok(Ok(index)) => self.names = Names::Read(Rc::new(index)),
                 Ok(Err(err)) => self.names = Names::Failed(format!("{err:#}")),
-                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => {
                     self.names = Names::Failed("it stopped early".to_owned());
                 }
             }
+            return true;
         }
+        false
+    }
+
+    fn receive_names(&mut self) {
+        if matches!(self.names, Names::Unread) {
+            self.read_names();
+        }
+        self.take_names();
     }
 
     /// The names, or a message saying why they are not there.
@@ -197,15 +204,25 @@ impl App {
         }
     }
 
-    /// List where the chosen name appears.
+    /// List where the chosen name appears, which is that of the outline while it has the keys.
     pub(super) fn list_uses(&mut self) {
+        if self.outlining {
+            self.list_outlined_uses();
+            return;
+        }
         let Some(picked) = self.picked() else {
             return;
         };
+        let line = self.previews.get(&self.selected);
+        let line = line.and_then(|preview| preview.text_ref()?.number());
+        self.list_uses_of(picked.name().to_owned(), line);
+    }
+
+    /// List where `name` appears, and choose the use on this `line` of the open file.
+    pub(super) fn list_uses_of(&mut self, name: String, line: Option<usize>) {
         let Some(index) = self.index() else {
             return;
         };
-        let name = picked.name().to_owned();
         let places = index.used(&name);
         let files: BTreeSet<&str> = places.iter().map(|place| &place.path[..]).collect();
         let mut title = format!(
@@ -221,8 +238,6 @@ impl App {
             );
         }
         let here = &self.nodes[self.selected].path;
-        let line = self.previews.get(&self.selected);
-        let line = line.and_then(|preview| preview.text_ref()?.number());
         let here = |place: &Place| place.path == *here && Some(place.line) == line;
         let at = places.iter().position(here);
         self.pick(title, name, places, at.unwrap_or(0));
@@ -346,16 +361,9 @@ impl App {
         pick.list.fit(inner.height, pick.places.len());
         let shown = pick.places.iter().enumerate().skip(pick.list.top);
         for (row, (index, place)) in inner.rows().zip(shown) {
-            let what = match &place.within {
-                Some(within) if !place.kind.is_empty() => {
-                    format!("{} in {}  ", place.kind, visible_line(within))
-                }
-                _ if !place.kind.is_empty() => format!("{}  ", place.kind),
-                _ => String::new(),
-            };
             let line = Line::from(vec![
                 format!(" {}:{}  ", visible_path(&place.path), place.line).fg(ACCENT),
-                what.fg(MUTED),
+                place.what().fg(MUTED),
                 visible_line(place.text.trim()).into(),
             ]);
             frame.render_widget(cut_to(line, row.width), row);
