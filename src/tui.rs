@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use countersign_core::audit::{self, Exact, File, Report, Version};
@@ -74,6 +74,10 @@ pub const SELECTED: Color = Color::Rgb(49, 50, 68);
 /// Rows a turn of the wheel moves by.
 const WHEEL: isize = 3;
 
+/// How long after a file came up by itself `a` does nothing. That is longer than a double press takes, and than
+/// a key that is held down takes to repeat.
+const DOUBLE: Duration = Duration::from_secs(1);
+
 /// Beside the tree. An open file has `READING` instead.
 const KEYS: &str = "\
 # Files
@@ -135,6 +139,7 @@ const MEANINGS: &str = "\
 # What you can say about a file
 a  Audited: you read this version and vouch for
    it. Any later change needs review again.
+   Then the next file to review comes up.
 w  Waived: this version may ship although nobody
    audited it. You sign why. The next review
    still starts from the last audit.
@@ -220,6 +225,16 @@ enum Mode {
     Leave,
     /// Why something that was open closed by itself.
     Closed(String),
+}
+
+/// Whether the selected file came up because the one before it was marked.
+#[derive(Clone, Copy)]
+enum Arrival {
+    Chosen,
+    /// It did, and is not on the screen yet.
+    Unshown,
+    /// It did, and is on the screen since then.
+    Shown(Instant),
 }
 
 /// A reason while it is typed.
@@ -317,6 +332,7 @@ pub struct App {
     message: Option<(Color, String)>,
     /// Whether the selected file became another one by itself, so that nobody has seen this one yet.
     unseen: bool,
+    arrival: Arrival,
     /// Whether the repository changed since, and could not be read again.
     is_stale: bool,
     /// Where things were drawn last, for the mouse.
@@ -378,6 +394,7 @@ impl App {
             is_news: false,
             message: ending,
             unseen: false,
+            arrival: Arrival::Chosen,
             is_stale: false,
             tree_area: Rect::default(),
             preview_area: Rect::default(),
@@ -452,6 +469,7 @@ impl App {
                 self.selected = to;
                 self.reading = old.reading;
                 self.unseen = old.unseen;
+                self.arrival = old.arrival;
             }
             // A file is shown as before only when it still is, and is compared with the same.
             let (Some(from_file), Some(to_file)) = (node.file, self.nodes[to].file) else {
@@ -673,6 +691,7 @@ impl App {
     fn select(&mut self, index: usize) {
         self.selected = index;
         self.unseen = false;
+        self.arrival = Arrival::Chosen;
         self.follow = true;
         self.outlining = false;
     }
@@ -693,8 +712,8 @@ impl App {
         }
     }
 
-    /// Go to the next file that still needs a decision, opening the folders above it.
-    fn seek(&mut self, forward: bool, include_current: bool) {
+    /// The next file that still needs a decision. After the last one it goes on from the other end.
+    fn next_waiting(&self, forward: bool, include_current: bool) -> Option<usize> {
         let len = self.nodes.len();
         let waiting = |index: &usize| {
             self.nodes[*index].file.is_some_and(|file| {
@@ -703,7 +722,7 @@ impl App {
             })
         };
         let first = usize::from(!include_current);
-        let found = (first..len + first)
+        (first..len + first)
             .map(|by| {
                 if forward {
                     (self.selected + by) % len
@@ -711,18 +730,23 @@ impl App {
                     (self.selected + len - by % len) % len
                 }
             })
-            .find(waiting);
-        let Some(found) = found else {
-            if !include_current {
-                let text = match self.marked() {
-                    0 => "Nothing left to review.",
-                    _ => "Nothing left to review. Press s to sign what you marked.",
-                };
-                self.message = Some((GREEN, text.to_owned()));
-            }
-            return;
-        };
-        self.reveal(found);
+            .find(waiting)
+    }
+
+    /// Go to the next file that still needs a decision, opening the folders above it.
+    fn seek(&mut self, forward: bool, include_current: bool) {
+        if let Some(found) = self.next_waiting(forward, include_current) {
+            self.reveal(found);
+        } else if !include_current {
+            self.message = Some((GREEN, self.nothing_left().to_owned()));
+        }
+    }
+
+    fn nothing_left(&self) -> &'static str {
+        match self.marked() {
+            0 => "Nothing left to review.",
+            _ => "Nothing left to review. Press s to sign what you marked.",
+        }
     }
 
     /// Select a row, and open the folders above it.
@@ -806,16 +830,36 @@ impl App {
 
     /// Do what `key` means now.
     pub fn key(&mut self, key: KeyEvent) -> Flow {
+        let action = self.on_key(key);
         // Whoever types or answers in the status line may not have read what came in beside that.
-        if !self.asks_in_status() {
+        if !self.asks_in_status() && !self.is_double(action) {
             self.message = None;
         }
-        let action = self.on_key(key);
         action.map_or(Flow::Stay, |action| self.apply(action))
     }
 
-    /// Mark the selected file as audited, or take that back.
+    /// Whether `action` marks the file that came up a moment ago, which nobody can have read yet.
+    fn is_double(&self, action: Option<Action>) -> bool {
+        action == Some(Action::Audit)
+            && matches!(self.mode, Mode::Browse)
+            && match self.arrival {
+                Arrival::Chosen => false,
+                Arrival::Unshown => true,
+                Arrival::Shown(since) => since.elapsed() < DOUBLE,
+            }
+    }
+
+    /// Mark the selected file as audited and go on to the next one to review, or take the mark back and stay.
     fn audit(&mut self) {
+        if self.is_double(Some(Action::Audit)) {
+            // From the start again, so a key that is held down never gets through.
+            self.arrival = Arrival::Unshown;
+            if self.message.is_none() {
+                let text = "This is the next file. Press a once you have read it.";
+                self.message = Some((MUTED, text.to_owned()));
+            }
+            return;
+        }
         let Some(index) = self.markable(Kind::Audit) else {
             return;
         };
@@ -823,19 +867,35 @@ impl App {
             self.say(index, |said| said.mark = None);
             return;
         }
-        // Stay here, so nobody loses their place or signs a file they have not seen.
         self.say(index, |said| said.mark = Some(Mark::Audit));
+        let mut but = Vec::new();
         if let Some(version) = self.against.get(&self.selected) {
-            let text = format!(
-                "Marked as audited, but you see what changed since the {}.",
-                version.label()
-            );
-            self.message = Some((AMBER, text));
+            let label = version.label();
+            but.push(format!("you saw what changed since the {label}"));
         }
         let hidden = self.text().map_or(0, |text| text.hidden());
         if hidden > 0 {
-            let text = format!("Marked as audited, but {hidden} lines are still folded away here.");
-            self.message = Some((AMBER, text));
+            but.push(format!("{hidden} lines are still folded away there"));
+        }
+        let mut news = Vec::new();
+        if !but.is_empty() {
+            let path = visible_path(&self.report.files[index].entry.path);
+            let but = but.join(", and ");
+            news.push(format!("Marked {path} as audited, but {but}."));
+        }
+        let mut color = if news.is_empty() { GREEN } else { AMBER };
+        if let Some(next) = self.next_waiting(true, false) {
+            if next < self.selected {
+                news.push("Nothing to review below, so this goes on from the top.".to_owned());
+                color = AMBER;
+            }
+            self.reveal(next);
+            self.arrival = Arrival::Unshown;
+        } else {
+            news.push(self.nothing_left().to_owned());
+        }
+        if !news.is_empty() {
+            self.message = Some((color, news.join(" ")));
         }
     }
 
@@ -1035,10 +1095,10 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => 0,
             _ => return Flow::Stay,
         };
-        if by == 0 && !self.asks_in_status() {
+        let action = self.on_mouse(Position::new(mouse.column, mouse.row), by);
+        if by == 0 && !self.asks_in_status() && !self.is_double(action) {
             self.message = None;
         }
-        let action = self.on_mouse(Position::new(mouse.column, mouse.row), by);
         action.map_or(Flow::Stay, |action| self.apply(action))
     }
 
@@ -1206,6 +1266,9 @@ impl App {
             Mode::Trust(_) => self.draw_trust(frame),
             Mode::Versions(_) => self.draw_versions(frame),
             Mode::Browse | Mode::History(_) | Mode::Search(_) | Mode::Leave => {}
+        }
+        if matches!(self.arrival, Arrival::Unshown) {
+            self.arrival = Arrival::Shown(Instant::now());
         }
     }
 

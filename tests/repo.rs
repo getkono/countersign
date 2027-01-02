@@ -1555,7 +1555,7 @@ fn the_tui_says_who_may_sign_instead_of_signing_for_nothing() {
         said,
         "bob may not sign for a/one.rs, only alice. Nothing was signed"
     );
-    press(&mut app, "ana");
+    press(&mut app, "kana");
     app.may_sign(&bob, &app.bodies()).unwrap();
     let said = app.may_sign("SHA256:x", &app.bodies()).unwrap_err();
     assert!(said.to_string().contains("is not in"));
@@ -2944,13 +2944,7 @@ fn the_tui_walks_the_waiting_files_and_shows_their_diff() {
 
     assert_eq!(press(&mut app, "s"), Flow::Stay);
     press(&mut app, "a");
-    // Marking stays on the file. Only `n` moves on.
-    let marked = screen(&mut app);
-    assert!(
-        marked.contains("marked as audited, not signed yet") && marked.contains("changed()"),
-        "{marked}"
-    );
-    press(&mut app, "n");
+    // Marking goes on to the next file.
     let second = screen(&mut app);
     assert!(
         second.contains("marked") && second.contains("also()"),
@@ -2965,6 +2959,124 @@ fn the_tui_walks_the_waiting_files_and_shows_their_diff() {
     assert_eq!(press(&mut app, "q"), Flow::Stay);
     assert_eq!(press(&mut app, "n"), Flow::Stay);
     assert_eq!(press(&mut app, "s"), Flow::Sign);
+}
+
+/// The review of three changed files: `a/one.rs`, `a/two.rs` and `b/last.rs`, whose folder is closed.
+fn three_to_review() -> (Fixture, App) {
+    let repo = Fixture::new("sha256");
+    repo.write(CONFIG, &FILES.replace("'open'", "'locked'"));
+    repo.write("b/last.rs", "fn last() {}\n");
+    repo.commit("more");
+    repo.sign_all("alice");
+    for (path, text) in [
+        ("a/one.rs", "fn one() {\n    1;\n    1;\n}\n"),
+        ("a/two.rs", "fn two() { 2 }\n"),
+        ("b/last.rs", "fn last() { 3 }\n"),
+    ] {
+        repo.write(path, text);
+    }
+    repo.commit("edit");
+    let mut app = checkout(&repo);
+    press(&mut app, "Cnn");
+    press(&mut app, "N");
+    assert!(screen(&mut app).contains("╮╭ a/one.rs"));
+    (repo, app)
+}
+
+/// Let the time pass in which a second `a` counts as part of the first.
+fn read_on(app: &mut App) {
+    screen(app);
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
+#[test]
+fn a_mark_goes_on_to_the_next_file_below_and_then_from_the_top() {
+    let (_repo, mut app) = three_to_review();
+    press(&mut app, "n");
+    press(&mut app, "a");
+    // The folder of the next one is opened.
+    let said = screen(&mut app);
+    assert!(
+        said.contains("╮╭ b/last.rs") && said.contains("● last.rs"),
+        "{said}"
+    );
+    assert!(!said.contains("from the top"), "{said}");
+    read_on(&mut app);
+    press(&mut app, "a");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("╮╭ a/one.rs")
+            && said.contains("Nothing to review below, so this goes on from the top."),
+        "{said}"
+    );
+    // After the last one it stays, and there a second press takes the mark back.
+    read_on(&mut app);
+    press(&mut app, "a");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("╮╭ a/one.rs") && said.contains("Nothing left to review. Press s"),
+        "{said}"
+    );
+    assert_eq!(app.bodies()[0].files.len(), 3);
+    press(&mut app, "a");
+    assert!(screen(&mut app).contains("╮╭ a/one.rs"));
+    assert_eq!(app.bodies()[0].files.len(), 2);
+}
+
+#[test]
+fn a_double_press_never_marks_the_file_that_comes_up() {
+    let (repo, mut app) = three_to_review();
+    // Also when the second press was there before the file was, and when the key is held down.
+    press(&mut app, "aaa");
+    assert_eq!(marked(&app), ["Audit a/one.rs"]);
+    for _ in 0..3 {
+        let said = screen(&mut app);
+        assert!(
+            said.contains("╮╭ a/two.rs") && said.contains("Press a once you have read it."),
+            "{said}"
+        );
+        press(&mut app, "a");
+    }
+    // Or when something else changed between the two, or the button is clicked.
+    pull(&repo, "b/other.rs", "// new\n");
+    update(&repo, &mut app);
+    press(&mut app, "a");
+    click(&mut app, "a audited");
+    assert_eq!(marked(&app), ["Audit a/one.rs"]);
+    // Only the first press after a while counts, or one on a file that somebody chose.
+    read_on(&mut app);
+    press(&mut app, "a");
+    assert_eq!(marked(&app), ["Audit a/one.rs", "Audit a/two.rs"]);
+    press(&mut app, "kka");
+    assert_eq!(marked(&app), ["Audit a/one.rs"]);
+}
+
+#[test]
+fn only_a_goes_on_and_what_it_warns_about_stays() {
+    let (_repo, mut app) = three_to_review();
+    press(&mut app, "wsoon\n");
+    assert!(screen(&mut app).contains("╮╭ a/one.rs"));
+    press(&mut app, "xbad\n");
+    assert!(screen(&mut app).contains("╮╭ a/one.rs"));
+
+    // In an open file the next one is opened, and a second press leaves the warning there.
+    press(&mut app, "\nfz");
+    let said = screen(&mut app);
+    assert!(said.contains("lines folded"), "{said}");
+    press(&mut app, "a");
+    for _ in 0..2 {
+        let said = screen(&mut app);
+        assert!(
+            said.contains(" a/two.rs ") && !said.contains(" files ─"),
+            "{said}"
+        );
+        assert!(
+            said.contains("Marked a/one.rs as audited, but 3 lines are still folded away there."),
+            "{said}"
+        );
+        press(&mut app, "a");
+    }
+    assert_eq!(marked(&app), ["Audit a/one.rs", "Withdraw a/one.rs bad"]);
 }
 
 #[test]
@@ -3310,7 +3422,7 @@ fn the_first_signature_must_cover_the_signers() {
     assert_eq!(press(&mut app, "as"), Flow::Stay);
     let said = screen(&mut app);
     assert!(said.contains("no signature counts"), "{said}");
-    assert_eq!(press(&mut app, "nas"), Flow::Sign);
+    assert_eq!(press(&mut app, "Nnas"), Flow::Sign);
 }
 
 #[test]
@@ -3399,14 +3511,8 @@ fn a_file_opens_and_scrolls_and_keeps_its_place() {
     );
     assert!(read.contains("% ─"), "{read}");
 
-    // Marking, and going to another file and back, moves nothing.
+    // Marking opens the next file, and the one that was marked is as it was left.
     press(&mut app, "a");
-    let marked = screen(&mut app);
-    assert!(
-        marked.contains("// line 21.") && !marked.contains("// line 20."),
-        "{marked}"
-    );
-    press(&mut app, "n");
     let other = screen(&mut app);
     assert!(
         other.contains("a/f40.rs") && !other.contains(" files ─"),
@@ -3492,13 +3598,13 @@ fn the_mouse_chooses_opens_scrolls_and_presses_keys() {
     let said = screen(&mut app);
     let row = find(&said, "● f40.rs");
 
-    // The wheel moves what is under it, and the tree stays there through a mark.
+    // The wheel moves what is under it, and the tree stays there through a key for the file.
     mouse(&mut app, MouseEventKind::ScrollDown, (10, 60));
     assert!(!screen(&mut app).contains("+// line 1."));
     mouse(&mut app, MouseEventKind::ScrollDown, row);
     let moved = find(&screen(&mut app), "● f40.rs");
     assert_eq!(moved.0, row.0 - 3);
-    press(&mut app, "a");
+    press(&mut app, "f");
     assert_eq!(find(&screen(&mut app), "● f40.rs"), moved);
 
     click(&mut app, "✓ f38.rs");
@@ -3520,7 +3626,9 @@ fn the_mouse_chooses_opens_scrolls_and_presses_keys() {
     press(&mut app, "h");
 
     click(&mut app, "n next");
-    assert!(screen(&mut app).contains("a/z.rs"));
+    assert!(screen(&mut app).contains("╮╭ a/f40.rs"));
+    press(&mut app, "a");
+    assert!(screen(&mut app).contains("╮╭ a/z.rs"));
     press(&mut app, "g");
     click(&mut app, "▼ .countersign");
     assert!(screen(&mut app).contains("▶ .countersign"));
@@ -4019,10 +4127,11 @@ fn a_file_that_is_not_committed_is_shown_as_it_is_and_cannot_be_signed() {
         assert_eq!(press(&mut app, "r"), Flow::Reload);
         let old = std::mem::replace(&mut app, checkout(repo));
         assert_eq!(app.resume(old), [""; 0]);
+        assert!(screen(&mut app).contains("fixed()"));
         press(&mut app, "a");
         let said = screen(&mut app);
         assert!(
-            said.contains("fixed()") && said.contains("sign 1 marked"),
+            said.contains("a/new one.rs") && said.contains("sign 1 marked"),
             "{said}"
         );
     });
@@ -4107,8 +4216,15 @@ fn folded_bodies_say_so_until_they_are_opened() {
     assert_eq!(said.matches("3 lines folded").count(), 2, "{said}");
     press(&mut app, "a");
     let said = screen(&mut app);
-    assert!(said.contains("6 lines are still folded away"), "{said}");
-    press(&mut app, "ajj\n");
+    assert!(
+        said.contains("Marked a/three.rs as audited, but 6 lines are still folded away there."),
+        "{said}"
+    );
+    press(&mut app, "h");
+    click(&mut app, "three.rs");
+    press(&mut app, "\n");
+    screen(&mut app);
+    press(&mut app, "jj\n");
     let said = screen(&mut app);
     assert!(
         said.contains("// of third") && !said.contains("// of fourth"),
@@ -6470,7 +6586,7 @@ fn a_review_keeps_the_place_when_files_change_by_themselves() {
     screen(&mut app);
     // Mark two, and read one.
     press(&mut app, "na");
-    assert!(screen(&mut app).contains("╮╭ a/two.rs"));
+    assert!(screen(&mut app).contains("╮╭ a/one.rs"));
     press(&mut app, "Nl");
     screen(&mut app);
     press(&mut app, &"j".repeat(50));
@@ -6505,7 +6621,7 @@ fn nothing_is_marked_that_came_in_a_moment_ago() {
     repo.write("a/two.rs", "fn two() { 2 }\n");
     repo.commit("edit");
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
-    press(&mut app, "a");
+    press(&mut app, "ak");
     assert_eq!(app.bodies().len(), 1);
     for (keys, text) in [("a", "3"), ("w", "4"), ("x", "5")] {
         repo.write("a/one.rs", &format!("fn one() {{ {text} }}\n"));
@@ -6616,7 +6732,7 @@ fn a_file_is_compared_with_any_version_that_was_signed() {
     press(&mut app, "bG\n");
     screen(&mut app);
     press(&mut app, "aa");
-    assert!(screen_at(&mut app, 200).contains("you see what changed since the audited"));
+    assert!(screen_at(&mut app, 200).contains("you saw what changed since the audited"));
     let base = app.bodies()[0].files[0].base.clone();
     assert_eq!(base.unwrap().len(), 64);
 }
@@ -7124,9 +7240,12 @@ fn a_jump_opens_beside_what_is_read() {
     repo.write("a/one.rs", "fn one() {\n    two();\n}\n");
     repo.write("a/two.rs", "fn two() {\n    one();\n}\n");
     repo.commit("calls");
+    // Nothing else waits, so a mark does not go on to another file.
+    let others = [CONFIG, SIGNERS, "a/Cargo.toml", "a/one.rs"];
+    repo.sign("alice", Kind::Audit, &others);
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
     screen(&mut app);
-    click(&mut app, "◆ one.rs");
+    click(&mut app, "✓ one.rs");
     ctrl(&mut app, 'w');
     assert!(screen_at(&mut app, 200).contains("Nothing is open beside this"));
     press(&mut app, "l|");
@@ -7442,7 +7561,8 @@ fn whoever_signs_the_list_first_trusts_it_with_that() {
         press(app, "E.");
         for path in ["config.toml", "signers.toml", "one.rs", "two.rs"] {
             click(app, path);
-            press(app, "a");
+            // Away from the next file, where another click would open it.
+            press(app, "ag");
         }
     };
     let mut app = remembering(&repo);
