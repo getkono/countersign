@@ -4407,6 +4407,29 @@ fn a_look_through_the_outline_ends_with_the_file_or_when_that_changes() {
 }
 
 #[test]
+fn a_look_through_the_outline_does_not_go_on_in_another_file() {
+    // The review falls back to the config, which was shown, when the file that was looked through is gone.
+    let repo = Fixture::new("sha256");
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.write("a/two.rs", "fn two() {}\nfn three() {}\n");
+    repo.commit("two");
+    let mut app = checkout(&repo);
+    assert!(screen(&mut app).contains("version = 1"));
+    press(&mut app, "G");
+    assert!(screen(&mut app).contains("fn two() {}"));
+    press(&mut app, "loG");
+    assert_eq!(app.state(), Doing::Outline);
+    fs::remove_file(repo.root().join("a/two.rs")).unwrap();
+    repo.commit("gone");
+    update(&repo, &mut app);
+    press(&mut app, "l");
+    let said = screen(&mut app);
+    assert!(said.contains("version = 1"), "{said}");
+    assert_eq!(app.state(), Doing::File, "{said}");
+    assert!(!said.contains("esc go back"), "{said}");
+}
+
+#[test]
 fn the_tree_view_has_the_outline_too() {
     let (_repo, mut app) = long_outline();
     let said = screen(&mut app);

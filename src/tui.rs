@@ -535,14 +535,15 @@ impl App {
         let row = row_of(self).zip(above);
         let top = row.map_or(old.top, |(row, above)| row.saturating_sub(above));
         (self.top, self.follow) = (top, false);
-        if self.previews.contains_key(&self.selected) {
+        let same_path = self.nodes[self.selected].path == old.nodes[old.selected].path;
+        if same_path && self.previews.contains_key(&self.selected) {
             self.outlining = old.outlining;
             self.before = old.before.take();
             self.outline_list = std::mem::take(&mut old.outline_list);
         }
         // A file that changed is read again, from about where the reader was.
         if !self.previews.contains_key(&self.selected)
-            && self.nodes[self.selected].path == old.nodes[old.selected].path
+            && same_path
             && let Some((number, above)) = place
         {
             self.go_to(number, Some(above));
