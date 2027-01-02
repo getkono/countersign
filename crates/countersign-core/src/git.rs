@@ -8,7 +8,7 @@ use std::process::{ChildStdout, Command, Stdio};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
-use crate::preview::visible_line;
+use crate::visible::visible_line;
 
 /// The mode of a submodule, whose `blob` is a commit in another repository.
 pub const SUBMODULE: &str = "160000";

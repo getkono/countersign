@@ -6,9 +6,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{CONFIG, Config, Row, SIGNERS, Tier, together};
 use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
-use crate::preview::{visible_line, visible_path};
 use crate::record::{self, Body, Frozen, Kind, Pin, Record, Removal};
 use crate::signers::{NEEDS_KEYS, Roll, Signers, today};
+use crate::visible::{visible_line, visible_path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {

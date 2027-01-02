@@ -12,8 +12,8 @@ use crate::audit;
 use crate::config::{CONFIG, Change, Config, Edit, Row, SIGNERS, Written, from_toml, quoted};
 use crate::git::Repo;
 use crate::key::{Key, better};
-use crate::preview::visible_line;
 use crate::record::{self, Frozen, Record};
+use crate::visible::visible_line;
 
 /// The format of the list read and written here. Every list that was ever signed is read again, so a format
 /// that is out must stay readable. Only what an older countersign would misread needs the next one.
@@ -853,8 +853,7 @@ mod tests {
     fn changed(text: &str, step: Step) -> Result<String> {
         let config = Config::parse("version = 1\n[areas]\nnet = ['a/']\nweb = ['b/']\n")?;
         let found = change(&whole(text), &config, &[], &step)?;
-        let rows: Vec<String> = found.rows().into_iter().map(|(_, row)| row).collect();
-        assert!(rows.len() > 1, "{rows:?}");
+        assert!(!found.is_empty());
         let names = ["a", "b", "c", "n"].iter();
         Ok(names.fold(found.new_text().to_owned(), |text, name| {
             text.replace(Key::fake(name).line(), &format!("KEY:{name}"))

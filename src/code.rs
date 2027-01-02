@@ -3,11 +3,10 @@
 use std::ops::Range;
 use std::path::Path;
 
+use countersign_core::visible::in_word;
 use karet_core::{BytePos, LineCol, LineIndex, Symbol, SymbolKind};
 use karet_syntax::OutlineExtractor;
 use karet_treesitter::{ParserPool, SyntaxTree, WalkControl, language_id_from_path};
-
-use crate::preview::in_word;
 
 /// Nodes with a `body` that a reader of signatures can skip, in the grammars built in.
 const FUNCTIONS: [&str; 6] = [

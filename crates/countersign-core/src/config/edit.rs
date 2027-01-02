@@ -7,7 +7,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use super::{CONFIG, Config, SIGNERS, Tier, shown_together, together};
 use crate::git::Repo;
-use crate::preview::{visible_line, visible_path};
+use crate::visible::{visible_line, visible_path};
 
 /// The paths a change of tier can be about.
 pub struct Paths {
@@ -147,29 +147,6 @@ impl Written {
         self.old == self.new
     }
 
-    /// The exact edit, with what a terminal hides spelled out.
-    pub(crate) fn rows(&self) -> Vec<(Row, String)> {
-        let mut rows = vec![(Row::Heading, self.file.to_owned())];
-        let diff = karet_diff::diff_text(&self.old, &self.new, &karet_diff::DiffOptions::default());
-        for hunk in diff.hunks {
-            let (old, new) = (hunk.old_start, hunk.new_start);
-            let (olds, news) = (hunk.old_count, hunk.new_count);
-            rows.push((Row::Text, format!("@@ -{old},{olds} +{new},{news} @@")));
-            for line in hunk.lines {
-                let (row, sign) = match line.kind {
-                    karet_diff::LineKind::Context => (Row::Text, ' '),
-                    karet_diff::LineKind::Add => (Row::Added, '+'),
-                    karet_diff::LineKind::Remove => (Row::Removed, '-'),
-                };
-                rows.push((row, format!("{sign}{}", visible_line(&line.content))));
-                if line.no_newline {
-                    rows.push((Row::Text, "\\ No newline at end of file".to_owned()));
-                }
-            }
-        }
-        rows
-    }
-
     /// Write the edit, unless the file is no longer the one it was made for.
     pub(crate) fn write(&self, repo: &Repo) -> Result<()> {
         let Self { file, old, new } = self;
@@ -192,8 +169,13 @@ impl Change {
         self.edit.is_empty()
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_text(&self) -> &str {
+    /// The file before the edit.
+    pub fn old(&self) -> &str {
+        &self.edit.old
+    }
+
+    /// The file after the edit.
+    pub fn new_text(&self) -> &str {
         &self.edit.new
     }
 
@@ -202,16 +184,14 @@ impl Change {
         self.edit.file
     }
 
-    /// The exact edit and what comes of it, with what a terminal hides spelled out.
-    pub fn rows(&self) -> Vec<(Row, String)> {
-        let mut rows = vec![(Row::Text, self.about.clone())];
-        if !self.is_empty() {
-            rows.push((Row::Text, String::new()));
-            rows.extend(self.edit.rows());
-            rows.push((Row::Text, String::new()));
-        }
-        rows.extend(self.after.iter().cloned());
-        rows
+    /// What it is for or, when the file says so already, that it does.
+    pub fn about(&self) -> &str {
+        &self.about
+    }
+
+    /// What comes of it.
+    pub fn after(&self) -> &[(Row, String)] {
+        &self.after
     }
 
     /// Write the edit, unless the file is no longer the one it was made for.
@@ -417,7 +397,7 @@ mod tests {
     }
 
     fn rows(change: &Change) -> String {
-        let rows: Vec<String> = change.rows().into_iter().map(|(_, row)| row).collect();
+        let rows: Vec<&str> = change.after().iter().map(|(_, row)| row.as_str()).collect();
         rows.join("\n")
     }
 
@@ -519,8 +499,9 @@ b = ['b/'] # theirs
     #[test]
     fn a_folder_leaves_nearer_entries_alone_and_says_so() {
         let text = "version = 1\n[files]\n'**/Cargo.toml' = 'warn'";
-        let said = rows(&change(text, "a/", Tier::Locked).unwrap());
-        assert!(said.contains("+\"a/\" = \"locked\""), "{said}");
+        let found = change(text, "a/", Tier::Locked).unwrap();
+        assert!(found.new_text().ends_with("\"a/\" = \"locked\"\n"));
+        let said = rows(&found);
         assert!(said.contains("3 files change tier:"), "{said}");
         assert!(said.contains("  a/one.rs  undecided -> locked"), "{said}");
         assert!(

@@ -3,19 +3,21 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
-use countersign::audit::{self, Report, State, Version, read};
-use countersign::config::{
+use clap::{Parser, Subcommand, ValueEnum};
+use countersign::preview::{Side, change_rows, difference};
+use countersign::{tui, version};
+use countersign_core::audit::{self, Report, State, Version, read};
+use countersign_core::config::{
     CONFIG, Change, Config, Paths, Row, SIGNERS, Tier, plan, shown_together, starter,
 };
-use countersign::git::Repo;
-use countersign::history::History;
-use countersign::key::{self, Key};
-use countersign::preview::{Side, difference, visible_line, visible_path};
-use countersign::record::Kind;
-use countersign::signers::{self, Signers, Step, today};
-use countersign::trust::{Memory, Standing, Trust};
-use countersign::{notes, tui, version};
+use countersign_core::git::Repo;
+use countersign_core::history::History;
+use countersign_core::key::{self, Key};
+use countersign_core::notes;
+use countersign_core::record::Kind;
+use countersign_core::signers::{self, Signers, Step, today};
+use countersign_core::trust::{Memory, Standing, Trust};
+use countersign_core::visible::{visible_line, visible_path};
 use jiff::civil::Date;
 
 /// Signed human audits of source files. With no command, opens the review.
@@ -30,6 +32,30 @@ struct Cli {
     /// SSH key to sign with, instead of `git config countersign.key`
     #[arg(long)]
     key: Option<PathBuf>,
+}
+
+/// The tiers that an entry of the config can name.
+#[derive(Clone, Copy, ValueEnum)]
+enum Chosen {
+    /// A person must audit it before a release
+    Locked,
+    /// Reported when it changes, but never blocks a release
+    Warn,
+    /// Written by a tool and reviewed by other means
+    Generated,
+    /// Nobody has to read it
+    Open,
+}
+
+impl From<Chosen> for Tier {
+    fn from(chosen: Chosen) -> Self {
+        match chosen {
+            Chosen::Locked => Self::Locked,
+            Chosen::Warn => Self::Warn,
+            Chosen::Generated => Self::Generated,
+            Chosen::Open => Self::Open,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -84,7 +110,7 @@ enum Command {
     Tier {
         /// A file or folder in the repository, or its top for everything that no nearer entry covers
         path: PathBuf,
-        tier: Tier,
+        tier: Chosen,
         /// Write the edit without asking
         #[arg(long)]
         yes: bool,
@@ -235,7 +261,7 @@ fn run(cli: Cli) -> Result<bool> {
             diff(&repo, &path, from.as_deref(), to.as_deref())
         }
         Some(Command::Why { path }) => why(&repo, &path).map(|()| true),
-        Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier, yes),
+        Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier.into(), yes),
         Some(Command::Signer { step: None }) => list_signers(&repo).map(|()| true),
         Some(Command::Signer { step: Some(step) }) => change_signers(&repo, step),
         Some(Command::Trust { number }) => settle_trust(&repo, number.as_deref()),
@@ -504,7 +530,7 @@ fn change_signers(repo: &Repo, step: SignerCommand) -> Result<bool> {
 /// Says whether the file has it now.
 fn write_after_asking(repo: &Repo, change: &Change, yes: bool) -> Result<bool> {
     let file = change.file();
-    for (_, row) in change.rows() {
+    for (_, row) in change_rows(change) {
         println!("{row}");
     }
     if change.is_empty() {

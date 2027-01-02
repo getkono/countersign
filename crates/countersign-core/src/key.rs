@@ -19,7 +19,7 @@ use ssh_key::{HashAlg, PrivateKey, PublicKey, SshSig};
 #[cfg(unix)]
 use crate::agent::Agent;
 use crate::git::Repo;
-use crate::preview::visible_line;
+use crate::visible::visible_line;
 
 /// A kind of key that may sign, and for how long.
 ///

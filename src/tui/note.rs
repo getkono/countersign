@@ -1,8 +1,9 @@
 //! Writing notes on lines, and going through them.
 
+use countersign_core::notes::{self, Note};
+
 use super::*;
 use crate::index::Place;
-use crate::notes::{self, Note};
 
 const ABOUT: &str = "\
 A note on this line for whoever fixes it. It stays in this clone and is

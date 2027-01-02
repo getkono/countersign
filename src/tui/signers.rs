@@ -1,7 +1,8 @@
 //! Who may sign for what, and changing that: choose somebody, look at the edit, write it.
 
+use countersign_core::signers::{Signers, Step, plan};
+
 use super::*;
-use crate::signers::{Signers, Step, plan};
 
 /// What the box asks for.
 #[derive(Clone)]

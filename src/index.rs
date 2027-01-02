@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::Result;
+use countersign_core::git::{Entry, Repo, SUBMODULE};
+use countersign_core::parallel;
+use countersign_core::visible::in_word;
 use karet_syntax::OutlineExtractor;
 use karet_treesitter::ParserPool;
 
 use crate::code::{Code, IMPL, Name};
-use crate::git::{Entry, Repo, SUBMODULE};
-use crate::parallel;
-use crate::preview::in_word;
 
 /// Larger files are data. They are left out, and `Index::skipped` says how many.
 const LARGEST: u64 = 1 << 20;

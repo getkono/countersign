@@ -5,7 +5,14 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What the binary is made of. A change to any of it runs this again.
-const SOURCES: [&str; 4] = ["build.rs", "Cargo.toml", "Cargo.lock", "src"];
+const SOURCES: [&str; 6] = [
+    "build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "src",
+    "crates/countersign-core/Cargo.toml",
+    "crates/countersign-core/src",
+];
 
 fn main() {
     for path in SOURCES {

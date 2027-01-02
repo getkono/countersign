@@ -6,6 +6,17 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use countersign_core::audit::{self, File, Report, State, Version};
+use countersign_core::config::{CONFIG, Config, SIGNERS, Tier};
+use countersign_core::git::{Behind, Checkout, Repo, SUBMODULE};
+use countersign_core::history::History;
+use countersign_core::key::Key;
+use countersign_core::notes::{self, Note};
+use countersign_core::record::{self, Body, Kind, Pin};
+use countersign_core::signers::today;
+use countersign_core::trust::Memory;
+use countersign_core::visible::{visible_line, visible_path};
+use countersign_core::watch::{self, Watch};
 use karet_filetype::{IconStyle, chevron};
 use ratatui::Frame;
 use ratatui::crossterm::event::{
@@ -20,23 +31,11 @@ use ratatui::widgets::{
     Block, BorderType, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
-use crate::audit::{self, File, Report, State, Version};
 use crate::code::Name;
-use crate::config::{CONFIG, Config, SIGNERS, Tier};
-use crate::git::{Behind, Checkout, Repo, SUBMODULE};
-use crate::history::History;
-use crate::key::Key;
 use crate::list::List;
-use crate::notes::{self, Note};
-use crate::preview::{
-    Preview, compared, config_effects, signer_effects, visible_line, visible_path, wrap,
-};
-use crate::record::{self, Body, Kind, Pin};
-use crate::signers::today;
+use crate::preview::{Preview, change_rows, compared, config_effects, signer_effects, wrap};
 use crate::text::{ROOM, Text};
-use crate::trust::Memory;
 use crate::version;
-use crate::watch::{self, Watch};
 
 mod editor;
 mod history;

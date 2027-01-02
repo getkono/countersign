@@ -12,9 +12,9 @@ use crate::audit::{File, Followed, approved_lists, day, follow, name, signed_lis
 use crate::config::{CONFIG, Config, RECORDS, SIGNERS};
 use crate::git::{Repo, sha256};
 use crate::parallel;
-use crate::preview::{visible, visible_line, visible_path};
 use crate::record::{self, Kind, Pin, Record};
 use crate::signers::Roll;
+use crate::visible::{visible, visible_line, visible_path};
 
 const FOLDER: &str = ".countersign";
 

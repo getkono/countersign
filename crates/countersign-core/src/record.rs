@@ -11,7 +11,7 @@ use crate::config::{LISTS, RECORDS, SIGNERS, from_toml};
 use crate::git::{Entry, Repo, SUBMODULE, sha256};
 use crate::key::{self, Checked, Signer};
 use crate::parallel;
-use crate::preview::{visible_line, visible_path};
+use crate::visible::{visible_line, visible_path};
 
 /// Keeps a signature made for anything else from counting here.
 const NAMESPACE: &str = "countersign";
@@ -130,7 +130,7 @@ impl Body {
     }
 
     /// The SHA-256 of what is signed.
-    pub(crate) fn digest(&self) -> Result<String> {
+    pub fn digest(&self) -> Result<String> {
         Ok(sha256(self.text()?.as_bytes()))
     }
 
