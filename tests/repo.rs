@@ -6010,6 +6010,18 @@ fn a_pull_closes_only_what_is_about_something_it_changed() {
     });
 }
 
+/// The review after `change` and then `keys` on the file at `path`, which is a reason half typed.
+fn asking(change: &dyn Fn(&Fixture), path: &str, keys: &str) -> (Fixture, App) {
+    let repo = changed_one();
+    change(&repo);
+    let mut app = checkout(&repo);
+    press(&mut app, "E.");
+    click(&mut app, path.rsplit('/').next().unwrap());
+    press(&mut app, keys);
+    assert_eq!(app.state(), Doing::Reason, "{}", screen(&mut app));
+    (repo, app)
+}
+
 #[test]
 fn what_is_open_closes_when_the_file_is_gone_edited_or_settled() {
     let says = |change: &dyn Fn(&Fixture), keys: &str, why: &str| {
@@ -6050,6 +6062,41 @@ fn what_is_open_closes_when_the_file_is_gone_edited_or_settled() {
     says(&folder, ".Gt", "b/ is gone");
     says(&folder, ".Gtl", "no file is there");
 
+    // The file is the same, and what was asked about it makes no sense any more.
+    let add = |repo: &Fixture| {
+        repo.write("a/new.rs", "fn new() {}\n");
+        repo.commit("add");
+    };
+    let open = |repo: &Fixture| {
+        let files = FILES.replace("'b/'", "'a/new.rs' = 'open'\n'b/'");
+        repo.write(CONFIG, &files);
+    };
+    let (repo, mut app) = asking(&add, "a/new.rs", "wsoon");
+    open(&repo);
+    update(&repo, &mut app);
+    let said = screen_at(&mut app, 160);
+    assert_eq!(app.state(), Doing::Closed, "{said}");
+    assert!(
+        said.contains("a/new.rs cannot be marked: This file is open"),
+        "{said}"
+    );
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.bodies().is_empty());
+
+    let (repo, mut app) = asking(&|_| {}, "a/two.rs", "xwrong");
+    repo.write("a/two.rs", "fn two() { 2 }\n");
+    repo.commit("edit");
+    repo.sign("alice", Kind::Audit, &["a/two.rs"]);
+    repo.write("a/two.rs", "fn two() {}\n");
+    repo.commit("undo");
+    update(&repo, &mut app);
+    let said = screen_at(&mut app, 160);
+    assert_eq!(app.state(), Doing::Closed, "{said}");
+    assert!(
+        said.contains("The last audit of a/two.rs is another one now"),
+        "{said}"
+    );
+
     // What is not committed is compared as it is on disk.
     let repo = changed_one();
     repo.write("a/one.rs", "fn one() { mine() }\n");
@@ -6086,6 +6133,62 @@ fn a_search_in_the_tree_goes_on_when_files_come_and_go() {
     // It goes back to the file, wherever that is in the tree now.
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(screen(&mut app).contains("changed()"));
+}
+
+#[test]
+fn a_lost_mark_is_said_beside_what_is_in_the_status_line() {
+    let lost = "a/one.rs changed and lost the mark.";
+    for (keys, asked, end) in [
+        ("/oth", " /other ", KeyCode::Esc),
+        ("/oth", " /other ", KeyCode::Enter),
+        ("q", "Quit without signing", KeyCode::Esc),
+    ] {
+        let repo = changed_one();
+        repo.write("a/two.rs", "fn two() { 2 }\n");
+        repo.commit("edit");
+        let mut app = checkout(&repo);
+        press(&mut app, "ana");
+        assert_eq!(app.bodies()[0].files.len(), 2);
+        press(&mut app, keys);
+        repo.write("a/one.rs", "fn one() { 3 }\n");
+        repo.commit("edit");
+        update(&repo, &mut app);
+        // Typing goes on, and does not take away what nobody may have read yet.
+        if keys.starts_with('/') {
+            press(&mut app, "er");
+        }
+        let said = screen_at(&mut app, 160);
+        assert!(said.contains(asked) && said.contains(lost), "{said}");
+        app.key(KeyEvent::new(end, KeyModifiers::NONE));
+        assert_eq!(app.state(), Doing::Tree);
+        let said = screen_at(&mut app, 160);
+        assert!(said.contains(lost) && !said.contains(asked), "{said}");
+        press(&mut app, "j");
+        assert!(!screen_at(&mut app, 160).contains(lost));
+    }
+}
+
+#[test]
+fn the_history_of_a_path_goes_on_after_a_change_while_everything_was_shown() {
+    let repo = changed_one();
+    let mut app = checkout(&repo);
+    press(&mut app, "H\t");
+    repo.write("a/one.rs", "fn one() { 3 }\n");
+    repo.commit("edit");
+    update(&repo, &mut app);
+    assert_eq!(app.state(), Doing::History);
+    press(&mut app, "\t");
+    assert!(screen(&mut app).contains("history of a/one.rs"));
+    repo.write("b/other.rs", "");
+    repo.commit("other");
+    update(&repo, &mut app);
+    let said = screen(&mut app);
+    assert!(said.contains("history of a/one.rs"), "{said}");
+    // From here on it is about the version that is there now.
+    repo.write("a/one.rs", "fn one() { 4 }\n");
+    repo.commit("edit");
+    update(&repo, &mut app);
+    assert!(screen(&mut app).contains("a/one.rs changed"));
 }
 
 #[test]
@@ -6157,6 +6260,47 @@ fn nothing_is_signed_when_a_mark_no_longer_fits() {
     assert!(said.contains("nothing was signed"), "{said}");
     assert_eq!(repo.records().len(), before);
     assert_eq!(app.bodies().len(), 1);
+}
+
+#[test]
+fn nothing_is_signed_when_the_signers_were_rolled_back_or_replaced_unnoticed() {
+    let roll_back = |repo: &Fixture| {
+        let last = repo.report().changes.pop().unwrap().id;
+        for end in ["toml", "toml.sig"] {
+            fs::remove_file(repo.root().join(RECORDS).join(format!("{last}.{end}"))).unwrap();
+        }
+        repo.write(SIGNERS, &repo.signer("alice"));
+    };
+    let replace = |repo: &Fixture| {
+        for folder in [RECORDS, LISTS] {
+            fs::remove_dir_all(repo.root().join(folder)).unwrap();
+        }
+        repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    };
+    for alarm in ["SIGNERS ROLLED BACK", "SIGNERS REPLACED"] {
+        let repo = shared();
+        repo.write("a/new.rs", "fn new() {}\n");
+        repo.commit("add");
+        repo.trust();
+        let mut app = remembering(&repo);
+        press(&mut app, "E.");
+        click(&mut app, "new.rs");
+        press(&mut app, "a");
+        assert_eq!(press(&mut app, "s"), Flow::Sign, "{alarm}");
+        // The review has not noticed this yet.
+        match alarm {
+            "SIGNERS REPLACED" => replace(&repo),
+            _ => roll_back(&repo),
+        }
+        repo.commit("nothing to see here");
+        let before = repo.records().len();
+        let said = app.sign(&repo.key("alice")).unwrap_err().to_string();
+        assert!(said.contains("nobody here trusts the signers"), "{said}");
+        assert_eq!(repo.records().len(), before, "{alarm}");
+        // The mark still fits, so only the signers were in the way.
+        assert_eq!(app.bodies()[0].files[0].path, "a/new.rs");
+        assert!(screen_at(&mut app, 160).contains(alarm), "{alarm}");
+    }
 }
 
 #[test]
