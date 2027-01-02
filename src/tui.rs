@@ -56,6 +56,7 @@ pub use action::{Action, State};
 use history::View;
 use names::{Left, Names, Pick};
 use note::Draft;
+use outline::Before;
 use panes::Aside;
 use search::Search;
 use signers::Board;
@@ -124,7 +125,8 @@ enter          go to where that is defined
 u              list where it is used
 ctrl-o         back to before the jump
                (or backspace)
-o              the outline: choose, enter to go there
+o              the outline: the file scrolls along,
+               enter to stay there, esc to go back
 m              write a note on this line
 ctrl-z ctrl-y  undo, redo
 e              open your editor at this line
@@ -322,6 +324,8 @@ pub struct App {
     /// Whether the outline of the open file has the keys.
     outlining: bool,
     outline_list: List,
+    /// Once the outline scrolled the file, and until that is settled.
+    before: Option<Before>,
     /// The other open file, and whether it is the one on the left or on top.
     aside: Option<Aside>,
     aside_first: bool,
@@ -391,6 +395,7 @@ impl App {
             reading: false,
             outlining: false,
             outline_list: List::default(),
+            before: None,
             aside: None,
             aside_first: false,
             searched: String::new(),
@@ -532,6 +537,7 @@ impl App {
         (self.top, self.follow) = (top, false);
         if self.previews.contains_key(&self.selected) {
             self.outlining = old.outlining;
+            self.before = old.before.take();
             self.outline_list = std::mem::take(&mut old.outline_list);
         }
         // A file that changed is read again, from about where the reader was.
@@ -703,6 +709,7 @@ impl App {
         self.arrival = Arrival::Chosen;
         self.follow = true;
         self.outlining = false;
+        self.before = None;
     }
 
     /// Move past the rows nobody has to review, unless `every` one counts.
@@ -844,7 +851,14 @@ impl App {
         if !self.asks_in_status() && !self.is_double(action) {
             self.message = None;
         }
-        action.map_or(Flow::Stay, |action| self.apply(action))
+        action.map_or(Flow::Stay, |action| self.act(action))
+    }
+
+    /// Do `action`, and go back from a look through the outline that it ended.
+    fn act(&mut self, action: Action) -> Flow {
+        let flow = self.apply(action);
+        self.leave_outline();
+        flow
     }
 
     /// Whether `action` marks the file that came up a moment ago, which nobody can have read yet.
@@ -1146,7 +1160,7 @@ impl App {
         if by == 0 && !self.asks_in_status() && !self.is_double(action) {
             self.message = None;
         }
-        action.map_or(Flow::Stay, |action| self.apply(action))
+        action.map_or(Flow::Stay, |action| self.act(action))
     }
 
     /// One audit, plus one waiver and one withdrawal for each distinct reason.
@@ -1293,10 +1307,10 @@ impl App {
         } else {
             let [left, right] =
                 Layout::horizontal([Constraint::Percentage(38), Constraint::Fill(1)]).areas(body);
-            self.outline_area = Rect::default();
             self.aside_area = Rect::default();
             self.draw_tree(frame, left);
-            self.draw_preview(frame, right);
+            let left = self.draw_outline(frame, right);
+            self.draw_preview(frame, left);
         }
         frame.render_widget(Paragraph::new(status), about);
         self.draw_keys(frame, keys);
@@ -1747,7 +1761,10 @@ impl App {
         };
         let file = self.current().map(|(_, file)| file);
         let reviewed = file.is_some_and(|file| file.tier.reviewed());
-        if self.reading {
+        if self.reading && self.outlining {
+            button(Action::Close, "esc", "go back", MUTED);
+            button(Action::Accept, "enter", "stay there", MUTED);
+        } else if self.reading {
             button(Action::Close, "esc", "files", MUTED);
             button(Action::Edit, "e", "edit", MUTED);
             if chosen {
@@ -1796,7 +1813,7 @@ impl App {
         if self.reading {
             button(Action::Note, "m", "note", MUTED);
         }
-        if self.reading && outline {
+        if self.reading && outline && !self.outlining {
             button(Action::Outline, "o", "outline", MUTED);
         }
         button(Action::Seek { forward: true }, "n", "next", MUTED);

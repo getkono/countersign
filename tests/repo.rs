@@ -1796,7 +1796,7 @@ fn a_retired_key_keeps_what_it_signed_and_signs_nothing_new() {
     let list = with_bob_retired(&repo);
     // The review says what will still count.
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
-    let said = screen_at(&mut app, 180);
+    let said = screen_at(&mut app, 240);
     assert!(
         said.contains("of bob is retired. This record of it"),
         "{said}"
@@ -4266,11 +4266,146 @@ fn the_outline_goes_to_what_is_chosen() {
     assert!(screen(&mut app).contains(" 1  struct Top;"));
 
     // A narrow screen has it only while something is chosen from it.
-    assert!(!screen_at(&mut app, 80).contains(" outline ─"));
+    assert!(screen_at(&mut app, 58).contains(" outline ─"));
+    assert!(!screen_at(&mut app, 57).contains(" outline ─"));
     press(&mut app, "o");
-    assert!(screen_at(&mut app, 80).contains(" outline ─"));
+    assert!(screen_at(&mut app, 57).contains(" outline ─"));
     press(&mut app, "o");
-    assert!(!screen_at(&mut app, 80).contains(" outline ─"));
+    assert!(!screen_at(&mut app, 57).contains(" outline ─"));
+}
+
+/// The file of `long_outline`, as the screen has it without the message and the keys.
+fn panes(app: &mut App) -> String {
+    let said = screen(app);
+    let rows: Vec<&str> = said.lines().take(22).collect();
+    rows.join("\n")
+}
+
+/// A file with three functions far apart, whose first line changed since the audit.
+fn long_outline() -> (Fixture, App) {
+    let repo = Fixture::new("sha256");
+    let gap = "// gap\n".repeat(40);
+    let text = format!("{gap}fn low() {{}}\n{gap}fn mid() {{}}\n{gap}fn high() {{}}\n{gap}");
+    repo.write("a/one.rs", &format!("fn old() {{}}\n{text}"));
+    repo.commit("long");
+    repo.sign_all("alice");
+    repo.write("a/one.rs", &format!("fn top() {{}}\n{text}"));
+    repo.commit("edit");
+    let app = checkout(&repo);
+    (repo, app)
+}
+
+#[test]
+fn the_file_scrolls_along_with_the_outline() {
+    let (_repo, mut app) = long_outline();
+    press(&mut app, "l");
+    let esc = |app: &mut App| app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    // It opens at a line that was taken out, and the others are at a line in the middle and at a name.
+    for to_start in ["", "JJJJJJJJJJjjj", "JJJJJJJJJJJJJJJJJJJJJJJJJJJJ"] {
+        screen(&mut app);
+        for key in to_start.chars() {
+            press(&mut app, &key.to_string());
+            screen(&mut app);
+        }
+        let before = panes(&mut app);
+        press(&mut app, "o");
+        let said = screen(&mut app);
+        assert!(
+            said.contains("esc go back") && said.contains("enter stay there"),
+            "{said}"
+        );
+        press(&mut app, "G");
+        let said = panes(&mut app);
+        assert!(said.contains("fn high() {}"), "{said}");
+        press(&mut app, "k");
+        let said = panes(&mut app);
+        assert!(
+            said.contains("fn mid() {}") && !said.contains("fn high() {}"),
+            "{said}"
+        );
+        // Nothing is remembered of a look.
+        esc(&mut app);
+        assert_eq!(app.state(), Doing::File);
+        assert_eq!(panes(&mut app), before);
+        assert!(!screen(&mut app).contains("ctrl-o"));
+    }
+
+    // Whoever stays can still go back, also after scrolling on from the name.
+    let before = panes(&mut app);
+    press(&mut app, "oG");
+    screen(&mut app);
+    press(&mut app, "J");
+    let there = panes(&mut app);
+    press(&mut app, "\n");
+    assert_eq!(app.state(), Doing::File);
+    let text = |said: &str| {
+        let rows = said.lines().skip(2).map(|row| row.chars().take(60));
+        let rows = rows.map(String::from_iter);
+        rows.collect::<Vec<_>>()
+    };
+    assert_eq!(text(&panes(&mut app)), text(&there));
+    ctrl(&mut app, 'o');
+    assert_eq!(panes(&mut app), before);
+
+    // The wheel goes through it as the keys do, and a click stays at what it chose.
+    let at = find(&screen(&mut app), "fn mid");
+    mouse(&mut app, MouseEventKind::ScrollDown, at);
+    assert_eq!(app.state(), Doing::Outline);
+    assert!(panes(&mut app).contains("fn high() {}"));
+    click(&mut app, "esc go back");
+    assert_eq!(panes(&mut app), before);
+    mouse(&mut app, MouseEventKind::ScrollDown, at);
+    let below = (at.0 + 5, at.1);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), below);
+    assert_eq!(app.state(), Doing::File);
+    assert_eq!(panes(&mut app), before);
+    mouse(&mut app, MouseEventKind::ScrollDown, at);
+    click(&mut app, "fn mid");
+    assert_eq!(app.state(), Doing::File);
+    assert!(panes(&mut app).contains("fn mid() {}"));
+    ctrl(&mut app, 'o');
+    assert_eq!(panes(&mut app), before);
+}
+
+#[test]
+fn a_look_through_the_outline_ends_with_the_file_or_when_that_changes() {
+    let (repo, mut app) = long_outline();
+    screen(&mut app);
+    press(&mut app, "lo");
+    press(&mut app, "G");
+    assert!(panes(&mut app).contains("fn high() {}"));
+    // Something else changed: the look goes on, and still goes back.
+    repo.write("b/other.rs", "// other\n");
+    repo.commit("other");
+    update(&repo, &mut app);
+    assert_eq!(app.state(), Doing::Outline);
+    press(&mut app, "q");
+    assert!(panes(&mut app).contains("fn top() {}"));
+
+    // This file changed: there is no way back to what it was, so the reader stays.
+    press(&mut app, "oG");
+    screen(&mut app);
+    let text = fs::read_to_string(repo.root().join("a/one.rs")).unwrap();
+    repo.write("a/one.rs", &(text + "// more\n"));
+    repo.commit("edit");
+    update(&repo, &mut app);
+    assert_eq!(app.state(), Doing::File);
+    assert!(panes(&mut app).contains("fn high() {}"));
+}
+
+#[test]
+fn the_tree_view_has_the_outline_too() {
+    let (_repo, mut app) = long_outline();
+    let said = screen(&mut app);
+    for part in [" files ", " outline ", "fn mid", "fn top() {}"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // The text keeps 40 columns beside it.
+    let has = |app: &mut App, width| screen_at(app, width).contains(" outline ─");
+    assert!(has(&mut app, 94) && !has(&mut app, 92));
+    // A folder defines nothing.
+    press(&mut app, ".g");
+    assert!(!screen(&mut app).contains(" outline "));
 }
 
 #[test]
