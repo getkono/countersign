@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::path::Path;
 
-use countersign_core::visible::in_word;
+use countersign_core::visible::{in_word, original, visible};
 use karet_core::{BytePos, LineCol, LineIndex, Symbol, SymbolKind};
 use karet_syntax::OutlineExtractor;
 use karet_treesitter::{ParserPool, SyntaxTree, WalkControl, language_id_from_path};
@@ -55,6 +55,13 @@ pub struct Name {
     pub line: usize,
     pub first: usize,
     pub last: usize,
+}
+
+/// The outline of a file with this content. `None` when there is no grammar for it.
+pub fn outline(path: &str, content: &[u8]) -> Option<Vec<Name>> {
+    let (text, _) = original(&visible(content));
+    let code = Code::parse(&mut ParserPool::new(), path, &text)?;
+    Some(code.outline())
 }
 
 pub const IMPL: &str = "impl";
@@ -109,6 +116,13 @@ impl<'a> Code<'a> {
                 name
             })
             .collect()
+    }
+
+    /// The names to find one's way in the file with, which are all but the variants.
+    pub fn outline(&self) -> Vec<Name> {
+        let mut names = self.names(&mut OutlineExtractor::new());
+        names.retain(|name| name.kind != VARIANT);
+        names
     }
 
     /// What the outline of karet 0.8 leaves out of Rust: constants, variants, functions without a

@@ -1796,7 +1796,7 @@ fn a_retired_key_keeps_what_it_signed_and_signs_nothing_new() {
     let list = with_bob_retired(&repo);
     // The review says what will still count.
     let mut app = App::new(repo.repo(), repo.report(), "HEAD");
-    let said = screen_at(&mut app, 180);
+    let said = screen_at(&mut app, 240);
     assert!(
         said.contains("of bob is retired. This record of it"),
         "{said}"
@@ -4266,11 +4266,215 @@ fn the_outline_goes_to_what_is_chosen() {
     assert!(screen(&mut app).contains(" 1  struct Top;"));
 
     // A narrow screen has it only while something is chosen from it.
-    assert!(!screen_at(&mut app, 80).contains(" outline ─"));
+    assert!(screen_at(&mut app, 58).contains(" outline ─"));
+    assert!(!screen_at(&mut app, 57).contains(" outline ─"));
     press(&mut app, "o");
-    assert!(screen_at(&mut app, 80).contains(" outline ─"));
+    assert!(screen_at(&mut app, 57).contains(" outline ─"));
     press(&mut app, "o");
-    assert!(!screen_at(&mut app, 80).contains(" outline ─"));
+    assert!(!screen_at(&mut app, 57).contains(" outline ─"));
+}
+
+/// The file of `long_outline`, as the screen has it without the message and the keys.
+fn panes(app: &mut App) -> String {
+    let said = screen(app);
+    let rows: Vec<&str> = said.lines().take(22).collect();
+    rows.join("\n")
+}
+
+/// A file with three functions far apart, whose first line changed since the audit.
+fn long_outline() -> (Fixture, App) {
+    let repo = Fixture::new("sha256");
+    let gap = "// gap\n".repeat(40);
+    let text = format!("{gap}fn low() {{}}\n{gap}fn mid() {{}}\n{gap}fn high() {{}}\n{gap}");
+    repo.write("a/one.rs", &format!("fn old() {{}}\n{text}"));
+    repo.commit("long");
+    repo.sign_all("alice");
+    repo.write("a/one.rs", &format!("fn top() {{}}\n{text}"));
+    repo.commit("edit");
+    let app = checkout(&repo);
+    (repo, app)
+}
+
+#[test]
+fn the_file_scrolls_along_with_the_outline() {
+    let (_repo, mut app) = long_outline();
+    press(&mut app, "l");
+    let esc = |app: &mut App| app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    // It opens at a line that was taken out, and the others are at a line in the middle and at a name.
+    for to_start in ["", "JJJJJJJJJJjjj", "JJJJJJJJJJJJJJJJJJJJJJJJJJJJ"] {
+        screen(&mut app);
+        for key in to_start.chars() {
+            press(&mut app, &key.to_string());
+            screen(&mut app);
+        }
+        let before = panes(&mut app);
+        press(&mut app, "o");
+        let said = screen(&mut app);
+        assert!(
+            said.contains("esc go back") && said.contains("enter stay there"),
+            "{said}"
+        );
+        press(&mut app, "G");
+        let said = panes(&mut app);
+        assert!(said.contains("fn high() {}"), "{said}");
+        press(&mut app, "k");
+        let said = panes(&mut app);
+        assert!(
+            said.contains("fn mid() {}") && !said.contains("fn high() {}"),
+            "{said}"
+        );
+        // Nothing is remembered of a look.
+        esc(&mut app);
+        assert_eq!(app.state(), Doing::File);
+        assert_eq!(panes(&mut app), before);
+        assert!(!screen(&mut app).contains("ctrl-o"));
+    }
+
+    // Whoever stays can still go back, also after scrolling on from the name.
+    let before = panes(&mut app);
+    press(&mut app, "oG");
+    screen(&mut app);
+    press(&mut app, "J");
+    let there = panes(&mut app);
+    press(&mut app, "\n");
+    assert_eq!(app.state(), Doing::File);
+    let text = |said: &str| {
+        let rows = said.lines().skip(2).map(|row| row.chars().take(60));
+        let rows = rows.map(String::from_iter);
+        rows.collect::<Vec<_>>()
+    };
+    assert_eq!(text(&panes(&mut app)), text(&there));
+    ctrl(&mut app, 'o');
+    assert_eq!(panes(&mut app), before);
+
+    // The wheel goes through it as the keys do, and a click stays at what it chose.
+    let at = find(&screen(&mut app), "fn mid");
+    mouse(&mut app, MouseEventKind::ScrollDown, at);
+    assert_eq!(app.state(), Doing::Outline);
+    assert!(panes(&mut app).contains("fn high() {}"));
+    click(&mut app, "esc go back");
+    assert_eq!(panes(&mut app), before);
+    mouse(&mut app, MouseEventKind::ScrollDown, at);
+    let below = (at.0 + 5, at.1);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), below);
+    assert_eq!(app.state(), Doing::File);
+    assert_eq!(panes(&mut app), before);
+    mouse(&mut app, MouseEventKind::ScrollDown, at);
+    click(&mut app, "fn mid");
+    assert_eq!(app.state(), Doing::File);
+    assert!(panes(&mut app).contains("fn mid() {}"));
+    ctrl(&mut app, 'o');
+    assert_eq!(panes(&mut app), before);
+
+    // A click goes to the marked name too, after scrolling away from it.
+    mouse(&mut app, MouseEventKind::ScrollDown, at);
+    for _ in 0..30 {
+        screen(&mut app);
+        press(&mut app, "K");
+    }
+    let high = |app: &mut App| panes(app).matches("fn high").count();
+    assert_eq!((app.state(), high(&mut app)), (Doing::Outline, 1));
+    click(&mut app, "fn high");
+    assert_eq!((app.state(), high(&mut app)), (Doing::File, 2));
+    ctrl(&mut app, 'o');
+    assert_eq!(panes(&mut app), before);
+}
+
+#[test]
+fn a_look_through_the_outline_ends_with_the_file_or_when_that_changes() {
+    let (repo, mut app) = long_outline();
+    screen(&mut app);
+    press(&mut app, "lo");
+    press(&mut app, "G");
+    assert!(panes(&mut app).contains("fn high() {}"));
+    // Something else changed: the look goes on, and still goes back.
+    repo.write("b/other.rs", "// other\n");
+    repo.commit("other");
+    update(&repo, &mut app);
+    assert_eq!(app.state(), Doing::Outline);
+    press(&mut app, "q");
+    assert!(panes(&mut app).contains("fn top() {}"));
+
+    // This file changed: there is no way back to what it was, so the reader stays.
+    press(&mut app, "oG");
+    screen(&mut app);
+    let text = fs::read_to_string(repo.root().join("a/one.rs")).unwrap();
+    repo.write("a/one.rs", &(text + "// more\n"));
+    repo.commit("edit");
+    update(&repo, &mut app);
+    assert_eq!(app.state(), Doing::File);
+    assert!(panes(&mut app).contains("fn high() {}"));
+}
+
+#[test]
+fn a_look_through_the_outline_does_not_go_on_in_another_file() {
+    // The review falls back to the config, which was shown, when the file that was looked through is gone.
+    let repo = Fixture::new("sha256");
+    repo.write("a/one.rs", "fn one() {}\n");
+    repo.write("a/two.rs", "fn two() {}\nfn three() {}\n");
+    repo.commit("two");
+    let mut app = checkout(&repo);
+    assert!(screen(&mut app).contains("version = 1"));
+    press(&mut app, "G");
+    assert!(screen(&mut app).contains("fn two() {}"));
+    press(&mut app, "loG");
+    assert_eq!(app.state(), Doing::Outline);
+    fs::remove_file(repo.root().join("a/two.rs")).unwrap();
+    repo.commit("gone");
+    update(&repo, &mut app);
+    press(&mut app, "l");
+    let said = screen(&mut app);
+    assert!(said.contains("version = 1"), "{said}");
+    assert_eq!(app.state(), Doing::File, "{said}");
+    assert!(!said.contains("esc go back"), "{said}");
+}
+
+#[test]
+fn the_tree_view_has_the_outline_too() {
+    let (_repo, mut app) = long_outline();
+    let said = screen(&mut app);
+    for part in [" files ", " outline ", "fn mid", "fn top() {}"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // The text keeps 40 columns beside it.
+    let has = |app: &mut App, width| screen_at(app, width).contains(" outline ─");
+    assert!(has(&mut app, 94) && !has(&mut app, 92));
+    // A folder defines nothing.
+    press(&mut app, ".g");
+    assert!(!screen(&mut app).contains(" outline "));
+}
+
+#[test]
+fn outline_prints_what_a_file_defines() {
+    let repo = Fixture::new("sha256");
+    let text = "struct Top;\nenum Two {\n    One,\n}\nimpl Top {\n\n\n\n\n    fn deep() {}\n}\n";
+    repo.write("a/one.rs", text);
+    // Not committed, and a control character in a name is spelled out.
+    repo.write("a/new.toml", "[\"b\\tc\"]\n[\"d\u{202e}\"]\n");
+    repo.write("a/none.rs", "// nothing\n");
+    repo.write("a/words.txt", "fn no() {}\n");
+    repo.write("a/binary.rs", "fn no() {}\0");
+    let outline = |path| repo.cli(&["outline", path]);
+    let all = " 1  type Top\n 2  type Two\n 5  impl Top\n10    fn deep\n";
+    assert_eq!(outline("a/one.rs"), (0, all.to_owned()));
+    let (code, said) = outline("a/new.toml");
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("⟨U+202E⟩") && !said.contains('\u{202e}'),
+        "{said}"
+    );
+    let none = "a/none.rs defines nothing.\n";
+    assert_eq!(outline("a/none.rs"), (0, none.to_owned()));
+    for (path, why) in [
+        ("a/words.txt", "its language is not known"),
+        ("a/binary.rs", "is a binary file"),
+        ("a/gone.rs", "no file a/gone.rs"),
+        ("a", "no file a on disk"),
+    ] {
+        let (code, said) = outline(path);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(why), "{why}: {said}");
+    }
 }
 
 /// Press a key that needs the names of the code, until they have been read.

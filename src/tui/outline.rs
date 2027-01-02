@@ -1,14 +1,42 @@
-//! The outline beside an open file.
+//! The outline beside a file, in the tree view as well.
+//!
+//! Going through it scrolls the file along. That is only a look until a name is chosen: leaving
+//! the outline without that goes back to where the reader was.
 
 use super::*;
 
-/// How wide the outline is at most, and how wide the screen must be to have it there all the time.
-const WIDTH: u16 = 34;
-const ROOM: u16 = 100;
+/// How wide the outline is at least and at most. In between it takes a third.
+const LEAST: u16 = 16;
+const MOST: u16 = 34;
+/// What is left of the text beside it, without the frame.
+const TEXT: u16 = 40;
+
+/// Where the reader was before the outline scrolled the file.
+pub(super) struct Before {
+    /// A line of the file, and the rows above it.
+    place: Option<(usize, usize)>,
+    /// A line that has no number of its own, by index in what has this title.
+    unnumbered: Option<(String, usize)>,
+}
+
+/// How wide the outline is beside a text in `width`, or 0 when it has to go. It stays as long as it
+/// `has_keys`.
+fn width(width: u16, has_keys: bool) -> u16 {
+    let room = width.saturating_sub(TEXT + 2);
+    if room >= LEAST {
+        (width / 3).clamp(LEAST, MOST).min(room)
+    } else if has_keys {
+        MOST.min(width / 2)
+    } else {
+        0
+    }
+}
 
 impl App {
     /// Give the keys to the outline.
     pub(super) fn open_outline(&mut self) {
+        self.load();
+        self.find_in_outline();
         if self.outline().is_empty() {
             let text = "This file has no outline.".to_owned();
             self.message = Some((AMBER, text));
@@ -22,46 +50,110 @@ impl App {
         preview.map_or(&[], |preview| &preview.outline)
     }
 
-    /// Choose the name this many further down, and give the keys to the outline.
+    /// Choose the name around the reader, or else the last one above.
+    fn find_in_outline(&mut self) {
+        let number = self.text().and_then(|text| text.number()).unwrap_or(1);
+        let inside = |name: &Name| name.first <= number && number <= name.last;
+        let above = |name: &Name| name.line <= number;
+        let names = self.outline();
+        let at = names.iter().rposition(inside);
+        let at = at.or_else(|| names.iter().rposition(above));
+        self.outline_list.at = at.unwrap_or(0);
+    }
+
+    /// Choose the name this many further down, show it, and give the keys to the outline.
     pub(super) fn move_outline(&mut self, by: isize) {
         let len = self.outline().len();
         if len > 0 {
             self.outlining = true;
             self.outline_list.step(by, len);
+            if self.before.is_none() {
+                self.before = Some(self.here());
+                self.remember();
+            }
+            self.go_to_outlined(self.outline_list.at);
         }
     }
 
-    pub(super) fn choose_outline(&mut self, index: usize) {
-        self.outlining = false;
+    fn go_to_outlined(&mut self, index: usize) {
         if let Some(line) = self.outline().get(index).map(|name| name.line) {
-            self.remember();
             self.go_to(line, None);
         }
     }
 
-    /// Draw the outline of the open file, if there is one, and return what is left of `area`.
+    /// Stay where the outline scrolled the file, or go to the chosen name when it did not.
+    pub(super) fn accept_outline(&mut self) {
+        if self.before.take().is_some() {
+            self.outlining = false;
+        } else {
+            self.choose_outline(self.outline_list.at);
+        }
+    }
+
+    /// Go to a name.
+    pub(super) fn choose_outline(&mut self, index: usize) {
+        self.outlining = false;
+        // A click below the last name chooses none.
+        if index >= self.outline().len() {
+            return;
+        }
+        // The way back was kept when the outline first scrolled the file.
+        if self.before.take().is_none() {
+            self.remember();
+        }
+        self.go_to_outlined(index);
+    }
+
+    fn here(&mut self) -> Before {
+        let place = self.place();
+        let title = self.previews.get(&self.selected).map(|p| p.title.clone());
+        let (is_split, text) = (self.split, self.text());
+        let text = text.filter(|text| !is_split && text.here().is_none());
+        Before {
+            place,
+            unnumbered: title.zip(text.map(|text| text.spot().0)),
+        }
+    }
+
+    /// Go back to where the reader was when the outline lost the keys and nothing in it was chosen.
+    pub(super) fn leave_outline(&mut self) {
+        if self.outlining {
+            return;
+        }
+        let Some(before) = self.before.take() else {
+            return;
+        };
+        // That was for a jump, and there is none.
+        self.left.pop();
+        if let Some((number, above)) = before.place {
+            self.go_to(number, Some(above));
+        }
+        // The rows above such a line are not kept.
+        let is_split = self.split;
+        let title = self.previews.get(&self.selected).map(|p| p.title.clone());
+        if let Some((was, line)) = before.unnumbered.filter(|_| !is_split)
+            && title == Some(was)
+            && let Some(text) = self.text()
+        {
+            text.show(line);
+        }
+    }
+
+    /// Draw the outline of the selected file, if there is one, and return what is left of `area`.
     pub(super) fn draw_outline(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         self.outline_area = Rect::default();
         self.load();
-        let number = self.text().and_then(|text| text.number());
+        if !self.outlining {
+            self.find_in_outline();
+        }
         let names = self.previews.get(&self.selected);
         let names = names.map_or(&[][..], |preview| &preview.outline);
-        if names.is_empty() || (area.width < ROOM && !self.outlining) {
+        let width = width(area.width, self.outlining);
+        if names.is_empty() || width == 0 {
             return area;
         }
-        if !self.outlining {
-            let number = number.unwrap_or(1);
-            let inside = |name: &Name| name.first <= number && number <= name.last;
-            let before = |name: &Name| name.line <= number;
-            let at = names.iter().rposition(inside);
-            let at = at.or_else(|| names.iter().rposition(before));
-            self.outline_list.at = at.unwrap_or(0);
-        }
-        let [left, right] = Layout::horizontal([
-            Constraint::Fill(1),
-            Constraint::Length(WIDTH.min(area.width / 2)),
-        ])
-        .areas(area);
+        let [left, right] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(width)]).areas(area);
         let color = if self.outlining { ACCENT } else { MUTED };
         let block = pane(" outline ".to_owned(), color);
         let inner = block.inner(right);
@@ -82,5 +174,27 @@ impl App {
             }
         }
         left
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_narrows_before_the_text_does_and_goes_last() {
+        for (all, expected) in [
+            (200, 34),
+            (102, 34),
+            (90, 30),
+            (60, 18),
+            (58, 16),
+            (57, 0),
+            (0, 0),
+        ] {
+            assert_eq!(width(all, false), expected, "{all}");
+            assert!(expected == 0 || all - expected >= TEXT + 2, "{all}");
+        }
+        assert_eq!([width(57, true), width(20, true)], [28, 10]);
     }
 }

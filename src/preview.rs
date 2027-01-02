@@ -13,7 +13,7 @@ use countersign_core::visible::{GAP, original, visible, visible_line, visible_pa
 use karet_core::{BytePos, HighlightSpan, Highlights, ThemeRole, TokenSpan};
 use karet_diff::view::{DiffPalette, side_by_side_lines, unified_lines};
 use karet_diff::{DiffOptions, LineKind, PreparedDiff, diff_text, side_by_side_row, unified_row};
-use karet_syntax::{LayeredHighlighter, OutlineExtractor};
+use karet_syntax::LayeredHighlighter;
 use karet_theme::Theme;
 use karet_treesitter::{LayeredParser, ParserPool, language_id_from_path};
 use ratatui::buffer::{Buffer, CellWidth};
@@ -22,7 +22,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Widget};
 
-use crate::code::{Code, Name, VARIANT};
+use crate::code::{Code, Name};
 use crate::text::{Change as Changed, Seen, Shown, Text};
 
 static THEME: LazyLock<Theme> = LazyLock::new(Theme::dark);
@@ -131,10 +131,8 @@ impl Preview {
         let new = visible(&new);
         let (code, _) = original(&new);
         let code = Code::parse(&mut ParserPool::new(), path, &code);
-        let (bodies, mut outline) = code.map_or_else(Default::default, |code| {
-            (code.bodies(), code.names(&mut OutlineExtractor::new()))
-        });
-        outline.retain(|name| name.kind != VARIANT);
+        let (bodies, outline) =
+            code.map_or_else(Default::default, |code| (code.bodies(), code.outline()));
         if let Some(old) = old.filter(|_| !whole_file) {
             let title = format!("{name}{mode}  since {since}");
             return Self {

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use countersign::preview::{Side, change_rows, difference};
-use countersign::{tui, version};
+use countersign::{code, tui, version};
 use countersign_core::audit::{self, Report, State, Version, read};
 use countersign_core::config::{
     CONFIG, Change, Config, Paths, Row, SIGNERS, Tier, plan, shown_together, starter,
@@ -102,6 +102,14 @@ enum Command {
     /// Say how much a file matters to a release, and which entry of the config decides that
     Why {
         /// A file in the repository, or where one could be
+        path: PathBuf,
+    },
+    /// List what a file defines, each with its line, as the outline in the review does
+    ///
+    /// Reads the file as it is on disk. Exits 0 when it could, also when nothing is defined there, and 2
+    /// when not, as for a language it does not know.
+    Outline {
+        /// A file in the repository
         path: PathBuf,
     },
     /// Change what the config says about a file or folder, after showing the edit and what comes of it
@@ -261,6 +269,7 @@ fn run(cli: Cli) -> Result<bool> {
             diff(&repo, &path, from.as_deref(), to.as_deref())
         }
         Some(Command::Why { path }) => why(&repo, &path).map(|()| true),
+        Some(Command::Outline { path }) => outline(&repo, &path).map(|()| true),
         Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier.into(), yes),
         Some(Command::Signer { step: None }) => list_signers(&repo).map(|()| true),
         Some(Command::Signer { step: Some(step) }) => change_signers(&repo, step),
@@ -367,6 +376,31 @@ fn why(repo: &Repo, path: &Path) -> Result<()> {
         let signers = Signers::parse(&read(repo, SIGNERS)?)?;
         let who = signers.who(&path, config.area(&path)).join(", ");
         println!("may sign: {}", visible_line(&who));
+    }
+    Ok(())
+}
+
+fn outline(repo: &Repo, path: &Path) -> Result<()> {
+    let path = in_repo(repo, path)?;
+    let shown = visible_path(&path);
+    let Some(content) = repo.on_disk(&path)? else {
+        bail!("no file {shown} on disk");
+    };
+    if content.contains(&0) {
+        bail!("{shown} is a binary file");
+    }
+    let Some(names) = code::outline(&path, &content) else {
+        bail!("no outline of {shown}, as its language is not known here");
+    };
+    if names.is_empty() {
+        println!("{shown} defines nothing.");
+    }
+    let last = names.iter().map(|name| name.line).max().unwrap_or(0);
+    let digits = last.to_string().len();
+    for name in names {
+        let indent = "  ".repeat(name.depth);
+        let (line, kind, name) = (name.line, name.kind, visible_line(&name.name));
+        println!("{line:>digits$}  {indent}{kind} {name}");
     }
     Ok(())
 }

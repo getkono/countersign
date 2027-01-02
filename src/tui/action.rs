@@ -411,7 +411,7 @@ impl App {
                 self.reading = false;
                 self.follow = true;
             }
-            Action::Accept if state == State::Outline => self.choose_outline(self.outline_list.at),
+            Action::Accept if state == State::Outline => self.accept_outline(),
             Action::Choose(row) if !in_tree => self.choose_outline(row),
             Action::Move(by) => match state {
                 State::Tree => self.step(by),

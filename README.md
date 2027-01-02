@@ -79,8 +79,13 @@ The scrollbar has every change in green where lines were added, red where they w
 both. The frame says which change you are at, and how many are above and below what you see. Click either to go
 there. `a` warns when a change was never all on the screen, and marks the file all the same.
 
-On the right is an outline: press `o` to choose from it. The frame names the function that goes on above the
-first line you see.
+On the right is the outline of the file, beside the tree as well, with the name you are at marked. In an open
+file, press `o` to go through it. The file scrolls along, `enter` stays there and `esc` goes back to where you were.
+It gets narrower with the window, and goes when less than 40 columns would be left for the text. The frame names the
+function that goes on above the first line you see.
+
+`countersign outline PATH` prints the outline of a file as it is on disk, with the line of each name. It exits 2
+when it does not know the language.
 
 | Key | In an open file |
 | --- | --- |
