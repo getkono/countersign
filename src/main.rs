@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use countersign::index::Index;
+use countersign::index::{Definition, Index, named};
 use countersign::preview::{Side, change_rows, difference, outlined};
 use countersign::{code, tui, version};
 use countersign_core::audit::{self, Report, State, Version, read};
@@ -121,6 +121,17 @@ enum Command {
         /// List the lines that have this name of the outline instead
         #[arg(long, value_name = "NAME")]
         uses: Option<String>,
+    },
+    /// Show what defines a name: where that is, the comment above it, and its signature
+    ///
+    /// Everything in the repository that is called so is shown, the nearest to the current folder first.
+    /// With OWNER::NAME only what is in that, if there is any.
+    ///
+    /// Reads the files as they are on disk. Exits 0 when something here defines it, and 2 when not, as for
+    /// a name from the standard library or a dependency.
+    Define {
+        /// A function, type, constant or anything else that code uses by its name
+        name: String,
     },
     /// Change what the config says about a file or folder, after showing the edit and what comes of it
     ///
@@ -282,6 +293,7 @@ fn run(cli: Cli) -> Result<bool> {
         Some(Command::Outline { path, uses }) => {
             outline(&repo, &path, uses.as_deref()).map(|()| true)
         }
+        Some(Command::Define { name }) => define(&repo, &name).map(|()| true),
         Some(Command::Tier { path, tier, yes }) => set_tier(&repo, &path, tier.into(), yes),
         Some(Command::Signer { step: None }) => list_signers(&repo).map(|()| true),
         Some(Command::Signer { step: Some(step) }) => change_signers(&repo, step),
@@ -413,20 +425,20 @@ fn outline(repo: &Repo, path: &Path, used: Option<&str>) -> Result<()> {
         if !same.any(code::Name::can_be_used) {
             bail!("code does not use {name} by its name");
         }
-        let index = Index::on_disk(repo, &path)?;
+        let index = Index::on_disk(repo, Some(&path))?;
         for place in index.used(used) {
             let what = place.what();
             let (path, text) = (visible_path(&place.path), visible_line(place.text.trim()));
             println!("{path}:{}  {what}{text}", place.line);
         }
-        warn_of_skipped(&index);
+        warn_of_skipped(&index, "uses");
         return Ok(());
     }
     if names.is_empty() {
         println!("{shown} defines nothing.");
         return Ok(());
     }
-    let index = Index::on_disk(repo, &path)?;
+    let index = Index::on_disk(repo, Some(&path))?;
     let has_color = std::io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none_or(|set| set.is_empty());
     let last = names.iter().map(|name| name.line).max().unwrap_or(0);
@@ -448,15 +460,37 @@ fn outline(repo: &Repo, path: &Path, used: Option<&str>) -> Result<()> {
         });
         println!("{:>digits$}  {text}{uses}", name.line);
     }
-    warn_of_skipped(&index);
+    warn_of_skipped(&index, "uses");
     Ok(())
 }
 
-fn warn_of_skipped(index: &Index) {
+fn define(repo: &Repo, said: &str) -> Result<()> {
+    let (name, owner) = named(said);
+    let here = in_repo(repo, Path::new("."))?;
+    let index = Index::on_disk(repo, None)?;
+    warn_of_skipped(&index, "definitions");
+    let found = index.explained(name, owner, &here, usize::MAX);
+    for (at, Definition { place, signature }) in
+        found.map_err(anyhow::Error::msg)?.found.iter().enumerate()
+    {
+        if at > 0 {
+            println!();
+        }
+        let path = visible_path(&place.path);
+        println!("{path}:{}  {}", place.line, place.what().trim_end());
+        for line in signature.doc.iter().chain(&signature.lines) {
+            println!("{}", format!("  {}", visible_line(line)).trim_end());
+        }
+    }
+    Ok(())
+}
+
+/// Say on stderr that there may be more `what` than were found.
+fn warn_of_skipped(index: &Index, what: &str) {
     if index.skipped > 0 {
         let skipped = index.skipped;
         eprintln!(
-            "countersign: files over 1 MiB are not searched for uses, and there are {skipped}"
+            "countersign: files over 1 MiB are not searched for {what}, and there are {skipped}"
         );
     }
 }

@@ -7,7 +7,9 @@ use std::path::Path;
 use countersign_core::visible::{in_word, original, visible};
 use karet_core::{BytePos, LineCol, LineIndex, Span, Symbol, SymbolKind};
 use karet_syntax::OutlineExtractor;
-use karet_treesitter::{ParserPool, SyntaxTree, WalkControl, language_id_from_path, languages};
+use karet_treesitter::{
+    ParserPool, SyntaxTree, WalkControl, WalkNode, language_id_from_path, languages,
+};
 
 /// Nodes with a `body` that a reader of signatures can skip, in the grammars built in.
 const FUNCTIONS: [&str; 6] = [
@@ -17,6 +19,35 @@ const FUNCTIONS: [&str; 6] = [
     "generator_function_declaration",
     "method_definition",
     "method_declaration",
+];
+
+/// Other nodes with a `body` that is no part of what they define.
+const HOLDERS: [&str; 6] = [
+    VALUES[0],
+    VALUES[1],
+    "constructor_declaration",
+    "internal_module",
+    "mod_item",
+    "namespace_definition",
+];
+
+/// Functions that are the value of a name, which would look cut off without a sign of their body.
+const VALUES: [&str; 2] = ["arrow_function", "function_expression"];
+
+/// Nodes around a definition that are part of it, like the `export` before it or the type of a C function.
+const AROUND: [&str; 12] = [
+    "ambient_declaration",
+    "declaration",
+    "decorated_definition",
+    "export_statement",
+    "field_declaration",
+    "function_definition",
+    "lexical_declaration",
+    "pointer_declarator",
+    "template_declaration",
+    "type_declaration",
+    "type_definition",
+    "variable_declaration",
 ];
 
 /// The names in a line, by offset. A path that is one of the files is a single name.
@@ -96,6 +127,18 @@ pub const HEADING: &str = "#";
 /// What has no word for what it is.
 pub const OTHER: &str = "·";
 
+/// What a definition says about itself, as lines of the file without the indentation they share.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Signature {
+    /// The comments right above it, or the docstring of a function.
+    pub doc: Vec<String>,
+    /// All of it but the bodies of functions and modules, with `…` for those in the middle.
+    pub lines: Vec<String>,
+}
+
+/// Some of the text, and its offset.
+type Part<'a> = (usize, &'a str);
+
 /// A name before it is known what it is in.
 struct Found {
     start: LineCol,
@@ -132,10 +175,7 @@ impl<'a> Code<'a> {
         outlines: &mut OutlineExtractor,
         said: &BTreeMap<(LineCol, LineCol), Said>,
     ) -> Vec<Name> {
-        let mut found = Vec::new();
-        flatten(outlines.analyze(&self.tree, self.text), &mut found);
-        self.add_missing(&mut found);
-        found.sort_by_key(|found| (found.start, std::cmp::Reverse(found.end)));
+        let found = self.found(outlines);
         let mut around: Vec<(LineCol, String, Option<Visibility>)> = Vec::new();
         found
             .into_iter()
@@ -160,6 +200,182 @@ impl<'a> Code<'a> {
                 around.push((found.end, holds, visibility));
                 name
             })
+            .collect()
+    }
+
+    fn found(&self, outlines: &mut OutlineExtractor) -> Vec<Found> {
+        let mut found = Vec::new();
+        flatten(outlines.analyze(&self.tree, self.text), &mut found);
+        self.add_missing(&mut found);
+        found.sort_by_key(|found| (found.start, std::cmp::Reverse(found.end)));
+        found
+    }
+
+    /// What the definitions of `name` on each of these lines say. The file is gone through once for all.
+    pub fn signatures(
+        &self,
+        outlines: &mut OutlineExtractor,
+        name: &str,
+        lines: &[usize],
+    ) -> Vec<Option<Signature>> {
+        let starts = LineIndex::new(self.text);
+        let offset = |place: LineCol| {
+            let start = starts.start_of(place.line)?.0;
+            let mut before = self.text[start..].char_indices();
+            let at = before.nth(place.col as usize);
+            Some(at.map_or(self.text.len(), |(at, _)| start + at))
+        };
+        let mut on_line = BTreeMap::new();
+        for found in self.found(outlines) {
+            if found.name == name {
+                on_line.entry(found.line).or_insert(found);
+            }
+        }
+        // By where each starts and ends, which of `lines` it is for.
+        let mut wanted: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (nth, line) in lines.iter().enumerate() {
+            let place = on_line.get(line).and_then(|found| {
+                let (start, end) = (offset(found.start)?, offset(found.end)?);
+                Some((start, end))
+            });
+            if let Some(place) = place {
+                wanted.entry(place).or_default().push(nth);
+            }
+        }
+        let mut said = vec![None; lines.len()];
+        self.tree.walk(|node| {
+            let (start, end) = (node.span().start.0, node.span().end.0);
+            if let Some(all) = wanted.remove(&(start, end)) {
+                let signature = self.signature(node);
+                for nth in all {
+                    said[nth] = Some(signature.clone());
+                }
+            }
+            if wanted.is_empty() {
+                return WalkControl::Stop;
+            }
+            let next = wanted.range((start, 0)..).next();
+            if next.is_some_and(|((next, _), _)| *next < end) {
+                WalkControl::Descend
+            } else {
+                WalkControl::SkipSubtree
+            }
+        });
+        said
+    }
+
+    /// What the definition at `node` says.
+    fn signature(&self, node: &WalkNode<'_>) -> Signature {
+        let own = node.span();
+        let top = with_around(node);
+        let top = top.as_ref().unwrap_or(node);
+        let span = top.span();
+        let (mut doc, attributes) = self.above(top);
+        let mut text = String::new();
+        let mut at = span.start.0;
+        // Only what is in the definition, as it may itself be in the head of a function with a body.
+        let mut left = Vec::new();
+        let mut inner = None;
+        loop {
+            let node = inner.as_ref().unwrap_or(top);
+            let has_body = FUNCTIONS.contains(&node.kind()) || HOLDERS.contains(&node.kind());
+            if let Some(body) = node.child_span("body").filter(|_| has_body) {
+                if node.span() == own && doc.is_empty() {
+                    doc.extend(self.docstring(node));
+                }
+                text += &self.text[at..body.start.0];
+                at = body.end.0;
+                if body.end < span.end || VALUES.contains(&node.kind()) {
+                    let is_block = self.text[body.start.0..].starts_with('{');
+                    text += if is_block { "{…}" } else { "…" };
+                }
+            } else {
+                let first = left.len();
+                left.extend(node.children());
+                left[first..].reverse();
+            }
+            inner = left.pop();
+            if inner.is_none() {
+                break;
+            }
+        }
+        text += &self.text[at..span.end.0];
+        let lines = |said: Vec<Part>| {
+            let lines = said.iter().flat_map(|(at, said)| self.dedent(*at, said));
+            lines.collect::<Vec<_>>()
+        };
+        let text = self.dedent(span.start.0, text.trim_end());
+        Signature {
+            doc: lines(doc),
+            lines: [lines(attributes), text].concat(),
+        }
+    }
+
+    /// The comments and the attributes right above `top`, each with its offset.
+    fn above(&self, top: &WalkNode<'_>) -> (Vec<Part<'a>>, Vec<Part<'a>>) {
+        let (mut doc, mut attributes) = (Vec::new(), Vec::new());
+        let mut next = top.span().start.0;
+        let above: Vec<_> = top.parent().map_or(Vec::new(), |parent| {
+            let children = parent.children().map(|child| (child.kind(), child.span()));
+            children.take_while(|(_, at)| at.end.0 <= next).collect()
+        });
+        // Where a comment ends that is behind something else on its line, and so goes with that.
+        let mut behind = None;
+        for (kind, place) in above.into_iter().rev() {
+            // A comment may have the line break after it in it.
+            let at = place.start.0;
+            let end = at + self.text[at..place.end.0].trim_end().len();
+            if self.text[end..next].matches('\n').count() > 1 {
+                break;
+            }
+            next = at;
+            let is_comment = kind.ends_with("comment");
+            if is_comment && !self.indent(at).1 {
+                behind.get_or_insert(end);
+                continue;
+            }
+            let said = (at, &self.text[at..behind.take().unwrap_or(end)]);
+            if is_comment {
+                doc.push(said);
+            } else if matches!(kind, "attribute_item" | "decorator") {
+                attributes.push(said);
+            } else {
+                break;
+            }
+        }
+        doc.reverse();
+        attributes.reverse();
+        (doc, attributes)
+    }
+
+    /// The string that a function in Python starts with, and its offset.
+    fn docstring(&self, node: &WalkNode<'_>) -> Option<Part<'a>> {
+        if node.kind() != "function_definition" {
+            return None;
+        }
+        let body = node.child_span("body")?;
+        let body = node.children().find(|child| child.span() == body)?;
+        let first = body.children().find(WalkNode::is_named)?;
+        let is_string = first.kind() == "string"
+            || first.kind() == "expression_statement" && first.has_child_kind("string");
+        let text = first.text(self.text).filter(|_| is_string)?;
+        Some((first.span().start.0, text))
+    }
+
+    /// The spaces that the line of `at` starts with, and whether `at` is right after them.
+    fn indent(&self, at: usize) -> (&str, bool) {
+        let start = self.text[..at].rfind('\n').map_or(0, |at| at + 1);
+        let before = &self.text[start..at];
+        let text = before.trim_start_matches([' ', '\t']);
+        (&before[..before.len() - text.len()], text.is_empty())
+    }
+
+    /// The lines of `said`, which is at `at`, without the spaces that line of the file starts with.
+    fn dedent(&self, at: usize, said: &str) -> Vec<String> {
+        let (indent, _) = self.indent(at);
+        let lines = said.lines();
+        lines
+            .map(|line| line.strip_prefix(indent).unwrap_or(line).to_owned())
             .collect()
     }
 
@@ -354,6 +570,21 @@ impl<'a> Code<'a> {
     }
 }
 
+/// The outermost node that is still about the definition at `node` alone, when that is another one.
+fn with_around<'tree>(node: &WalkNode<'tree>) -> Option<WalkNode<'tree>> {
+    let mut top: Option<WalkNode<'tree>> = None;
+    while let Some(parent) = top.as_ref().unwrap_or(node).parent() {
+        let kind = top.as_ref().unwrap_or(node).kind();
+        // One that holds several of them is not about this one.
+        let same = parent.children().filter(|child| child.kind() == kind);
+        if !AROUND.contains(&parent.kind()) || same.count() > 1 {
+            break;
+        }
+        top = Some(parent);
+    }
+    top
+}
+
 fn flatten(symbols: Vec<Symbol>, found: &mut Vec<Found>) {
     for symbol in symbols {
         found.push(Found {
@@ -444,6 +675,208 @@ fn last() {}
         ];
         assert_eq!(found, all);
         assert_eq!((names[3].first, names[3].last), (8, 13));
+    }
+
+    fn signature(path: &str, text: &str, name: &str) -> (String, String) {
+        let code = Code::parse(&mut ParserPool::new(), path, text).unwrap();
+        let mut outlines = OutlineExtractor::new();
+        let names = code.names(&mut outlines);
+        let line = names.iter().find(|found| found.name == name).unwrap().line;
+        let mut found = code.signatures(&mut outlines, name, &[line]);
+        let found = found.remove(0).unwrap();
+        (found.doc.join("\n"), found.lines.join("\n"))
+    }
+
+    #[test]
+    fn a_signature_is_what_is_defined_without_its_body() {
+        let rust = "\
+fn before() {} // not about it
+/// What it does,
+/// on two lines.
+#[must_use]
+pub fn long(
+    a: u8,
+) -> u8
+where
+    u8: Copy,
+{
+    a
+}
+
+// Far away.
+
+mod inner {
+    /* one
+       two */
+    #[derive(Clone)]
+    // three
+    pub struct Has {
+        /// A field.
+        a: u8,
+    }
+    fn cut() { fn deep(b: u8) { c() } }
+    trait Can {
+        fn it(&self) { d() }
+        fn not(&self);
+    }
+    enum One { Two(u8), Three }
+    const N: [u8; 2] = [
+        1, 2,
+    ];
+}
+";
+        let python = "\
+class A:
+    x = 1
+
+    # Above.
+    @once
+    def a(self):
+        b()
+
+    def c(self):
+        \"\"\"Says
+        so.\"\"\"
+        d()
+";
+        let script = "\
+/** Adds. */
+export const add = (a: number) => {
+  return a;
+};
+const one = 1, two = () => 2;
+export class B {
+  c(): void { d(); }
+}
+";
+        let go = "package a\n\n// One is.\nfunc One(a int) {\n\tb()\n}\n\n// Four is.\ntype Four struct {\n\tc int\n}\n";
+        for (path, text, name, doc, said) in [
+            (
+                "a.rs",
+                rust,
+                "long",
+                "/// What it does,\n/// on two lines.",
+                "#[must_use]\npub fn long(\n    a: u8,\n) -> u8\nwhere\n    u8: Copy,",
+            ),
+            ("a.rs", rust, "inner", "", "mod inner"),
+            (
+                "a.rs",
+                rust,
+                "Has",
+                "/* one\n   two */\n// three",
+                "#[derive(Clone)]\npub struct Has {\n    /// A field.\n    a: u8,\n}",
+            ),
+            ("a.rs", rust, "cut", "", "fn cut()"),
+            ("a.rs", rust, "deep", "", "fn deep(b: u8)"),
+            (
+                "a.rs",
+                rust,
+                "Can",
+                "",
+                "trait Can {\n    fn it(&self) {…}\n    fn not(&self);\n}",
+            ),
+            ("a.rs", rust, "Two", "", "Two(u8)"),
+            ("a.rs", rust, "N", "", "const N: [u8; 2] = [\n    1, 2,\n];"),
+            (
+                "a.py",
+                python,
+                "A",
+                "",
+                "class A:\n    x = 1\n\n    # Above.\n    @once\n    def a(self):\n        …\n\n    def c(self):",
+            ),
+            ("a.py", python, "a", "# Above.", "@once\ndef a(self):"),
+            ("a.py", python, "c", "\"\"\"Says\nso.\"\"\"", "def c(self):"),
+            (
+                "a.ts",
+                script,
+                "add",
+                "/** Adds. */",
+                "export const add = (a: number) => {…};",
+            ),
+            (
+                "a.ts",
+                script,
+                "B",
+                "",
+                "export class B {\n  c(): void {…}\n}",
+            ),
+            ("a.go", go, "One", "// One is.", "func One(a int)"),
+            (
+                "a.go",
+                go,
+                "Four",
+                "// Four is.",
+                "type Four struct {\n\tc int\n}",
+            ),
+            (
+                "a.c",
+                "/* Says. */\nstatic int\nsay(int a)\n{\n  return a;\n}\n",
+                "say",
+                "/* Says. */",
+                "static int\nsay(int a)",
+            ),
+            ("a.sh", "# Runs.\na() {\n  b\n}\n", "a", "# Runs.", "a()"),
+            // In the head of a function, whose body comes after it.
+            (
+                "a.ts",
+                "function open(opts: { onDone(): void }) { b(); }\n",
+                "onDone",
+                "",
+                "onDone(): void",
+            ),
+            (
+                "a.js",
+                "function f(a = function g() { b(); }, c = class D { e() { b(); } }) { b(); }\n",
+                "g",
+                "",
+                "function g() {…}",
+            ),
+            (
+                "a.js",
+                "function f(a = function g() { b(); }, c = class D { e() { b(); } }) { b(); }\n",
+                "D",
+                "",
+                "class D { e() {…} }",
+            ),
+            (
+                "a.c",
+                "int f(struct S { int a; } s) { return 1; }\n",
+                "S",
+                "",
+                "struct S { int a; }",
+            ),
+            (
+                "a.rs",
+                "fn f(a: [u8; { const N: usize = 1; N }]) { b() }\n",
+                "N",
+                "",
+                "const N: usize = 1;",
+            ),
+            (
+                "a.ts",
+                "class A {\n  a() {} // not about it\n  /** Says. */\n  @Input() // why\n  @Other()\n  deco() { b(); }\n  /** One. */ @Input() line() {}\n}\n",
+                "deco",
+                "/** Says. */",
+                "@Input() // why\n@Other()\ndeco()",
+            ),
+            (
+                "a.ts",
+                "class A {\n  /** One. */ @Input() line() {}\n}\n",
+                "line",
+                "/** One. */",
+                "@Input()\nline()",
+            ),
+            (
+                "a.rs",
+                "fn a() {} // not about it\n/// Says.\n#[allow(dead_code)] // why\n#[inline] /* and */ // so\nfn b() {}\n",
+                "b",
+                "/// Says.",
+                "#[allow(dead_code)] // why\n#[inline] /* and */ // so\nfn b()",
+            ),
+        ] {
+            let expected = (doc.to_owned(), said.to_owned());
+            assert_eq!(signature(path, text, name), expected, "{path}: {name}");
+        }
     }
 
     #[test]

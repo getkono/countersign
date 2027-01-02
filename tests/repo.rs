@@ -4652,6 +4652,65 @@ fn outline_goes_on_when_a_file_is_where_a_folder_was() {
     assert!(said.contains("fn some   3"), "{said}");
 }
 
+#[test]
+fn define_prints_what_a_name_is() {
+    let repo = linked();
+    let define = |name| repo.cli(&["define", name]);
+    let far = "b/deep/far.rs:3  fn\n  pub fn far()\n";
+    assert_eq!(define("far"), (0, far.to_owned()));
+    let make = |line, side| format!("b/sides.rs:{line}  fn in {side}\n  fn make()\n");
+    let both = format!("{}\n{}", make(3, "Left"), make(6, "Right"));
+    assert_eq!(define("make"), (0, both.clone()));
+    for (name, said) in [
+        ("Left::make", make(3, "Left")),
+        ("a::Right::make", make(6, "Right")),
+        // There is no such thing in it, as with what it has from a trait.
+        ("far::make", both),
+    ] {
+        assert_eq!(define(name), (0, said), "{name}");
+    }
+    for (name, why) in [
+        ("String", "No definition of String in this repository."),
+        (
+            "String::make",
+            "make is defined here, but no definition, file or folder is called String, so String::make may be from elsewhere.",
+        ),
+        ("x\u{202e}", "No definition of x⟨U+202E⟩ in"),
+        ("", "No definition of"),
+    ] {
+        let (code, said) = define(name);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(why), "{said}");
+    }
+
+    // As it is on disk, with what a terminal hides spelled out, and the nearest first.
+    repo.write(
+        "a/new.rs",
+        "/// A \u{202e}doc.\n///\n#[inline]\npub fn far(\n\ta: u8,\n) {\n    a\n}\n",
+    );
+    let new = "\
+a/new.rs:4  fn
+  /// A ⟨U+202E⟩doc.
+  ///
+  #[inline]
+  pub fn far(
+  ⇥   a: u8,
+  )
+";
+    let from = |folder: &str| {
+        let out = repo.program(&repo.root().join(folder));
+        let out = { out }.args(["define", "far"]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(from("a"), format!("{new}\n{far}"));
+    assert_eq!(from("b"), format!("{far}\n{new}"));
+
+    repo.write("b/large.rs", &"// far\n".repeat(200_000));
+    let (code, said) = define("far");
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("not searched for definitions"), "{said}");
+}
+
 /// Press a key that needs the names of the code, until they have been read.
 fn press_with_names(app: &mut App, code: KeyCode) -> String {
     for _ in 0..600 {
@@ -4729,6 +4788,219 @@ fn a_name_leads_to_its_definition_and_back() {
         said.contains(" a/one.rs ") && said.contains("nowhere to go back"),
         "{said}"
     );
+}
+
+/// Click with the right button, until the names have been read.
+fn right_click(app: &mut App, text: &str) -> String {
+    for _ in 0..600 {
+        let at = find(&screen(app), text);
+        mouse(app, MouseEventKind::Down(MouseButton::Right), at);
+        let said = screen(app);
+        if !said.contains("Still reading") {
+            return said;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the names are not read");
+}
+
+/// A function whose definition names two others.
+fn explained() -> (Fixture, App) {
+    let repo = Fixture::new("sha256");
+    repo.write(
+        "a/one.rs",
+        "fn one() {\n    far(Near::new());\n    String::new();\n    gone()\n}\n",
+    );
+    repo.write(
+        "b/far.rs",
+        "/// Takes a [`Near`].\n#[inline]\npub fn far(\n    near: crate::near::Near,\n    rest: std::fs::Near,\n) -> u8 {\n    hidden()\n}\n",
+    );
+    repo.write(
+        "b/near.rs",
+        "/// Is close to `far`.\npub struct Near {\n    at: u8,\n}\nimpl Near {\n    fn new() -> Self {}\n}\n",
+    );
+    repo.commit("explained");
+    let mut app = checkout(&repo);
+    press(&mut app, "nnn\n");
+    (repo, app)
+}
+
+#[test]
+fn a_right_click_on_a_name_shows_what_defines_it() {
+    let (_repo, mut app) = explained();
+    let said = right_click(&mut app, "far(Near");
+    assert_eq!(app.state(), Doing::Define, "{said}");
+    for part in [
+        "╭─ far ─",
+        "b/far.rs:3  fn ",
+        "/// Takes a [`Near`].",
+        "#[inline]",
+        "pub fn far(",
+        "near: crate::near::Near,",
+        ") -> u8 ",
+        "enter to go there",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("hidden()"), "{said}");
+
+    // A name in it opens in its place, and there is a way back. Nothing leads to the other `Near`.
+    click(&mut app, "Near,");
+    let said = screen(&mut app);
+    for part in ["╭─ Near ─", "b/near.rs:2  type", "at: u8,"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    ctrl(&mut app, 'o');
+    let (row, column) = find(&screen(&mut app), "fs::Near");
+    let left = MouseEventKind::Down(MouseButton::Left);
+    mouse(&mut app, left, (row, column + 5));
+    assert!(screen(&mut app).contains("╭─ far ─"));
+    assert_eq!(app.state(), Doing::Define);
+    // The right button does the same there.
+    right_click(&mut app, "Near`]");
+    assert!(screen(&mut app).contains("╭─ Near ─"));
+
+    // A place opens the file, and a click outside of the box closes it.
+    click(&mut app, "b/near.rs:2");
+    assert_eq!(app.state(), Doing::File);
+    assert!(screen(&mut app).contains(" b/near.rs "));
+    ctrl(&mut app, 'o');
+    assert!(screen(&mut app).contains(" a/one.rs "));
+    right_click(&mut app, "far(Near");
+    mouse(&mut app, left, (1, 0));
+    assert_eq!(app.state(), Doing::File);
+
+    // Beside the tree it does not open the file.
+    press(&mut app, "q");
+    right_click(&mut app, "far(Near");
+    assert_eq!(app.state(), Doing::Define);
+    press(&mut app, "q");
+    assert_eq!(app.state(), Doing::Tree);
+}
+
+#[test]
+fn p_shows_the_chosen_name_and_tab_goes_through_what_it_names() {
+    let (_repo, mut app) = explained();
+    press(&mut app, "p");
+    assert!(screen(&mut app).contains("Choose a name first"));
+    click(&mut app, "far(Near");
+    let said = press_with_names(&mut app, KeyCode::Char('p'));
+    assert!(said.contains("╭─ far ─"), "{said}");
+    // The place, the comment, and the type.
+    press(&mut app, "\t\t\n");
+    let said = screen(&mut app);
+    assert!(said.contains("╭─ Near ─"), "{said}");
+    press(&mut app, "\t\n");
+    assert!(screen(&mut app).contains("╭─ far ─"));
+    for name in ["Near", "far"] {
+        app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(screen(&mut app).contains(&format!("╭─ {name} ─")));
+    }
+    app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert!(screen(&mut app).contains("the name you began with"));
+    assert_eq!(app.state(), Doing::Define);
+    // It is still at the type, so after it comes the place again.
+    press(&mut app, "\t\n");
+    assert_eq!(app.state(), Doing::File);
+    assert!(screen(&mut app).contains(" b/far.rs "));
+
+    // The outline has a chosen name too.
+    ctrl(&mut app, 'o');
+    press(&mut app, "op");
+    assert!(screen(&mut app).contains("╭─ one ─"));
+    press(&mut app, "p");
+    assert_eq!(app.state(), Doing::Outline);
+}
+
+#[test]
+fn a_name_from_elsewhere_has_a_line_and_no_box() {
+    let (_repo, mut app) = explained();
+    for (name, said) in [
+        ("String", "No definition of String in this repository."),
+        (
+            "new();",
+            "new is defined here, but no definition, file or folder is called String",
+        ),
+        ("gone()", "No definition of gone in this repository."),
+    ] {
+        let screen = right_click(&mut app, name);
+        assert!(screen.contains(said), "{screen}");
+        assert_eq!(app.state(), Doing::File);
+    }
+    let said = right_click(&mut app, "new());");
+    assert!(said.contains("b/near.rs:6  fn in Near"), "{said}");
+}
+
+#[test]
+fn a_long_definition_scrolls_and_wraps() {
+    let repo = Fixture::new("sha256");
+    let fields: String = (0..40).map(|n| format!("    f{n}: u8,\n")).collect();
+    let long = "x".repeat(120);
+    repo.write(
+        "a/one.rs",
+        &format!("fn one(_: Long) {{}}\nstruct Long {{\n{fields}    {long}: one::Long,\n    end: one,\n}}\n"),
+    );
+    repo.write("b/many.rs", &"fn many() {}\n".repeat(23));
+    repo.commit("long");
+    let mut app = checkout(&repo);
+    press(&mut app, "nnn\n");
+    let said = right_click(&mut app, "Long)");
+    assert!(
+        said.contains("for more") && said.contains("f0: u8") && !said.contains("end: one"),
+        "{said}"
+    );
+    press(&mut app, "G");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("end: one") && !said.contains("f0: u8"),
+        "{said}"
+    );
+    mouse(&mut app, MouseEventKind::ScrollUp, (10, 50));
+    assert!(!screen(&mut app).contains("end: one"));
+    // Choosing a link brings it on the screen, also where its line takes more rows.
+    press(&mut app, "g\t");
+    let said = screen(&mut app);
+    assert!(
+        said.contains("one::Long") && !said.contains("f0: u8"),
+        "{said}"
+    );
+    click(&mut app, "one::Long");
+    assert!(screen(&mut app).contains("╭─ one ─"));
+    // Nothing is too small to draw.
+    for (width, height) in [(1, 1), (9, 3), (12, 24)] {
+        screen_of(&mut app, width, height);
+    }
+
+    let (code, said) = repo.cli(&["define", "many"]);
+    assert_eq!((code, said.matches("fn many()").count()), (0, 23));
+    repo.write("a/one.rs", "fn one() { many() }\n");
+    repo.commit("many");
+    let mut app = checkout(&repo);
+    press(&mut app, "nnn\n");
+    right_click(&mut app, "many()");
+    press(&mut app, "G");
+    let said = screen(&mut app);
+    assert!(said.contains("many: 23 definitions"), "{said}");
+    assert!(said.contains("and 3 more, which"), "{said}");
+}
+
+#[test]
+fn a_definition_closes_when_a_file_it_led_through_changes() {
+    for path in ["a/one.rs", "b/far.rs", "b/near.rs", "b/other.rs"] {
+        let (repo, mut app) = explained();
+        right_click(&mut app, "far(Near");
+        click(&mut app, "Near,");
+        assert!(screen(&mut app).contains("╭─ Near ─"));
+        let text = fs::read_to_string(repo.root().join(path)).unwrap_or_default();
+        repo.write(path, &format!("{text}// more\n"));
+        repo.commit("edit");
+        update(&repo, &mut app);
+        let expected = match path {
+            "b/other.rs" => Doing::Define,
+            _ => Doing::Closed,
+        };
+        assert_eq!(app.state(), expected, "{path}");
+    }
 }
 
 #[test]
@@ -6162,7 +6434,8 @@ fn next_state(state: Doing) -> Option<Doing> {
         Doing::Help => Doing::Version,
         Doing::Version => Doing::Reason,
         Doing::Reason => Doing::Pick,
-        Doing::Pick => Doing::Note,
+        Doing::Pick => Doing::Define,
+        Doing::Define => Doing::Note,
         Doing::Note => Doing::Tier,
         Doing::Tier => Doing::Confirm,
         Doing::Confirm => Doing::Signers,
@@ -6204,7 +6477,9 @@ fn next_action(action: Action) -> Option<Action> {
         Action::Name { .. } => Action::Change { forward: true },
         Action::Change { .. } => Action::Line(0),
         Action::Line(_) => Action::Uses,
-        Action::Uses => Action::Outline,
+        Action::Uses => Action::Define,
+        Action::Define => Action::DefineAt { row: 0, column: 0 },
+        Action::DefineAt { .. } => Action::Outline,
         Action::Outline => Action::MoveOutline(1),
         Action::MoveOutline(_) => Action::Fold,
         Action::Fold => Action::Note,
@@ -6266,7 +6541,7 @@ fn doing(repo: &Fixture, state: Doing) -> App {
     // The first line is what was taken out, which takes no note.
     let keys = match state {
         Doing::Tree | Doing::Trust => "",
-        Doing::File => "lj",
+        Doing::File | Doing::Define => "lj",
         Doing::Outline => "ljo",
         Doing::Help => "?",
         Doing::Version => "V",
@@ -6285,6 +6560,10 @@ fn doing(repo: &Fixture, state: Doing) -> App {
         Doing::Closed => "w",
     };
     press(&mut app, keys);
+    if state == Doing::Define {
+        click(&mut app, "one() { ");
+        press_with_names(&mut app, KeyCode::Char('p'));
+    }
     if state == Doing::Closed {
         let text = fs::read_to_string(repo.root().join("a/one.rs")).unwrap();
         repo.write("a/one.rs", &(text + "// more\n"));
@@ -6311,7 +6590,8 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
             | Action::OpenAll
             | Action::CloseAll
             | Action::Select(_)
-            | Action::ScrollTree(_),
+            | Action::ScrollTree(_)
+            | Action::DefineAt { .. },
         ) => stays,
         (File, Action::Close) => to(Tree),
         (Outline, Action::Close | Action::Accept | Action::Seek { .. }) => to(File),
@@ -6324,6 +6604,8 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
             | Action::Point { .. }
             | Action::Name { .. }
             | Action::Uses
+            | Action::Define
+            | Action::DefineAt { .. }
             | Action::Fold
             | Action::Aside
             | Action::ScrollAside(_),
@@ -6361,9 +6643,11 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
 
         (Difference, Action::Close) => to(History),
         (Ask, Action::Close) => to(Signers),
-        (Pick | Note | Search, Action::Close) => to(File),
+        (Pick | Define | Note | Search, Action::Close) => to(File),
         (_, Action::Close) => to(Tree),
-        (Help | Confirm | Trust, Action::Scroll(_)) => stays,
+        (Define, Action::Accept | Action::Choose(_)) => to(File),
+        (Define, Action::Name { .. } | Action::Back) => stays,
+        (Help | Define | Confirm | Trust, Action::Scroll(_)) => stays,
         (Reason | Note | Search | Ask, Action::Type(_) | Action::Erase) => stays,
         (Reason, Action::Accept) => to(Tree),
         (Note | Search | Pick, Action::Accept) | (Pick, Action::Choose(_) | Action::Delete) => {
@@ -6464,7 +6748,10 @@ fn a_pull_closes_only_what_is_about_something_it_changed() {
         assert_eq!(app.state(), now);
         // The title has the commit, and the history the new one.
         let box_of = |said: &str| {
-            let rows = said.lines().skip(1).map(str::to_owned);
+            // The names are read again, and until then the outline beside that box has no numbers.
+            let rows = said.lines().skip(1);
+            let rows = rows.filter(|row| now != Doing::Define || row.contains("│   │"));
+            let rows = rows.map(str::to_owned);
             rows.collect::<Vec<_>>().join("\n")
         };
         let after = screen(&mut app);
@@ -6475,6 +6762,7 @@ fn a_pull_closes_only_what_is_about_something_it_changed() {
                 (
                     Doing::Reason
                     | Doing::Pick
+                    | Doing::Define
                     | Doing::Note
                     | Doing::Tier
                     | Doing::Confirm

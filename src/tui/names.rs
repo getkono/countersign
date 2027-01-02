@@ -123,7 +123,7 @@ impl App {
     }
 
     /// The file that `said`, a path in the open file, names. It may start at any folder above.
-    fn file_at(&self, said: &str) -> Option<usize> {
+    pub(super) fn file_at(&self, said: &str) -> Option<usize> {
         let from = &self.nodes[self.selected].path;
         find_file(&self.files, from, said)
     }
@@ -178,10 +178,7 @@ impl App {
         let Some(index) = self.index() else {
             return;
         };
-        let owner = match picked.owner() {
-            Some("self" | "Self") => self.owner_here(),
-            owner => owner.map(str::to_owned),
-        };
+        let owner = self.owner_of(&picked);
         let from = self.nodes[self.selected].path.clone();
         let mut places = index.defined(&name, owner.as_deref(), &from);
         let shown = visible_line(&name);
@@ -243,6 +240,14 @@ impl App {
         self.pick(title, name, places, at.unwrap_or(0));
     }
 
+    /// What the code says the chosen name belongs to.
+    pub(super) fn owner_of(&mut self, picked: &Picked) -> Option<String> {
+        match picked.owner() {
+            Some("self" | "Self") => self.owner_here(),
+            owner => owner.map(str::to_owned),
+        }
+    }
+
     /// What `self` is where the reader is.
     fn owner_here(&mut self) -> Option<String> {
         let line = self.text()?.number()?;
@@ -299,7 +304,7 @@ impl App {
         Flow::Stay
     }
 
-    fn jump_to(&mut self, place: &Place, name: &str) {
+    pub(super) fn jump_to(&mut self, place: &Place, name: &str) {
         if let Some(node) = self.files.get(&place.path).copied() {
             self.jump(node, place.line, name);
         } else {

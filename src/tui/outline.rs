@@ -143,20 +143,26 @@ impl App {
         }
     }
 
+    /// The chosen name, when code can use it by that.
+    pub(super) fn outlined_name(&mut self) -> Option<Name> {
+        let name = self.outline().get(self.outline_list.at).cloned()?;
+        if name.can_be_used() {
+            return Some(name);
+        }
+        let text = format!(
+            "Code does not use {} by its name.",
+            visible_line(&name.name)
+        );
+        self.message = Some((AMBER, text));
+        None
+    }
+
     /// List where the chosen name is used.
     pub(super) fn list_outlined_uses(&mut self) {
-        let Some(name) = self.outline().get(self.outline_list.at).cloned() else {
+        let Some(name) = self.outlined_name() else {
             return;
         };
-        if name.can_be_used() {
-            self.list_uses_of(name.name, Some(name.line));
-        } else {
-            let text = format!(
-                "Code does not use {} by its name.",
-                visible_line(&name.name)
-            );
-            self.message = Some((AMBER, text));
-        }
+        self.list_uses_of(name.name, Some(name.line));
     }
 
     /// Draw the outline of the selected file, if there is one, and return what is left of `area`.

@@ -93,11 +93,21 @@ lines have that name, the one that defines it included. `u` lists them.
 and the numbers. With `--uses NAME` it lists the lines that have that name of the outline instead. It exits 2 when
 it does not know the language.
 
+Click a name with the right button to see what it is, without going there: where it is defined, the comment above
+it, and its signature. `p` does that for the chosen name, in the outline too. The names in the box that are defined
+in this repository can be clicked as well, or chosen with `tab` and `enter`, and so can the place. `backspace` goes
+back to the name before. Functions have no body there. Types have all of their fields.
+
+`countersign define NAME` prints the same of the files as they are on disk, and `OWNER::NAME` only what is in that
+owner, if there is any. It exits 2 when nothing here defines the name, or when nothing here is called like the
+owner. That may then be another name for this code, so ask for the name alone.
+
 | Key | In an open file |
 | --- | --- |
 | `z` | Fold every function body, so you can read the signatures first. `enter` opens one |
 | `tab`, `shift-tab` | Choose the next or previous name, in code or in a comment |
 | `enter` | Go to where that name is defined, or to the file it names |
+| `p` | See what that name is, without going there |
 | `u` | List where it is used, tests included |
 | `ctrl-o` | Go back to before the jump |
 | `b` | Compare with any version that was ever signed, instead of the last audit |
@@ -108,7 +118,7 @@ it does not know the language.
 | `e` | Open your editor at this line |
 
 Names are found by their spelling, without a language server. Two things with the same name are both listed,
-and a name from a dependency has no definition here.
+and a name from the standard library or a dependency has no definition here. Only a line in the status says so.
 
 `e` runs `$VISUAL` or `$EDITOR`. One with a window of its own, like VS Code or Zed, opens beside the review, and
 what you save shows up there. One for the terminal takes the screen until you leave it. To have that beside the

@@ -11,7 +11,7 @@ use countersign_core::visible::{in_word, visible_line};
 use karet_syntax::OutlineExtractor;
 use karet_treesitter::ParserPool;
 
-use crate::code::{Code, Name, runs};
+use crate::code::{Code, Name, Signature, runs};
 
 /// Larger files are data. They are left out, and `Index::skipped` says how many.
 const LARGEST: u64 = 1 << 20;
@@ -52,6 +52,29 @@ impl Place {
     }
 }
 
+/// A place where a name is defined, and what that says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Definition {
+    pub place: Place,
+    pub signature: Signature,
+}
+
+/// What a name here is.
+pub struct Explained {
+    /// Where it is defined, the nearest first.
+    pub found: Vec<Definition>,
+    /// How many more there are.
+    pub more: usize,
+}
+
+/// What to look for, when a name is given as `Owner::name`: the name, and the last owner before it.
+pub fn named(said: &str) -> (&str, Option<&str>) {
+    match said.rsplit_once("::") {
+        Some((owner, name)) => (name, owner.rsplit("::").next()),
+        None => (said, None),
+    }
+}
+
 pub struct Index {
     sources: Vec<Source>,
     names: HashMap<String, Vec<Site>>,
@@ -64,11 +87,12 @@ pub struct Index {
 impl Index {
     /// The same of every file as it is on disk, without those that git ignores.
     ///
-    /// The file at `asked` is in it also when git ignores it or it is large.
-    pub fn on_disk(repo: &Repo, asked: &str) -> Result<Self> {
-        let asked = without_links(repo, asked).unwrap_or_else(|| asked.to_owned());
+    /// A file at `asked` is in it also when git ignores it or it is large.
+    pub fn on_disk(repo: &Repo, asked: Option<&str>) -> Result<Self> {
+        let real = |path: &str| without_links(repo, path).unwrap_or_else(|| path.to_owned());
+        let asked = asked.map(real);
         let mut paths: BTreeSet<String> = repo.files()?.into_iter().collect();
-        paths.insert(asked.clone());
+        paths.extend(asked.clone());
         let entry = |path: &String| Entry {
             path: path.clone(),
             mode: String::new(),
@@ -76,7 +100,7 @@ impl Index {
             sha256: None,
         };
         let entries: Vec<Entry> = paths.iter().map(entry).collect();
-        Self::build(repo, &entries, &paths, Some(&asked))
+        Self::build(repo, &entries, &paths, asked.as_deref())
     }
 
     /// Read `entries`, those in `uncommitted` from the working tree.
@@ -205,6 +229,11 @@ impl Index {
     ///
     /// With `of`, what the code says it belongs to, only the ones in that, if there are any.
     pub fn defined(&self, name: &str, of: Option<&str>, from: &str) -> Vec<Place> {
+        let sites = self.sites(name, of, from).into_iter();
+        sites.map(|site| self.place(site)).collect()
+    }
+
+    fn sites(&self, name: &str, of: Option<&str>, from: &str) -> Vec<&Site> {
         let sites = self.names.get(name).map_or(&[][..], Vec::as_slice);
         let belongs = |site: &&Site| {
             of.is_some_and(|of| {
@@ -226,17 +255,95 @@ impl Index {
                 site.line,
             )
         });
-        let place = |site: &Site| {
-            let Source { path, text } = &self.sources[site.file];
-            Place {
-                path: path.clone(),
-                line: site.line,
-                kind: site.kind,
-                within: site.within.clone(),
-                text: text.lines().nth(site.line - 1).unwrap_or("").to_owned(),
-            }
+        found
+    }
+
+    fn place(&self, site: &Site) -> Place {
+        let Source { path, text } = &self.sources[site.file];
+        Place {
+            path: path.clone(),
+            line: site.line,
+            kind: site.kind,
+            within: site.within.clone(),
+            text: text.lines().nth(site.line - 1).unwrap_or("").to_owned(),
+        }
+    }
+
+    /// The same, at most `most` of them, with what each definition says. Or else why there is nothing to
+    /// say, as for a name from the standard library or a dependency.
+    pub fn explained(
+        &self,
+        name: &str,
+        of: Option<&str>,
+        from: &str,
+        most: usize,
+    ) -> Result<Explained, String> {
+        let shown = visible_line(name);
+        if !self.has(name) {
+            return Err(format!("No definition of {shown} in this repository."));
+        }
+        // Those of the same name here are about something else then, as far as one can tell.
+        if let Some(of) = of.filter(|of| !self.knows(of)) {
+            let of = visible_line(of);
+            return Err(format!(
+                "{shown} is defined here, but no definition, file or folder is called {of}, \
+                 so {of}::{shown} may be from elsewhere."
+            ));
+        }
+        let mut sites = self.sites(name, of, from);
+        let more = sites.len().saturating_sub(most);
+        sites.truncate(most);
+        let places = sites.into_iter().map(|site| self.place(site)).collect();
+        let found = self.signed(name, places);
+        Ok(Explained { found, more })
+    }
+
+    /// Whether code here may mean something of its own by `owner::`.
+    pub fn knows(&self, owner: &str) -> bool {
+        let is_named = |path: &str| {
+            let mut parts = path.split('/');
+            let file = parts.next_back().unwrap_or_default();
+            let stem = file.split('.').next().unwrap_or_default();
+            parts
+                .chain([stem])
+                .any(|part| part.replace('-', "_") == owner)
         };
-        found.into_iter().map(place).collect()
+        let mut sites = self.names.values().flatten();
+        ["crate", "self", "Self", "super"].contains(&owner)
+            || self.has(owner)
+            || sites.any(|site| site.within.as_deref() == Some(owner))
+            || self.sources.iter().any(|source| is_named(&source.path))
+    }
+
+    /// `places`, where `name` is defined, with what each says.
+    fn signed(&self, name: &str, places: Vec<Place>) -> Vec<Definition> {
+        // Each file is read once, however many there are in it.
+        let mut by_file: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (at, place) in places.iter().enumerate() {
+            by_file.entry(&place.path).or_default().push(at);
+        }
+        let (mut pool, mut outlines) = (ParserPool::new(), OutlineExtractor::new());
+        let mut found: Vec<Option<Signature>> = vec![None; places.len()];
+        for (path, wanted) in by_file {
+            let source = self.sources.iter().find(|source| source.path == path);
+            let code = source.and_then(|source| Code::parse(&mut pool, path, &source.text));
+            let lines: Vec<usize> = wanted.iter().map(|at| places[*at].line).collect();
+            let said = code.map_or(Vec::new(), |code| {
+                code.signatures(&mut outlines, name, &lines)
+            });
+            for (at, said) in wanted.into_iter().zip(said) {
+                found[at] = said;
+            }
+        }
+        let with = |(place, signature): (Place, Option<Signature>)| {
+            // One line is better than none.
+            let signature = signature.unwrap_or_else(|| Signature {
+                doc: Vec::new(),
+                lines: vec![place.text.trim().to_owned()],
+            });
+            Definition { place, signature }
+        };
+        places.into_iter().zip(found).map(with).collect()
     }
 }
 
