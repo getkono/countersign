@@ -795,7 +795,10 @@ impl App {
 
     /// Do what `key` means now.
     pub fn key(&mut self, key: KeyEvent) -> Flow {
-        self.message = None;
+        // Whoever types or answers in the status line may not have read what came in beside that.
+        if !self.asks_in_status() {
+            self.message = None;
+        }
         let action = self.on_key(key);
         action.map_or(Flow::Stay, |action| self.apply(action))
     }
@@ -1019,7 +1022,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => 0,
             _ => return Flow::Stay,
         };
-        if by == 0 {
+        if by == 0 && !self.asks_in_status() {
             self.message = None;
         }
         let action = self.on_mouse(Position::new(mouse.column, mouse.row), by);
@@ -1416,20 +1419,31 @@ impl App {
         }
     }
 
+    /// Whether what is open is in the status line, where a message has to share the room.
+    fn asks_in_status(&self) -> bool {
+        matches!(self.mode, Mode::Search(_) | Mode::Leave)
+    }
+
     /// What there is to say about the selected file, or about the last key.
     fn status(&self) -> Line<'static> {
-        if let Mode::Search(search) = &self.mode {
-            let typed = visible_line(&search.typed);
-            return if search.is_found {
-                format!(" /{typed}").fg(ACCENT).into()
-            } else {
-                format!(" /{typed}  is not here").fg(RED).into()
-            };
-        }
-        if matches!(self.mode, Mode::Leave) {
-            return " Quit without signing what you marked? y to quit"
-                .fg(AMBER)
-                .into();
+        let asked = match &self.mode {
+            Mode::Search(search) => {
+                let typed = visible_line(&search.typed);
+                Some(if search.is_found {
+                    format!(" /{typed}").fg(ACCENT)
+                } else {
+                    format!(" /{typed}  is not here").fg(RED)
+                })
+            }
+            Mode::Leave => Some(" Quit without signing what you marked? y to quit".fg(AMBER)),
+            _ => None,
+        };
+        if let Some(asked) = asked {
+            let mut line = Line::from(asked);
+            if let Some((color, message)) = &self.message {
+                line.push_span(format!("  {message}").fg(*color));
+            }
+            return line;
         }
         if let Some((color, message)) = &self.message {
             return format!(" {message}").fg(*color).into();
