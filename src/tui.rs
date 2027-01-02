@@ -587,7 +587,7 @@ impl App {
         if asked.kind == Kind::Withdraw && file.audited != asked.audited {
             return Some(format!("The last audit of {path} is another one now"));
         }
-        let problem = self.refusal(asked.kind, file)?;
+        let problem = self.refusal(asked.kind, file)?.trim_end_matches('.');
         Some(format!("{path} cannot be marked: {problem}"))
     }
 
@@ -595,10 +595,7 @@ impl App {
     /// the files that lost their marks.
     pub fn update(&mut self, fresh: Self) -> Vec<String> {
         let shown = |app: &Self| {
-            let file = app.current().map(|(_, file)| {
-                let base = file.base().map(str::to_owned);
-                (file.entry.clone(), file.gone, base)
-            });
+            let file = app.current().map(|(_, file)| app.report.exact(file));
             (app.nodes[app.selected].path.clone(), file)
         };
         let before = shown(self);
@@ -608,13 +605,18 @@ impl App {
         let lost = self.resume(old);
         let after = shown(self);
         self.unseen |= before != after;
-        self.message = if before.0 != after.0 {
+        let mut news = Vec::new();
+        if before.0 != after.0 {
             let gone = visible_path(&before.0);
-            Some((AMBER, format!("{gone} is gone, so this is another file.")))
-        } else if !lost.is_empty() {
-            Some((AMBER, lost_marks(&lost)))
-        } else {
+            news.push(format!("{gone} is gone, so this is another file."));
+        }
+        if !lost.is_empty() {
+            news.push(lost_marks(&lost));
+        }
+        self.message = if news.is_empty() {
             message.or(self.message.take())
+        } else {
+            Some((AMBER, news.join(" ")))
         };
         lost
     }
