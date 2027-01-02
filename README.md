@@ -54,6 +54,12 @@ repository, and reads the checkout again once they are complete. Your place, you
 fit stay. A file that changed loses its mark, and the first `a` on one that changed while it was open only says
 so, so you cannot vouch for something that came in as you pressed the key.
 
+That goes on while you type a reason or a note, or look at an edit. What is open stays when the file it is about
+is still the same. Otherwise it closes and says why, and nothing you typed or confirmed there takes effect.
+
+Before it signs, it reads everything once more. When a file you marked is not what you read any more, the review
+names it, drops its mark and signs nothing.
+
 ### Reading a file
 
 A file you audited before is shown whole, with what did not change in grey. `c` goes to the next change, and
