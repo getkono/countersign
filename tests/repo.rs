@@ -4273,6 +4273,39 @@ fn the_outline_goes_to_what_is_chosen() {
     assert!(!screen_at(&mut app, 80).contains(" outline ─"));
 }
 
+#[test]
+fn outline_prints_what_a_file_defines() {
+    let repo = Fixture::new("sha256");
+    let text = "struct Top;\nenum Two {\n    One,\n}\nimpl Top {\n\n\n\n\n    fn deep() {}\n}\n";
+    repo.write("a/one.rs", text);
+    // Not committed, and a control character in a name is spelled out.
+    repo.write("a/new.toml", "[\"b\\tc\"]\n[\"d\u{202e}\"]\n");
+    repo.write("a/none.rs", "// nothing\n");
+    repo.write("a/words.txt", "fn no() {}\n");
+    repo.write("a/binary.rs", "fn no() {}\0");
+    let outline = |path| repo.cli(&["outline", path]);
+    let all = " 1  type Top\n 2  type Two\n 5  impl Top\n10    fn deep\n";
+    assert_eq!(outline("a/one.rs"), (0, all.to_owned()));
+    let (code, said) = outline("a/new.toml");
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("⟨U+202E⟩") && !said.contains('\u{202e}'),
+        "{said}"
+    );
+    let none = "a/none.rs defines nothing.\n";
+    assert_eq!(outline("a/none.rs"), (0, none.to_owned()));
+    for (path, why) in [
+        ("a/words.txt", "its language is not known"),
+        ("a/binary.rs", "is a binary file"),
+        ("a/gone.rs", "no file a/gone.rs"),
+        ("a", "no file a on disk"),
+    ] {
+        let (code, said) = outline(path);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(why), "{why}: {said}");
+    }
+}
+
 /// Press a key that needs the names of the code, until they have been read.
 fn press_with_names(app: &mut App, code: KeyCode) -> String {
     for _ in 0..600 {

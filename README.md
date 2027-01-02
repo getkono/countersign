@@ -82,6 +82,9 @@ there. `a` warns when a change was never all on the screen, and marks the file a
 On the right is an outline: press `o` to choose from it. The frame names the function that goes on above the
 first line you see.
 
+`countersign outline PATH` prints the outline of a file as it is on disk, with the line of each name. It exits 2
+when it does not know the language.
+
 | Key | In an open file |
 | --- | --- |
 | `z` | Fold every function body, so you can read the signatures first. `enter` opens one |
