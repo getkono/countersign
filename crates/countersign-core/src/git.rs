@@ -312,6 +312,67 @@ impl Repo {
         Ok(())
     }
 
+    /// The content of `path` that was recorded under the blob ID `id` and with this SHA-256.
+    ///
+    /// It is an error to lack it. Whoever needs to know that it is what was recorded must still check.
+    pub fn content(&self, path: &str, id: &str, sha256: Option<&str>) -> Result<Vec<u8>> {
+        let err = match self.blob(id) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => err,
+        };
+        // Under an ID of the same kind, this clone would have had it.
+        let ours = self.line(&["rev-parse", "--show-object-format"])?;
+        let Some(sha256) = sha256.filter(|_| kind(id).is_some_and(|kind| kind != ours)) else {
+            return Err(err);
+        };
+        match self.find(&BTreeSet::from([path]))?.get(sha256) {
+            Some(id) => self.blob(id),
+            None => Err(err),
+        }
+    }
+
+    /// The blob ID of everything that any commit in this clone has at `paths` or below, by its SHA-256.
+    ///
+    /// For a repository that moved to another kind of blob ID, where a record names one that nothing has any more.
+    pub fn find(&self, paths: &BTreeSet<&str>) -> Result<BTreeMap<String, String>> {
+        // Git reads one path per line, and they may be too many for a command line.
+        let paths = paths.iter().filter(|path| !path.contains('\n'));
+        let asked: String = paths.flat_map(|path| [*path, "\n"]).collect();
+        // Without any, it would be all there is.
+        if asked.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let args = [
+            "--literal-pathspecs",
+            "rev-list",
+            "--all",
+            "--full-history",
+            "--objects",
+            "--no-object-names",
+            "--stdin",
+        ];
+        let mut child = Command::new("git")
+            .current_dir(&self.root)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("could not run git")?;
+        let mut stdin = child.stdin.take().context("no stdin")?;
+        // Git reads all of this before it answers.
+        let written = stdin.write_all(format!("HEAD\n--\n{asked}").as_bytes());
+        drop(stdin);
+        let out = child.wait_with_output()?;
+        written?;
+        if !out.status.success() {
+            bail!("git rev-list failed");
+        }
+        // Commits and folders are among them, and `digests` leaves those out.
+        let ids = text(out.stdout)?.lines().map(str::to_owned).collect();
+        let found = self.digests(ids)?.into_iter();
+        Ok(found.map(|(id, sha256)| (sha256, id)).collect())
+    }
+
     pub fn blob(&self, id: &str) -> Result<Vec<u8>> {
         let missing = || {
             let id = visible_line(id);
@@ -339,6 +400,21 @@ pub fn uncommitted(status: &[u8]) -> BTreeSet<String> {
 /// Whether `id` can be a blob ID. A record may hold anything there.
 fn is_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// What git calls the kind of repository that has such IDs, or `None` when this is no whole ID.
+fn kind(id: &str) -> Option<&'static str> {
+    match id.len() {
+        40 if is_id(id) => Some("sha1"),
+        64 if is_id(id) => Some("sha256"),
+        _ => None,
+    }
+}
+
+/// Whether two blob IDs are of different kinds, so that they cannot tell whether the content is the same.
+pub(crate) fn differ_in_kind(one: &str, other: &str) -> bool {
+    let (one, other) = (kind(one), kind(other));
+    one.is_some() && other.is_some() && one != other
 }
 
 /// The answers of `git cat-file --batch`, one for each of `ids` in turn.

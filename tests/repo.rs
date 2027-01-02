@@ -261,6 +261,25 @@ impl Fixture {
         self.git(&["replace", "-f", &id(old), &id(new)]);
     }
 
+    /// Move everything that is committed to a new repository with another kind of blob ID, history included.
+    fn move_to(&self, format: &str) {
+        let (new, stream) = (self.dir.path().join("new"), self.dir.path().join("stream"));
+        let format = format!("--object-format={format}");
+        let args = ["init", "-q", "-b", "master", &format, "new"];
+        run(self.dir.path(), "git", &args);
+        let all = run(&self.root(), "git", &["fast-export", "--all"]).stdout;
+        fs::write(&stream, all).unwrap();
+        let import = Command::new("git")
+            .current_dir(&new)
+            .args(["fast-import", "--quiet"])
+            .stdin(fs::File::open(&stream).unwrap())
+            .status();
+        assert!(import.unwrap().success());
+        fs::remove_dir_all(self.root()).unwrap();
+        fs::rename(new, self.root()).unwrap();
+        self.git(&["reset", "-q", "--hard"]);
+    }
+
     /// Sign every record again after `change` to its text.
     fn rewrite_records(&self, change: impl Fn(&str) -> String) {
         for path in self.records() {
@@ -466,6 +485,225 @@ fn an_approved_list_of_signers_with_other_content_is_not_a_pass() {
         said.contains("is not the .countersign/signers.toml that was signed"),
         "{said}"
     );
+}
+
+/// A test for a repository that moves to another kind of blob ID, in both directions.
+fn moving(test: impl Fn(Fixture, &str)) {
+    for (from, to) in [("sha1", "sha256"), ("sha256", "sha1")] {
+        test(Fixture::audited(from), to);
+    }
+}
+
+#[test]
+fn audits_outlive_a_move_to_another_kind_of_blob_id() {
+    moving(|repo, to| {
+        // Two lists that are not there any more, and one that is.
+        let [alice, bob] = ["alice", "bob"].map(|name| repo.signer(name));
+        for list in [format!("{alice}{bob}"), format!("{bob}{alice}# 3\n")] {
+            repo.write(SIGNERS, &list);
+            repo.sign("alice", Kind::Audit, &[SIGNERS]);
+            repo.commit("list");
+        }
+        let before = blob_of(&repo, "a/one.rs");
+        repo.move_to(to);
+        assert_ne!(blob_of(&repo, "a/one.rs").len(), before.len());
+        assert_eq!(repo.waiting(), [""; 0]);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 0, "{said}");
+        assert!(!said.contains("refused"), "{said}");
+        assert_eq!(repo.report().changes.len(), 3);
+        let (code, said) = repo.cli(&["log"]);
+        assert_eq!(code, 0, "{said}");
+
+        // What was audited there is what a change is compared with.
+        let now = blob_of(&repo, "a/one.rs");
+        repo.write("a/one.rs", "fn one() { changed() }\n");
+        repo.commit("edit");
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+        let report = repo.report();
+        let mut files = report.files.iter();
+        let file = files.find(|file| file.entry.path == "a/one.rs").unwrap();
+        assert_eq!(file.base(), Some(&*now));
+        let shown = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+        assert!(shown.contains("-fn one() {}"), "{shown}");
+        let (_, said) = repo.cli(&["diff", "a/one.rs"]);
+        assert!(said.contains("-fn one() {}"), "{said}");
+        repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+        assert_eq!(repo.cli(&["check"]).0, 0);
+    });
+}
+
+#[test]
+fn the_signers_can_change_after_a_move_to_another_kind_of_blob_id() {
+    moving(|repo, to| {
+        let [alice, bob] = ["alice", "bob"].map(|name| repo.signer(name));
+        repo.write(SIGNERS, &format!("{alice}{bob}"));
+        repo.sign("alice", Kind::Audit, &[SIGNERS]);
+        repo.commit("list");
+        repo.move_to(to);
+        // This list is from before the move. Its change names the old ID, and the SHA-256 that settles it.
+        repo.write(SIGNERS, &bob);
+        let report = repo.report();
+        let mut files = report.files.iter();
+        let file = files.find(|file| file.entry.path == SIGNERS).unwrap();
+        let base = repo.repo().blob(file.base().unwrap()).unwrap();
+        assert_eq!(base, format!("{LIST}{alice}{bob}").as_bytes());
+        repo.sign("bob", Kind::Audit, &[SIGNERS]);
+        repo.commit("drop");
+        repo.sign_all("bob");
+        repo.commit("audit again");
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(repo.report().changes.len(), 3);
+        // Without the copies, git still has the lists.
+        fs::remove_dir_all(repo.root().join(".countersign/lists")).unwrap();
+        assert_eq!(repo.report().changes.len(), 3);
+
+        // Without the history, the copies are all there is.
+        repo.git(&["checkout", "-q", "--", ".countersign/lists"]);
+        repo.git(&["checkout", "-q", "--orphan", "alone"]);
+        repo.commit("everything");
+        repo.git(&["branch", "-q", "-D", "master"]);
+        assert_eq!(repo.report().changes.len(), 3);
+        fs::remove_dir_all(repo.root().join(".countersign/lists")).unwrap();
+        repo.commit("no copies");
+        repo.git(&["checkout", "-q", "--orphan", "bare"]);
+        repo.commit("everything else");
+        repo.git(&["branch", "-q", "-D", "alone"]);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 2, "{said}");
+    });
+}
+
+#[test]
+fn a_move_to_another_kind_of_blob_id_approves_nothing_new() {
+    // Content that was not audited, a record without a SHA-256, and one with the wrong one.
+    let wrong = |text: &str| without_sha256(text) + &format!("sha256 = \"{}\"\n", "0".repeat(64));
+    for change in [str::to_owned as fn(&str) -> String, without_sha256, wrong] {
+        let repo = Fixture::new("sha1");
+        repo.sign("alice", Kind::Audit, &[CONFIG, SIGNERS, "a/two.rs"]);
+        let others = repo.records();
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        let mut records = repo.records().into_iter();
+        let one = records
+            .find(|path| !others.contains(path) && path.extension().unwrap() == "toml")
+            .unwrap();
+        let text = fs::read_to_string(&one).unwrap();
+        let changed = change(&text);
+        repo.write_record("alice", &one, &changed);
+        if changed == text {
+            repo.write("a/one.rs", "fn one() { evil() }\n");
+        }
+        repo.commit("audit");
+        repo.move_to("sha256");
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+        assert_eq!(repo.cli(&["check"]).0, 1);
+    }
+}
+
+#[test]
+fn a_withdrawal_outlives_a_move_to_another_kind_of_blob_id() {
+    for change in [str::to_owned as fn(&str) -> String, without_sha256] {
+        let repo = Fixture::audited("sha1");
+        let audits = repo.records();
+        repo.sign("alice", Kind::Withdraw, &["a/one.rs"]);
+        let mut records = repo.records().into_iter();
+        let path = records
+            .find(|path| !audits.contains(path) && path.extension().unwrap() == "toml")
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        repo.write_record("alice", &path, &change(&text));
+        repo.commit("withdraw");
+        repo.move_to("sha256");
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains("withdrawn  a/one.rs"), "{said}");
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        assert_eq!(repo.waiting(), [""; 0]);
+    }
+}
+
+#[test]
+fn a_removed_file_is_shown_after_a_move_to_another_kind_of_blob_id() {
+    moving(|repo, to| {
+        fs::remove_file(repo.root().join("a/one.rs")).unwrap();
+        repo.commit("remove");
+        repo.move_to(to);
+        assert_eq!(repo.waiting(), ["a/one.rs"]);
+        let shown = screen(&mut App::new(repo.repo(), repo.report(), "HEAD"));
+        assert!(shown.contains("-fn one() {}"), "{shown}");
+        repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+        assert_eq!(repo.cli(&["check"]).0, 0);
+    });
+}
+
+#[test]
+fn a_submodule_needs_an_audit_after_a_move_to_another_kind_of_blob_id() {
+    let repo = Fixture::new("sha1");
+    let link = |digits: usize| {
+        let link = format!("160000,{},a/sub", "1".repeat(digits));
+        repo.git(&["update-index", "--add", "--cacheinfo", &link]);
+        repo.git(&["commit", "-q", "-m", "link"]);
+    };
+    link(40);
+    repo.sign_all("alice");
+    assert_eq!(repo.waiting(), [""; 0]);
+    // Git moves a submodule only together with the repository it is from.
+    repo.git(&["reset", "-q", "--hard", "HEAD^"]);
+    repo.commit("audit");
+    repo.move_to("sha256");
+    link(64);
+    assert_eq!(repo.waiting(), ["a/sub"]);
+}
+
+#[test]
+fn a_change_of_the_signers_names_the_sha256_of_the_list_before() {
+    both(|repo| {
+        repo.sign_all("alice");
+        repo.commit("audit");
+        let before = repo.repo().worktree_entry(SIGNERS).unwrap().unwrap();
+        let others = repo.records();
+        repo.write(
+            SIGNERS,
+            &format!("{}{}", repo.signer("alice"), repo.signer("bob")),
+        );
+        repo.sign("alice", Kind::Audit, &[SIGNERS]);
+        repo.commit("list");
+        let mut records = repo.records().into_iter();
+        let path = records
+            .find(|path| !others.contains(path) && path.extension().unwrap() == "toml")
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let named = format!("base_sha256 = \"{}\"\n", before.sha256.unwrap());
+        assert!(
+            text.contains(&named) && text.contains("version = 3"),
+            "{text}"
+        );
+        assert_eq!(repo.cli(&["check"]).0, 0);
+
+        // Another list with the same blob ID is not the one it was compared with.
+        let other = format!("base_sha256 = \"{}\"\n", "0".repeat(64));
+        repo.write_record("alice", &path, &text.replace(&named, &other));
+        assert_eq!(repo.report().changes.len(), 1);
+        assert_eq!(repo.waiting(), [SIGNERS]);
+        // Records from before this was named still count.
+        let old = text
+            .replace(&named, "")
+            .replace("version = 3", "version = 2");
+        repo.write_record("alice", &path, &old);
+        assert_eq!(repo.report().changes.len(), 2);
+        assert_eq!(repo.waiting(), [""; 0]);
+        // It means nothing in an older format, or without the blob ID.
+        let base = format!("base = \"{}\"\n", before.blob);
+        assert!(text.contains(&base));
+        for bad in [
+            text.replace("version = 3", "version = 2"),
+            text.replace(&base, ""),
+        ] {
+            repo.write_record("alice", &path, &bad);
+            check_shows(repo, 1, "names the SHA-256 of what was before");
+        }
+    });
 }
 
 #[test]
@@ -2653,6 +2891,7 @@ fn sign_signers(repo: &Fixture, key: &str, base: &str, to: &str, created: Timest
         blob: entry.blob,
         sha256: entry.sha256,
         base: Some(base.to_owned()),
+        base_sha256: None,
     };
     let mut body = Body::new(ID, Kind::Audit, None, vec![pin], Vec::new());
     body.created = created;
@@ -2780,6 +3019,7 @@ fn changes_that_drop_each_others_keys_never_bring_back_the_list_before_them() {
             blob: entry.blob,
             sha256: Some(countersign_core::git::sha256(b"fn one() { evil() }\n")),
             base: None,
+            base_sha256: None,
         };
         let body = Body::new(ID, Kind::Audit, None, vec![pin], Vec::new());
         record::sign(&repo.repo(), &repo.key("bob"), &body, |_| true).unwrap();

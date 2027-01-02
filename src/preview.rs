@@ -274,13 +274,16 @@ impl Preview {
     /// What was last recorded at a path that is gone, as lines taken out.
     fn removed(repo: &Repo, file: &File) -> Self {
         let Entry {
-            path, mode, blob, ..
+            path,
+            mode,
+            blob,
+            sha256,
         } = &file.entry;
         let title = format!("{}  mode {mode}  removed", visible_path(path));
         if mode == "160000" {
             return Self::note(title, format!("Removed submodule at commit {blob}"));
         }
-        let old = match repo.blob(blob) {
+        let old = match repo.content(path, blob, sha256.as_deref()) {
             Ok(old) => old,
             Err(err) => return Self::note(title, format!("{err:#}")),
         };
@@ -395,7 +398,7 @@ impl Side {
         };
         let mut content = Vec::new();
         if pin.mode != SUBMODULE {
-            content = repo.blob(&pin.blob)?;
+            content = pin.content(repo)?;
             if pin.sha256 != Some(sha256(&content)) {
                 bail!(
                     "blob {} cannot be shown to be what was signed ({label})",

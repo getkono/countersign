@@ -1619,7 +1619,7 @@ impl App {
                 && let Ok(Some(new)) = self.repo.on_disk(SIGNERS)
             {
                 let old = self.report.signers_base.as_ref();
-                let old = old.and_then(|base| self.repo.blob(base).ok());
+                let old = old.and_then(|base| base.content(&self.repo).ok());
                 rows.splice(0..0, signer_effects(old.as_deref(), &new));
             }
             preview.say_first(rows);

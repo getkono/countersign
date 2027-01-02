@@ -9,7 +9,7 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{LISTS, RECORDS, SIGNERS, from_toml};
-use crate::git::{Entry, Repo, SUBMODULE, sha256};
+use crate::git::{Entry, Repo, SUBMODULE, differ_in_kind, sha256};
 use crate::key::{self, Checked, Signer};
 use crate::parallel;
 use crate::visible::{visible_line, visible_path};
@@ -20,8 +20,9 @@ const NAMESPACE: &str = "countersign";
 /// The record format written here. Format 1, of 0.1.0-rc.4 and older, is read too.
 const VERSION: u32 = 2;
 
-/// The format of a record that vouches for others. Nothing else needs it, so older versions still read the rest.
-const VOUCHES: u32 = 3;
+/// The format of a record that vouches for others, or that names the SHA-256 of the list of signers before.
+/// Nothing else needs it, so older versions still read the rest.
+const ABOUT_SIGNERS: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -54,6 +55,9 @@ pub struct Pin {
     /// The audited blob this was compared with, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// The SHA-256 of that, only for the list of signers, where each change rests on the one before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha256: Option<String>,
 }
 
 impl Pin {
@@ -66,7 +70,45 @@ impl Pin {
 
     /// Whether `entry` has the content this names, under any mode.
     pub fn holds(&self, entry: &Entry) -> bool {
-        self.blob == entry.blob && self.sha256 == entry.sha256
+        self.is_content(&entry.blob, entry.sha256.as_deref())
+    }
+
+    /// Whether the content this names is the one with this blob ID and SHA-256.
+    ///
+    /// Both must match. Where the repository moved to another kind of blob ID since, only the SHA-256 can. A
+    /// submodule has none, so nothing tells whether it is the same one.
+    pub(crate) fn is_content(&self, blob: &str, sha256: Option<&str>) -> bool {
+        let same = self.sha256.as_deref() == sha256;
+        if differ_in_kind(&self.blob, blob) {
+            same && sha256.is_some()
+        } else {
+            same && self.blob == blob
+        }
+    }
+
+    /// Whether this is what `later` says it was compared with.
+    pub(crate) fn is_base_of(&self, later: &Self) -> bool {
+        let Some(base) = &later.base else {
+            return false;
+        };
+        match &later.base_sha256 {
+            Some(sha256) => self.is_content(base, Some(sha256)),
+            // Older records have only the blob ID.
+            None => self.blob == *base,
+        }
+    }
+
+    /// The content this names, as this clone has it under whatever ID. Nothing checks that it is what was signed.
+    pub fn content(&self, repo: &Repo) -> Result<Vec<u8>> {
+        let sha256 = self.sha256.as_deref();
+        let found = repo.content(&self.path, &self.blob, sha256);
+        // The copy has the same content, wherever the list itself is by now.
+        let copy = sha256.filter(|_| found.is_err() && self.path == SIGNERS);
+        let copy = copy.map(|sha256| repo.on_disk(&copy_of_list(sha256)));
+        match copy.transpose()?.flatten() {
+            Some(bytes) => Ok(bytes),
+            None => found,
+        }
     }
 }
 
@@ -120,8 +162,9 @@ impl Body {
         files: Vec<Pin>,
         removed: Vec<Removal>,
     ) -> Self {
+        let names_base = files.iter().any(|pin| pin.base_sha256.is_some());
         Self {
-            version: VERSION,
+            version: if names_base { ABOUT_SIGNERS } else { VERSION },
             repository: Some(repository.to_owned()),
             kind,
             created: jiff::Timestamp::now(),
@@ -136,7 +179,7 @@ impl Body {
     /// The same, vouching for the records with these SHA-256.
     pub fn vouching(mut self, records: Vec<String>) -> Self {
         if !records.is_empty() {
-            self.version = VOUCHES;
+            self.version = ABOUT_SIGNERS;
             self.vouched = records;
         }
         self
@@ -279,7 +322,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed> {
     }
     let text = std::str::from_utf8(bytes)?;
     let Format { version } = from_toml(text)?;
-    if !(1..=VOUCHES).contains(&version) {
+    if !(1..=ABOUT_SIGNERS).contains(&version) {
         return Ok(Parsed::Newer(version));
     }
     let body: Body = from_toml(text)?;
@@ -298,8 +341,14 @@ fn parse(bytes: &[u8]) -> Result<Parsed> {
     if !body.frozen.is_empty() && !body.is_about_signers() {
         bail!("only an audit of {SIGNERS} can say what still counts of a retired key");
     }
-    if !body.vouched.is_empty() && !(body.is_about_signers() && version == VOUCHES) {
-        bail!("only an audit of {SIGNERS} of format {VOUCHES} can vouch for other records");
+    if !body.vouched.is_empty() && !(body.is_about_signers() && version == ABOUT_SIGNERS) {
+        bail!("only an audit of {SIGNERS} of format {ABOUT_SIGNERS} can vouch for other records");
+    }
+    let mut named = body.files.iter().filter(|pin| pin.base_sha256.is_some());
+    if named.any(|pin| pin.path != SIGNERS || pin.base.is_none() || version != ABOUT_SIGNERS) {
+        bail!(
+            "only {SIGNERS} in format {ABOUT_SIGNERS} names the SHA-256 of what was before, beside its blob ID"
+        );
     }
     Ok(Parsed::Body(body))
 }
@@ -344,8 +393,9 @@ pub fn sign(
 
 /// Keep a copy of the list of signers that `body` approves, as every later change is checked against it.
 ///
-/// Nothing reads the copy. Once committed it has the same blob ID as the list, so git finds it by that even when
-/// the commit with the list is gone. Returns where it is, when it is new.
+/// Once committed the copy has the same blob ID as the list, so git finds it by that even when the commit with the
+/// list is gone. Where blob IDs are of another kind since, it is found by its name. Returns where it is, when it is
+/// new.
 fn keep_list(repo: &Repo, body: &Body) -> Result<Option<PathBuf>> {
     let mut pins = body.files.iter().filter(|_| body.kind == Kind::Audit);
     let Some(pin) = pins.find(|pin| pin.path == SIGNERS) else {
@@ -356,13 +406,18 @@ fn keep_list(repo: &Repo, body: &Body) -> Result<Option<PathBuf>> {
     if pin.sha256.as_ref() != Some(&digest) {
         bail!("{SIGNERS} changed in the meantime; nothing was signed");
     }
-    let path = repo.root.join(LISTS).join(format!("{digest}.toml"));
+    let path = repo.root.join(copy_of_list(&digest));
     if path.exists() {
         return Ok(None);
     }
     fs::create_dir_all(repo.root.join(LISTS))?;
     fs::write(&path, bytes)?;
     Ok(Some(path))
+}
+
+/// Where the copy of the list of signers with this SHA-256 is.
+fn copy_of_list(sha256: &str) -> String {
+    format!("{LISTS}/{sha256}.toml")
 }
 
 /// FNV-1a. Only keeps two file names apart; the signature is what protects a record.
