@@ -45,6 +45,10 @@ before you sign it: nothing else blocks a release. A config you already have is 
 it. Press `n` for the next file waiting, `enter` to open it, `a` once you have read it, `s` to
 sign everything you marked, and `?` for the rest. The mouse works too. Then commit `.countersign/`.
 
+`a` goes on to the next file waiting below and, after the last one, from the top. For a second after that it does
+nothing, so a double press never marks a file you have not read. On a file that is marked, `a` takes the mark
+back and stays there.
+
 What you sign is what `HEAD` has. A file with changes that are not committed is shown as it is on disk, and
 cannot be signed until you commit it. The header warns when `HEAD` is behind the main
 branch, as far as your last fetch can tell. `--rev` reviews another revision.
