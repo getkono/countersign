@@ -1,6 +1,7 @@
 //! `.countersign/signers.toml`: who may sign, and for what.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use jiff::civil::Date;
@@ -11,7 +12,7 @@ use toml_edit::{Array, InlineTable, Item, Table, TableLike};
 use crate::audit;
 use crate::config::{CONFIG, Change, Config, Edit, Row, SIGNERS, Written, from_toml, quoted};
 use crate::git::Repo;
-use crate::key::{Key, better};
+use crate::key::{self, Key, better};
 use crate::record::{self, Frozen, Record};
 use crate::visible::visible_line;
 
@@ -30,6 +31,12 @@ pub(crate) const NEEDS_KEYS: &str = "the list of signers has only fingerprints, 
 
 /// How many days ahead `check` says that the last day of a key is near.
 const NOTICE: i64 = 14;
+
+/// Where `git config` has the file of the key to sign with.
+const KEY: &str = "countersign.key";
+
+/// Where it has the one that comes next, from when a rotation is written until the list with it is signed.
+const NEXT: &str = "countersign.nextKey";
 
 /// Today in UTC, like every day here.
 pub fn today() -> Date {
@@ -507,6 +514,16 @@ pub enum Step {
     },
     /// Let this key, or the one key of this person, sign nothing new.
     Retire(String),
+    /// Put the key `new` in the place of `old`, and sign with it here once the list is signed. `rotation` makes
+    /// one.
+    Rotate {
+        old: Key,
+        /// A key that is known to work.
+        new: Key,
+        until: Option<Date>,
+        /// The file of the new key, for `git config`.
+        file: String,
+    },
     /// Take this key off the list, or everything about this person.
     Drop(String),
 }
@@ -529,6 +546,10 @@ pub fn plan(repo: &Repo, step: &Step) -> Result<Change> {
             "{SIGNERS} is signed as it is, but not committed. Commit it first: without that version, \
              nobody can check the next one"
         );
+    }
+    let mut pins = records.iter().flat_map(|record| &record.body.files);
+    if matches!(step, Step::Rotate { .. }) && !pins.any(|pin| pin.path == SIGNERS) {
+        bail!("nobody has signed {SIGNERS} yet. Sign it first, with the key that is on it");
     }
     change(&text, &config, &records, step)
 }
@@ -568,23 +589,13 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
                     set_only(&mut edit, name, only.as_deref())?;
                 }
             }
-            if let Some(kind) = key.rule()
-                && let Some(text) = kind.admit(today(), *until)?
-            {
-                after.push((Row::Heading, text));
-            }
+            after.extend(about_new(key, *until)?);
             list(&mut edit, name, "keys")?.push(key.line());
             if until.is_some() {
                 set_until(&mut edit, name, key, *until)?;
             }
             let signer = before.people.get(name);
             let only = signer.map_or(only, |signer| &signer.only);
-            if let Some(application) = key.application() {
-                let text = "This key has the name `{}` in it, which everybody can read in the list and in \
-                            what it signs. It can only be changed by making another key.";
-                let text = text.replace("{}", &visible_line(application));
-                after.push((Row::Heading, text));
-            }
             let last = until.map_or(String::new(), |last| format!(" until {last}"));
             format!(
                 "Let {} of {} sign for {}{last}.",
@@ -621,15 +632,47 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
             take(&mut edit, &name, "keys", &key)?;
             list(&mut edit, &name, "retired")?.push(key.line());
             let key = key.fingerprint();
-            let text = match count(key) {
-                0 => "It signed no record so far.".to_owned(),
-                1 => "It signed 1 record, which counts on once the list is signed.".to_owned(),
-                many => {
-                    format!("It signed {many} records, which count on once the list is signed.")
-                }
-            };
-            after.push((Row::Heading, text));
+            after.push((Row::Heading, kept("It", count(key))));
             format!("Retire {key} of {}. It signs nothing new.", shown(&name))
+        }
+        Step::Rotate {
+            old,
+            new,
+            until,
+            file,
+        } => {
+            let (name, _) = before.one_key(old.fingerprint())?;
+            after.extend(about_new(new, *until)?);
+            // It may be there already, added in a step of its own.
+            let is_there = before.is_active(new.fingerprint())
+                && before.name(new.fingerprint()) == Some(&*name);
+            if !is_there {
+                list(&mut edit, &name, "keys")?.push(new.line());
+            }
+            if until.is_some() {
+                set_until(&mut edit, &name, new, *until)?;
+            }
+            take(&mut edit, &name, "keys", old)?;
+            list(&mut edit, &name, "retired")?.push(old.line());
+            after.push((Row::Heading, kept("The old key", count(old.fingerprint()))));
+            let text = "What the old key signed on a branch that is not merged here yet will not count. Merge \
+                        such branches before the list is signed, or audit those files again.";
+            after.push((Row::Removed, text.to_owned()));
+            if !before.governs(old.fingerprint()) {
+                let text = "The old key may not change the list, so somebody without `only` has to sign it.";
+                after.push((Row::Heading, text.to_owned()));
+            }
+            let text = format!(
+                "Once the list is signed, the review here sets `git config {KEY}` to {}.",
+                visible_line(file)
+            );
+            after.push((Row::Heading, text));
+            format!(
+                "Let {} of {} sign in place of {}, which signs nothing new.",
+                new.fingerprint(),
+                shown(&name),
+                old.fingerprint()
+            )
         }
         Step::Drop(who) => {
             let keys = match before.people.get(who) {
@@ -680,13 +723,113 @@ fn change(text: &str, config: &Config, records: &[Record], step: &Step) -> Resul
     }
     // A key that signed something is there and works. Of others nobody knows.
     let proven = |list: &Signers| ours().any(|record| list.governs(&record.key));
-    if proven(&before) && !proven(&list) {
+    let is_tried = matches!(step, Step::Rotate { .. });
+    if !is_tried && proven(&before) && !proven(&list) {
         let text = "No key that could still change this list ever signed here. Sign something with one of them \
                     first: if none of them works, nobody can change the list again.";
         after.push((Row::Removed, text.to_owned()));
     }
     let edit = Written::new(SIGNERS, text, new);
     Ok(Change::new(edit, about, after))
+}
+
+/// What to say about a key that comes to the list, or an error when it cannot.
+fn about_new(key: &Key, until: Option<Date>) -> Result<Vec<(Row, String)>> {
+    let mut rows = Vec::new();
+    if let Some(kind) = key.rule()
+        && let Some(text) = kind.admit(today(), until)?
+    {
+        rows.push((Row::Heading, text));
+    }
+    if let Some(application) = key.application() {
+        let text = "This key has the name `{}` in it, which everybody can read in the list and in \
+                    what it signs. It can only be changed by making another key.";
+        let text = text.replace("{}", &visible_line(application));
+        rows.push((Row::Heading, text));
+    }
+    Ok(rows)
+}
+
+/// What becomes of the records of a key that is retired.
+fn kept(who: &str, count: usize) -> String {
+    match count {
+        0 => format!("{who} signed no record so far."),
+        1 => format!("{who} signed 1 record, which counts on once the list is signed."),
+        many => format!("{who} signed {many} records, which count on once the list is signed."),
+    }
+}
+
+/// The file that `git config` has under `name`.
+fn configured(repo: &Repo, name: &str) -> Option<PathBuf> {
+    let file = repo.line(&["config", "--type=path", "--get", name]).ok();
+    file.filter(|file| !file.is_empty()).map(PathBuf::from)
+}
+
+/// The file of the key to sign with here.
+pub fn key_file(repo: &Repo) -> Result<PathBuf> {
+    configured(repo, KEY)
+        .with_context(|| format!("no signing key; pass --key or run `git config {KEY} <path>`"))
+}
+
+/// The step that puts the key in the file `new` in the place of the one that signs here, which is in the file
+/// `old` or the one in `git config`.
+///
+/// The new key has to sign something first, as it may be the only one that can change the list after this. So
+/// somebody may be asked for a passphrase or a touch, and the terminal must be in its normal state.
+pub fn rotation(repo: &Repo, old: Option<&Path>, new: &Path, until: Option<Date>) -> Result<Step> {
+    let known = match old {
+        Some(old) => Key::read(old)?,
+        None => Key::read(&key_file(repo)?)?,
+    };
+    // It would stay there, because it goes on signing.
+    if let Some(Ok(set)) = configured(repo, KEY).map(|file| Key::read(&file))
+        && set != known
+    {
+        bail!(
+            "`git config {KEY}` has {}, which is not the key of --key. Leave out --key to rotate that one",
+            set.fingerprint()
+        );
+    }
+    if Key::read(new)? == known {
+        bail!("{} has the key that signs here now", new.display());
+    }
+    let file = std::path::absolute(new)?;
+    let file = file.to_str().context("the key's path is not UTF-8")?;
+    Ok(Step::Rotate {
+        old: known,
+        new: key::try_out(repo, new)?,
+        until,
+        file: file.to_owned(),
+    })
+}
+
+/// Write the edit `change` that `plan` made for `step`.
+pub fn write(repo: &Repo, step: &Step, change: &Change) -> Result<()> {
+    if let Step::Rotate { file, .. } = step {
+        repo.run(&["config", NEXT, file])?;
+    }
+    change.write(repo)
+}
+
+/// Sign with the next key from now on, when `approved` has it and no longer has the one that signs here in use.
+/// Returns the file of the key that signs now, if that is another one.
+pub fn switch_key(repo: &Repo, approved: &Signers) -> Result<Option<PathBuf>> {
+    let Some(next) = configured(repo, NEXT) else {
+        return Ok(None);
+    };
+    let signs = |file: &Path| Ok(approved.is_active(Key::read(file)?.fingerprint()));
+    let now = configured(repo, KEY);
+    if now.is_some_and(|now| signs(&now).unwrap_or(false)) {
+        return Ok(None);
+    }
+    let is_ready: Result<bool> = signs(&next);
+    if !is_ready.with_context(|| format!("`git config {NEXT}` has the key to sign with next"))? {
+        return Ok(None);
+    }
+    let file = next.to_str().context("the key's path is not UTF-8")?;
+    repo.run(&["config", KEY, file])?;
+    repo.run(&["config", "--unset", NEXT])?;
+    Ok(Some(next))
 }
 
 impl Signers {

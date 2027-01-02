@@ -147,12 +147,14 @@ pub enum Action {
     Set(Tier),
     /// Delete the chosen note.
     Delete,
-    /// Add a key to the signers, limit one, give one a last day, retire or drop one.
+    /// Add a key to the signers, limit one, give one a last day, retire or drop one, or put another in the
+    /// place of the one that signs here.
     Add,
     Limit,
     Until,
     Retire,
     Drop,
+    Rotate,
     /// Whether the history is that of everything.
     All,
     /// Compare from the chosen version.
