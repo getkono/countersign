@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{CONFIG, Config, Row, SIGNERS, Tier, together};
-use crate::git::{Entry, Repo, SUBMODULE, sha256, text};
+use crate::config::{CONFIG, Config, LISTS, Row, SIGNERS, Tier, together};
+use crate::git::{Entry, Repo, SUBMODULE, differ_in_kind, sha256, text};
 use crate::kept::{self, Kept, Retiring};
 use crate::key::Key;
 use crate::record::{self, Body, Frozen, Kind, Pin, Record, Removal};
@@ -125,8 +125,8 @@ pub struct Report {
     pub retiring: Vec<Retiring>,
     /// What a signature of the list of signers can vouch for, oldest first.
     pub vouching: Vec<Vouching>,
-    /// The signers blob the next change of signers must be compared with.
-    pub signers_base: Option<String>,
+    /// The approved list of signers, which the next change of it must be compared with.
+    pub signers_base: Option<Pin>,
     /// When the newest record was made. The next one must be later to count as newer.
     pub newest: Option<jiff::Timestamp>,
 }
@@ -262,6 +262,10 @@ impl Report {
             blob: file.entry.blob.clone(),
             sha256: file.entry.sha256.clone(),
             base: self.base(file),
+            base_sha256: match &self.signers_base {
+                Some(base) if file.entry.path == SIGNERS => base.sha256.clone(),
+                _ => None,
+            },
         }
     }
 
@@ -290,7 +294,7 @@ impl Report {
 
     fn base(&self, file: &File) -> Option<String> {
         if file.entry.path == SIGNERS {
-            self.signers_base.clone()
+            self.signers_base.as_ref().map(|base| base.blob.clone())
         } else {
             file.base().map(str::to_owned)
         }
@@ -548,7 +552,7 @@ impl<'a> Changes<'a> {
         let (record, pin) = self.all[change];
         let list = self.lists[from].as_ref();
         from < change
-            && pin.base.as_ref() == Some(&self.all[from].1.blob)
+            && self.all[from].1.is_base_of(pin)
             && list.is_some_and(|list| list.governs(&record.key) && list.is_for(record))
     }
 
@@ -656,7 +660,7 @@ fn is_forgeable(steps: &[Step]) -> bool {
 
 /// The list of signers that `pin` names, as this clone has it.
 pub(crate) fn signed_list(repo: &Repo, pin: &Pin) -> Result<Signers> {
-    let bytes = repo.blob(&pin.blob)?;
+    let bytes = pin.content(repo)?;
     if pin.sha256 != Some(sha256(&bytes)) {
         bail!("blob {} is not the {SIGNERS} that was signed", pin.blob);
     }
@@ -986,7 +990,8 @@ fn judge(
     }
 
     let nothing = Known::default();
-    let digests = read_contents(repo, config, &mut entries, &history)?;
+    let approved = trust.approved.as_ref().map(|ok| &ok.pin);
+    let contents = read_contents(repo, config, &mut entries, &history, approved)?;
     let mut files: Vec<File> = entries
         .into_iter()
         .map(|entry| {
@@ -1005,7 +1010,7 @@ fn judge(
                     reason: record.body.reason.clone().unwrap_or_default(),
                     base: base
                         .filter(|base| !base.holds(&entry))
-                        .and_then(|base| baseline(base, &digests)),
+                        .and_then(|base| baseline(base, &contents)),
                 }
             });
             let state = match entry.path.as_str() {
@@ -1021,7 +1026,7 @@ fn judge(
                         on: ok.on.clone(),
                     },
                     Some(ok) => State::Changed {
-                        base: baseline(&ok.pin, &digests),
+                        base: baseline(&ok.pin, &contents),
                         on: ok.on.clone(),
                     },
                     None => State::New,
@@ -1036,7 +1041,7 @@ fn judge(
                     if !newest.iter().all(|said| said.pin.is_some_and(same)) {
                         newest = &[];
                     }
-                    match state(Some(&entry), newest, all, &trust, &digests) {
+                    match state(Some(&entry), newest, all, &trust, &contents) {
                         // A diff with the last audit would be empty, and hide what is to be signed.
                         State::Changed { on, .. }
                             if last_audited(all).is_some_and(|(_, pin)| same(pin)) =>
@@ -1046,7 +1051,7 @@ fn judge(
                         state => state,
                     }
                 }
-                _ => state(Some(&entry), standing, all, &trust, &digests),
+                _ => state(Some(&entry), standing, all, &trust, &contents),
             };
             let state = match withdrawn {
                 Some(withdrawn) if tier.reviewed() => withdrawn,
@@ -1089,13 +1094,19 @@ fn judge(
         frozen: retiring.iter().map(Retiring::frozen).collect(),
         retiring,
         vouching,
-        signers_base: trust.approved.map(|ok| ok.pin.blob),
+        signers_base: trust.approved.map(|ok| ok.pin),
         newest: records.last().map(|record| record.body.created),
     })
 }
 
-/// The SHA-256 of blobs in this clone, by ID.
-type Digests = BTreeMap<String, String>;
+/// What this clone has of what a review needs.
+#[derive(Default)]
+struct Contents {
+    /// The SHA-256 of blobs, by ID.
+    digests: BTreeMap<String, String>,
+    /// The ID of blobs by SHA-256, for what was audited under another kind of ID.
+    moved: BTreeMap<String, String>,
+}
 
 /// Give each of `entries` that a person reviews the SHA-256 of its content, and return those of the last audited
 /// contents that this clone has.
@@ -1104,15 +1115,19 @@ fn read_contents(
     config: &Config,
     entries: &mut [Entry],
     history: &BTreeMap<&str, Known>,
-) -> Result<Digests> {
+    approved: Option<&Pin>,
+) -> Result<Contents> {
+    let audited = |path: &str| match path {
+        SIGNERS => approved,
+        _ => last_audited(&history.get(path)?.said).map(|(_, pin)| pin),
+    };
     let mut wanted = BTreeSet::new();
     let mut unread = Vec::new();
-    for entry in entries {
+    for entry in &mut *entries {
         if !config.tier(&entry.path).reviewed() {
             continue;
         }
-        let known = history.get(entry.path.as_str());
-        if let Some((_, pin)) = known.and_then(|known| last_audited(&known.said)) {
+        if let Some(pin) = audited(&entry.path) {
             wanted.insert(pin.blob.clone());
         }
         if entry.sha256.is_none() && entry.mode != SUBMODULE {
@@ -1129,14 +1144,33 @@ fn read_contents(
         })?;
         entry.sha256 = Some(digest.clone());
     }
-    Ok(digests)
+    // Only what changed is compared with what was audited, so only that has to be found.
+    let mut moved = BTreeSet::new();
+    for entry in &*entries {
+        let pin = audited(&entry.path).filter(|pin| {
+            let is_lost = entry.sha256.is_some() && !digests.contains_key(&pin.blob);
+            is_lost && differ_in_kind(&pin.blob, &entry.blob) && !pin.holds(entry)
+        });
+        if let Some(pin) = pin {
+            moved.insert(&*pin.path);
+            if pin.path == SIGNERS {
+                moved.insert(LISTS);
+            }
+        }
+    }
+    let moved = repo.find(&moved)?;
+    Ok(Contents { digests, moved })
 }
 
 /// The blob to compare with to see what changed since `pin`.
 ///
 /// A blob this clone lacks is still named, so that the review says it is missing.
-fn baseline(pin: &Pin, digests: &Digests) -> Option<String> {
-    let found = digests.get(&pin.blob);
+fn baseline(pin: &Pin, contents: &Contents) -> Option<String> {
+    let found = contents.digests.get(&pin.blob);
+    let moved = pin.sha256.as_ref().and_then(|sha| contents.moved.get(sha));
+    if let (None, Some(blob)) = (found, moved) {
+        return Some(blob.clone());
+    }
     let same = found.is_none() || found == pin.sha256.as_ref();
     same.then(|| pin.blob.clone())
 }
@@ -1173,8 +1207,12 @@ impl<'a> Known<'a> {
     fn withdrawal(&self, entry: &Entry) -> Option<&'a Record> {
         let same = |pin: &Pin| pin.mode == entry.mode && pin.holds(entry);
         let taken = |pin: &Pin| {
-            let vague = !pin.is_whole() && pin.mode == entry.mode && pin.blob == entry.blob;
-            vague || same(pin)
+            // What else a record says of that blob tells what it was, where blob IDs are of another kind since.
+            let mut said = self.said.iter().filter_map(|said| said.pin);
+            let vague = !pin.is_whole() && pin.mode == entry.mode;
+            same(pin)
+                || vague && pin.blob == entry.blob
+                || vague && said.any(|said| said.blob == pin.blob && said.holds(entry))
         };
         let last = self.withdrawn.iter().rev().find(|last| taken(last.pin))?;
         let again = self.said[last.after..].iter().any(|said| {
@@ -1189,6 +1227,7 @@ impl<'a> Known<'a> {
         let standing = self.withdrawal(&entry(pin)).is_none();
         standing.then(|| Pin {
             base: None,
+            base_sha256: None,
             ..pin.clone()
         })
     }
@@ -1240,7 +1279,7 @@ fn last_there<'a>(all: &[Said<'a>]) -> Option<&'a Pin> {
 fn gone(path: &str, known: &Known, config: &Config, trust: &Trust) -> Option<File> {
     let all = &known.said[..];
     let pin = last_there(all)?;
-    let state = state(None, standing(all, true), all, trust, &Digests::new());
+    let state = state(None, standing(all, true), all, trust, &Contents::default());
     if matches!(state, State::Audited { .. }) {
         return None;
     }
@@ -1267,7 +1306,7 @@ fn state(
     current: &[Said],
     all: &[Said],
     trust: &Trust,
-    digests: &Digests,
+    contents: &Contents,
 ) -> State {
     let covering = |kind| {
         let covers = move |said: &&Said| {
@@ -1296,7 +1335,7 @@ fn state(
     }
     match last_audited(all) {
         Some((record, pin)) => State::Changed {
-            base: baseline(pin, digests),
+            base: baseline(pin, contents),
             on: day(record),
         },
         None => State::New,
@@ -1457,6 +1496,7 @@ mod tests {
             blob: to.to_owned(),
             sha256: Some(to.to_owned()),
             base: base.map(str::to_owned),
+            base_sha256: base.map(str::to_owned),
         };
         let mut body = Body::new(ID, Kind::Audit, None, vec![pin], Vec::new());
         body.created = jiff::Timestamp::from_second(second).unwrap();
@@ -1763,6 +1803,7 @@ mod tests {
                 blob: entry.blob,
                 sha256: Some(sha256(&bytes)),
                 base: base.map(str::to_owned),
+                base_sha256: None,
             };
             let mut body = Body::new(ID, Kind::Audit, None, vec![pin.clone()], Vec::new());
             let start: jiff::Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
@@ -1860,6 +1901,7 @@ mod tests {
         let forged = records.last().unwrap().body.files[0].clone();
         let pin = Pin {
             base: Some(forged.blob.clone()),
+            base_sha256: None,
             ..forged
         };
         let body = Body::new(ID, Kind::Audit, None, vec![pin], Vec::new()).vouching(all);
@@ -1913,7 +1955,7 @@ mod tests {
     #[test]
     fn a_forged_way_onto_the_list_and_back_vouches_for_nothing() {
         let repo = Fixture::new();
-        let base = repo.report().signers_base.unwrap();
+        let base = repo.report().signers_base.unwrap().blob;
         repo.sign_list("new", Some(&base), &["old", "new"], 100, &repo.digests());
         let real: Vec<String> = repo
             .report()
@@ -1973,7 +2015,7 @@ mod tests {
         for (by, counts) in [("new", true), ("thief", false)] {
             let repo = Fixture::new();
             repo.vouch();
-            let base = repo.report().signers_base.unwrap();
+            let base = repo.report().signers_base.unwrap().blob;
             let names = ["old", "new", "thief"];
             repo.list(&names);
             let pin = repo.sign_list("old", Some(&base), &names, 100, &[]);
@@ -1992,7 +2034,7 @@ mod tests {
     #[test]
     fn a_change_that_lost_against_another_is_not_offered() {
         let repo = Fixture::new();
-        let base = repo.report().signers_base.unwrap();
+        let base = repo.report().signers_base.unwrap().blob;
         let names = ["old", "new", "thief"];
         repo.list(&names);
         repo.sign_list("old", Some(&base), &names, 100, &[]);

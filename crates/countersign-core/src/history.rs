@@ -322,6 +322,7 @@ impl History {
             blob: entry.blob.clone(),
             sha256: entry.sha256.clone(),
             base: None,
+            base_sha256: None,
         });
         self.repairs()
             .filter(|(_, repair)| *repair == Repair::Open)
@@ -390,8 +391,7 @@ fn makes_up(loss: bool, kind: Kind, was: Option<&Pin>, now: Option<&Pin>) -> boo
         Some(was) if loss && kind == Kind::Withdraw => now.is_some_and(|now| {
             now.is_whole()
                 && now.mode == was.mode
-                && now.blob == was.blob
-                && now.sha256 == was.sha256
+                && now.is_content(&was.blob, was.sha256.as_deref())
         }),
         // So does all that was there before a removal.
         None if loss => now.is_none(),

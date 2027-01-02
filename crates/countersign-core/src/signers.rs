@@ -630,14 +630,14 @@ pub fn plan(repo: &Repo, step: &Step) -> Result<Change> {
     let config = Config::parse(&audit::read(repo, CONFIG)?)?;
     let text = audit::read(repo, SIGNERS)?;
     // Each change is checked against the list before it, which git has only once it is committed.
-    let blob = repo.worktree_entry(SIGNERS)?.map(|entry| entry.blob);
+    let now = repo.worktree_entry(SIGNERS)?;
     let pins = records.iter().flat_map(|record| &record.body.files);
     let is_signed = pins
         .filter(|pin| pin.path == SIGNERS)
-        .any(|pin| Some(&pin.blob) == blob.as_ref());
+        .any(|pin| now.as_ref().is_some_and(|now| pin.holds(now)));
     let committed = repo.entries("HEAD")?;
     let committed = committed.into_iter().find(|entry| entry.path == SIGNERS);
-    if is_signed && committed.map(|entry| entry.blob) != blob {
+    if is_signed && committed.map(|entry| entry.blob) != now.map(|entry| entry.blob) {
         bail!(
             "{SIGNERS} is signed as it is, but not committed. Commit it first: without that version, \
              nobody can check the next one"

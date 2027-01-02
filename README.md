@@ -451,8 +451,8 @@ Before that day, vouching changes nothing about what counts. From then on:
   that change. One with an earlier date does not count either, or exits 2, unless the first signature that vouches
   names it. So nobody can forge a way onto the list and vouch for themselves, also not by leaving the list as it was.
 
-A record that vouches has `version = 3`. An older `countersign` says that it is too old to read it, and exits 2. All
-other records stay at `version = 2`.
+A record that vouches has `version = 3`, and so has every change of `signers.toml` after the first signature. An older
+`countersign` says that it is too old to read it, and exits 2. All other records stay at `version = 2`.
 
 ### Records
 
@@ -468,7 +468,13 @@ conflict.
 - A record names content by its Git blob ID and by its SHA-256, and both must match. Most repositories
   use SHA-1 for blob IDs, and two files can be made to share one. A signature
   therefore rests on the SSH key and on SHA-256, in every repository, and not on SHA-1.
-- A submodule is covered by its commit ID alone, because its files are in another repository.
+- A change of `signers.toml` names the list before it in the same way. Records made before there was a
+  `base_sha256` in them name it by its blob ID alone, and still count.
+- When a repository moves from SHA-1 to SHA-256 blob IDs, or back, every blob ID changes. Between two kinds of ID the
+  SHA-256 alone decides, so what was audited stays audited. Move the history and `lists/` along: they have the
+  lists of signers that every later one rests on, and the old content that a diff starts from.
+- A submodule is covered by its commit ID alone, because its files are in another repository. It needs a new audit
+  when that one moves to another kind of ID.
 - A record names its repository, by the ID in `signers.toml`, so it counts in no other one, even where the same
   key signs for the same files. Forks share the ID. Records signed by 0.1.0-rc.4 and older name none, so they
   approve nothing, and `check` lists them. Look at `signers.toml`, then sign what is waiting.
