@@ -39,7 +39,8 @@ countersign check                                          # the release gate
 `init` writes a config in which everything at the top of the repository is `open`, with the lock files it finds
 as `generated` and the dependency manifests as `warn`, for the common package managers. A manifest that is
 itself a program, like `Gemfile` or `setup.py`, is left out. Lock what a person must read, and look the rest over
-before you sign it: nothing else blocks a release. A config you already have is left alone.
+before you sign it: nothing else blocks a release. A config you already have is left alone. It also writes a
+`.gitattributes` into `.countersign/`, which a setup from before that [needs too](#line-ends).
 
 `countersign` opens the files of your checkout in a tree, with what changed since your last audit beside
 it. Press `n` for the next file waiting, `enter` to open it, `a` once you have read it, `s` to
@@ -450,6 +451,29 @@ conflict.
   needs a signature. What it withdrew stays withdrawn.
 - A record that cannot be read, or whose signature is missing or wrong, blocks until it is restored or
   deleted: there is no telling which files it named.
+
+### Line ends
+
+A signature covers exact bytes. Where git converts line ends at checkout, because of `core.autocrlf` or an `eol=crlf`
+in `.gitattributes`, every record would have an invalid signature. So `init` writes `.countersign/.gitattributes`,
+which turns that off for this folder.
+
+If yours has none, commit what is waiting in `.countersign/`, then add the file and commit it alone:
+
+```sh
+echo '* -text' > .countersign/.gitattributes
+git add .countersign/.gitattributes
+git commit -m "chore: keep line ends in .countersign/" .countersign/.gitattributes
+```
+
+A clone that git already converted stays that way, and git may list the files in it as modified. Do not commit
+those. Once the clone has the new file, check the folder out again. This drops changes to files there that are not
+committed:
+
+```sh
+git rm -r -q --cached .countersign
+git checkout HEAD -- .countersign
+```
 
 ## What it cannot do
 
