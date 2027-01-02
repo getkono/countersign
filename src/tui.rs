@@ -92,7 +92,7 @@ t              change the tier of a file or folder
 T              the tier of all that no nearer entry covers
 b              compare with another version of the file
 d              old and new side by side, or in one column
-/              find a path
+/ ctrl-f       find a path
 H              who audited it when, and compare versions
 r              read the checkout again now
 e              open your editor at the file
@@ -127,7 +127,7 @@ ctrl-z ctrl-y  undo, redo
 e              open your editor at this line
 b              compare with another version of the file
 d              old and new side by side, or in one column
-/              find text
+/ ctrl-f       find text
 |              a second file beside this one, or not
 ctrl-w         go to the other one
 t              change the tier of this file
