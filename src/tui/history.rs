@@ -157,6 +157,10 @@ impl App {
         if let Some(why) = self.changed(about) {
             return Some(why);
         }
+        // The path is not on the screen, so going back to it starts from the version that is there now.
+        if view.all {
+            view.about = self.about(&view.path);
+        }
         if self.history.is_none() {
             match History::load(&self.repo) {
                 Ok(history) => self.history = Some(history),
