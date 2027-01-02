@@ -62,10 +62,10 @@ names it, drops its mark and signs nothing.
 
 `ctrl-z` takes back what you did last and `ctrl-y` does it again: a mark, a waiver, a withdrawal, a note, or an
 edit of a tier or a signer. The status line says what it was. When a file changes, what you did about it can no
-longer be undone, and the review says so. An edit of `.countersign/` is only taken back while the file is exactly
-what the review wrote. Signing cannot be undone, because a signature is a record: `x` withdraws it. All of this
-ends with the review. On the command line, run `countersign tier` or `countersign signer` again with what you
-want instead.
+longer be undone, and the review says which steps those are. An edit of `.countersign/` is only taken back while
+the file is exactly what the review wrote. Signing cannot be undone, because a signature is a record: `x`
+withdraws it. All of this ends with the review. On the command line, run `countersign tier` or
+`countersign signer` again with what you want instead.
 
 ### Reading a file
 

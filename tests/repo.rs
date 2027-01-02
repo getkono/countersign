@@ -6243,7 +6243,7 @@ fn nothing_is_signed_when_a_mark_no_longer_fits() {
             "{said}"
         );
         assert!(
-            said.contains("What you did about a/one.rs cannot be undone"),
+            said.contains("cannot be undone or redone any more: marks of a/one.rs."),
             "{said}"
         );
         assert_eq!(repo.records().len(), before, "{how}");
@@ -6756,7 +6756,7 @@ fn steps_about_a_file_that_changed_are_gone() {
         update(&repo, &mut app);
         let said = screen_at(&mut app, 200);
         assert!(
-            said.contains("What you did about a/one.rs cannot be undone or redone any more."),
+            said.contains("These steps cannot be undone or redone any more: marks of a/one.rs."),
             "{said}"
         );
         let (key, left) = if undone {
@@ -6795,6 +6795,93 @@ fn what_is_signed_cannot_be_undone() {
 }
 
 #[test]
+fn signing_says_which_steps_about_other_files_are_gone() {
+    // The other file changes before everything is read to sign, or after that.
+    for is_before in [true, false] {
+        let repo = changed_one();
+        repo.write("a/two.rs", "fn two() { 2 }\n");
+        repo.commit("edit");
+        let mut app = checkout(&repo);
+        screen(&mut app);
+        press(&mut app, "ana");
+        press(&mut app, "a");
+        assert_eq!(marked(&app), ["Audit a/one.rs"]);
+        let change = || repo.write("a/two.rs", "fn two() { 3 }\n");
+        if is_before {
+            change();
+        }
+        assert_eq!(app.sign(&repo.key("alice")).unwrap(), 1);
+        if !is_before {
+            change();
+        }
+        let mut fresh = checkout(&repo);
+        fresh.after_signing(app, 1);
+        let said = screen_at(&mut fresh, 220);
+        assert!(
+            said.contains("Signed 1 file. Commit .countersign/ to share it. These steps cannot")
+                && said.contains("any more: marks of a/two.rs."),
+            "{said}"
+        );
+        assert!(step(&mut fresh, 'z').contains("nothing to undo"));
+    }
+
+    // That what was signed is no step any more goes without saying.
+    let repo = changed_one();
+    let mut app = checkout(&repo);
+    press(&mut app, "a");
+    assert_eq!(app.sign(&repo.key("alice")).unwrap(), 1);
+    let mut fresh = checkout(&repo);
+    fresh.after_signing(app, 1);
+    let said = screen_at(&mut fresh, 220);
+    assert!(
+        said.contains("Signed 1 file.") && !said.contains("These steps"),
+        "{said}"
+    );
+}
+
+#[test]
+fn an_error_while_signing_says_which_steps_are_gone() {
+    let repo = changed_one();
+    repo.write("a/two.rs", "fn two() { 2 }\n");
+    repo.commit("edit");
+    let mut app = checkout(&repo);
+    screen(&mut app);
+    press(&mut app, "anaa");
+    assert_eq!(marked(&app), ["Audit a/one.rs"]);
+    repo.write("a/two.rs", "fn two() { 3 }\n");
+    let said = app.sign(&repo.key("bob")).unwrap_err().to_string();
+    assert!(
+        said.contains(&format!("is not in {SIGNERS}. These steps cannot"))
+            && said.ends_with("any more: marks of a/two.rs."),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_message_about_lost_steps_names_their_kind() {
+    let repo = Fixture::audited("sha256");
+    repo.write(CONFIG, &(config_of(&repo) + "# mine\n"));
+    repo.commit("config");
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    screen(&mut app);
+    click(&mut app, "● config.toml");
+    press(&mut app, "a");
+    assert_eq!(marked(&app), [format!("Audit {CONFIG}")]);
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    screen(&mut app);
+    click(&mut app, "✓ one.rs");
+    assert_eq!(press(&mut app, "tgy"), Flow::Configured(CONFIG));
+    update(&repo, &mut app);
+    let said = screen_at(&mut app, 220);
+    assert!(
+        said.contains(&format!("any more: marks of {CONFIG}.")),
+        "{said}"
+    );
+    // The edit itself is still a step.
+    assert_eq!(ctrl_flow(&mut app, 'z'), Flow::Undone);
+}
+
+#[test]
 fn a_mark_that_somebody_else_withdrew_meanwhile_does_not_come_back() {
     let repo = Fixture::audited("sha256");
     repo.write("a/new.rs", "fn new() {}\n");
@@ -6807,7 +6894,8 @@ fn a_mark_that_somebody_else_withdrew_meanwhile_does_not_come_back() {
     update(&repo, &mut app);
     let said = step(&mut app, 'y');
     assert!(
-        said.contains("Nothing was changed. What you did about a/new.rs cannot be undone"),
+        said.contains("Nothing was changed. These steps cannot be undone")
+            && said.contains("marks of a/new.rs."),
         "{said}"
     );
     assert_eq!(app.bodies().len(), 0);
@@ -6869,10 +6957,7 @@ fn a_step_about_a_note_is_gone_when_its_file_changes() {
     repo.write("a/one.rs", "fn one() { more() }\n");
     update(&repo, &mut app);
     let said = screen_at(&mut app, 200);
-    assert!(
-        said.contains("What you did about a/one.rs cannot"),
-        "{said}"
-    );
+    assert!(said.contains("any more: notes on a/one.rs."), "{said}");
     assert!(step(&mut app, 'z').contains("nothing to undo"));
     assert!(repo.cli(&["notes"]).1.contains("note: fix\n"));
 }
@@ -6967,7 +7052,7 @@ fn a_control_file_is_only_put_back_while_it_is_what_the_review_wrote() {
         };
         let theirs = config_of(&repo) + "# theirs\n";
         repo.write(CONFIG, &theirs);
-        let lost = format!("What you did about {CONFIG} cannot be undone or redone any more.");
+        let lost = format!("These steps cannot be undone or redone any more: edits of {CONFIG}.");
         if noticed {
             update(&repo, &mut app);
             assert!(screen_at(&mut app, 200).contains(&lost));

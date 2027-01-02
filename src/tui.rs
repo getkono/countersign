@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use countersign_core::audit::{self, Exact, File, Report, Version};
 use countersign_core::config::{CONFIG, Config, SIGNERS, Tier};
 use countersign_core::git::{Behind, Checkout, Repo, SUBMODULE, sha256};
@@ -1085,19 +1085,30 @@ impl App {
             bail!(untrusted);
         }
         let lost = self.look_again().context("nothing was signed")?;
-        if !lost.is_empty() {
-            let steps = self.undo.said_dropped();
-            let steps = steps.map_or(String::new(), |steps| format!(" {steps}"));
-            bail!("{} Nothing was signed.{steps}", lost_marks(&lost));
-        }
-        if !self.trusts() {
-            bail!(untrusted);
-        }
+        let signed = if !lost.is_empty() {
+            Err(anyhow!("{} Nothing was signed.", lost_marks(&lost)))
+        } else if !self.trusts() {
+            Err(anyhow!(untrusted))
+        } else {
+            self.sign_marked(key, &fingerprint)
+        };
+        // Steps may be gone without any mark being lost.
+        signed.map_err(|err| match self.undo.said_dropped() {
+            Some(steps) => {
+                let err = format!("{err:#}");
+                anyhow!("{}. {steps}", err.trim_end_matches('.'))
+            }
+            None => err,
+        })
+    }
+
+    /// Sign what is marked, as it was read last. Returns how many files that were.
+    fn sign_marked(&mut self, key: &Path, fingerprint: &str) -> Result<usize> {
         let bodies = self.bodies();
-        self.may_sign(&fingerprint, &bodies)?;
+        self.may_sign(fingerprint, &bodies)?;
         // What this key signed just now.
         let mut signed = Vec::new();
-        for mut body in apart(bodies, &fingerprint) {
+        for mut body in apart(bodies, fingerprint) {
             let own = body.frozen.iter_mut().find(|f| f.key == fingerprint);
             if let Some(own) = own {
                 own.records.append(&mut signed);
@@ -2139,23 +2150,17 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
                 stop();
                 let signed = sign(&mut app, key.as_deref());
                 watch.was_read();
-                let message = match signed {
+                match signed {
                     Ok(count) => match open() {
                         Ok(fresh) => {
                             watch.was_read();
                             let old = std::mem::replace(&mut app, fresh);
-                            app.resume(old);
-                            let files = if count == 1 { "file" } else { "files" };
-                            let text = format!(
-                                "Signed {count} {files}. Commit .countersign/ to share it."
-                            );
-                            (GREEN, text)
+                            app.after_signing(old, count);
                         }
                         Err(err) => break Err(err),
                     },
-                    Err(err) => (RED, format!("{err:#}")),
-                };
-                app.message = Some(message);
+                    Err(err) => app.message = Some((RED, format!("{err:#}"))),
+                }
                 terminal = start();
             }
         }

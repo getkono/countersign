@@ -39,7 +39,28 @@ enum Step {
 /// starts from what the one before it left.
 type Subject = (u8, String);
 
+/// The kind of a step that was dropped, for the message about it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Did {
+    Mark,
+    Withdrawal,
+    Note,
+    Edit,
+}
+
+/// The steps that were dropped: of which kind, and about which file.
+type Lost = BTreeSet<(Did, String)>;
+
 impl Step {
+    fn did(&self) -> Did {
+        match self {
+            Self::Said { before, after, .. } if before.mark != after.mark => Did::Mark,
+            Self::Said { .. } => Did::Withdrawal,
+            Self::Notes { .. } => Did::Note,
+            Self::Edit(_) => Did::Edit,
+        }
+    }
+
     fn subject(&self) -> Subject {
         match self {
             Self::Said { about, .. } => (0, about.version.path.clone()),
@@ -92,8 +113,8 @@ impl Step {
 pub(super) struct Undo {
     done: Vec<Step>,
     undone: Vec<Step>,
-    /// The files whose steps were dropped when the repository was read last.
-    dropped: BTreeSet<String>,
+    /// What was dropped when the repository was read last.
+    dropped: Lost,
 }
 
 impl Undo {
@@ -124,23 +145,43 @@ impl Undo {
         })
     }
 
-    fn forget(&mut self, subjects: &BTreeSet<Subject>) {
+    /// Drop all steps about `subjects`, and return which those were.
+    fn forget(&mut self, subjects: &BTreeSet<Subject>) -> Lost {
+        let mut lost = Lost::new();
         for steps in [&mut self.done, &mut self.undone] {
-            steps.retain(|step| !subjects.contains(&step.subject()));
+            steps.retain(|step| {
+                let subject = step.subject();
+                let stays = !subjects.contains(&subject);
+                if !stays {
+                    lost.insert((step.did(), subject.1));
+                }
+                stays
+            });
         }
+        lost
     }
 
-    /// Say which files lost their steps.
+    /// Say which steps were dropped.
     pub(super) fn said_dropped(&self) -> Option<String> {
-        let paths: Vec<String> = self.dropped.iter().cloned().collect();
-        (!paths.is_empty()).then(|| lost_steps(&paths))
+        (!self.dropped.is_empty()).then(|| lost_steps(&self.dropped))
     }
 }
 
-/// Which files lost their steps, in a sentence.
-fn lost_steps(paths: &[String]) -> String {
-    let named = named(paths);
-    format!("What you did about {named} cannot be undone or redone any more.")
+/// Which steps were dropped, in a sentence.
+fn lost_steps(lost: &Lost) -> String {
+    let kinds = [
+        (Did::Mark, "marks of"),
+        (Did::Withdrawal, "withdrawals of"),
+        (Did::Note, "notes on"),
+        (Did::Edit, "edits of"),
+    ];
+    let parts = kinds.into_iter().filter_map(|(kind, name)| {
+        let of_kind = lost.iter().filter(|(did, _)| *did == kind);
+        let paths: Vec<String> = of_kind.map(|(_, path)| path.clone()).collect();
+        (!paths.is_empty()).then(|| format!("{name} {}", named(&paths)))
+    });
+    let parts = parts.collect::<Vec<_>>().join("; ");
+    format!("These steps cannot be undone or redone any more: {parts}.")
 }
 
 impl App {
@@ -213,9 +254,31 @@ impl App {
                 lost.insert(subject);
             }
         }
-        undo.forget(&lost);
-        undo.dropped = lost.into_iter().map(|(_, path)| path).collect();
+        undo.dropped = undo.forget(&lost);
         self.undo = undo;
+    }
+
+    /// Show this, which was read after `old` signed `count` files, and say so.
+    ///
+    /// That a mark is no step once it is signed needs no message. All other steps that were dropped do, also those
+    /// that were dropped when everything was read before signing.
+    pub fn after_signing(&mut self, old: Self, count: usize) {
+        let signed = old.marks.keys().chain(old.withdrawals.keys());
+        let signed = signed.map(|file| old.report.files[*file].entry.path.clone());
+        let signed: BTreeSet<String> = signed.collect();
+        let before = old.undo.dropped.clone();
+        self.resume(old);
+        let dropped = &mut self.undo.dropped;
+        dropped.extend(before);
+        dropped.retain(|(did, path)| {
+            !(matches!(did, Did::Mark | Did::Withdrawal) && signed.contains(path))
+        });
+        let files = if count == 1 { "file" } else { "files" };
+        let text = format!("Signed {count} {files}. Commit .countersign/ to share it.");
+        self.message = Some(match self.undo.said_dropped() {
+            Some(steps) => (AMBER, format!("{text} {steps}")),
+            None => (GREEN, text),
+        });
     }
 
     /// Whether the file that a step is about has the same content. Edits only look at what they wrote.
@@ -289,9 +352,8 @@ impl App {
                 }
             }
             Ok(false) => {
-                let path = subject.1.clone();
-                self.undo.forget(&BTreeSet::from([subject]));
-                let text = format!("Nothing was changed. {}", lost_steps(&[path]));
+                let lost = self.undo.forget(&BTreeSet::from([subject]));
+                let text = format!("Nothing was changed. {}", lost_steps(&lost));
                 self.message = Some((AMBER, text));
             }
             Err(err) => self.message = Some((RED, format!("{err:#}"))),
