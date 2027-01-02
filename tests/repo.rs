@@ -2040,6 +2040,108 @@ fn a_change_of_the_signers_holds_when_its_record_is_not_kept() {
     assert_eq!(repo.waiting(), ["a/three.rs", "a/two.rs"]);
 }
 
+/// Carol, whose kind of key ends sooner than that of alice, is on the list and audited `a/one.rs`. `None` when
+/// her kind signs nothing any more, or cannot be made here.
+fn short_lived() -> Option<Fixture> {
+    let repo = Fixture::new("sha256");
+    let is_over = key::Kind::of("ssh-ed25519").unwrap().last < today();
+    if is_over || !make_carol(&repo, &["-t", "ed25519"]) {
+        return None;
+    }
+    repo.write(SIGNERS, &(repo.signer("alice") + &repo.signer("carol")));
+    repo.commit("carol");
+    repo.sign_all("alice");
+    repo.write("a/one.rs", "fn one() { 1 }\n");
+    repo.commit("edit");
+    repo.sign("carol", Kind::Audit, &["a/one.rs"]);
+    repo.commit("audit");
+    Some(repo)
+}
+
+#[test]
+fn a_key_that_lasts_longer_vouches_for_what_others_signed() {
+    let Some(repo) = short_lived() else {
+        return;
+    };
+    let (code, said) = repo.cli(&["check"]);
+    assert!(
+        code == 0 && said.contains("  vouch    1 record is by a kind"),
+        "{said}"
+    );
+    let (code, said) = repo.cli(&["signer", "vouch"]);
+    assert_eq!(code, 0, "{said}");
+    for part in ["can vouch for this record", "audited a/one.rs", "press `a`"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+
+    let mut app = checkout(&repo);
+    press(&mut app, "E.");
+    click(&mut app, "signers.toml");
+    let said = screen_of(&mut app, 200, 60);
+    assert!(said.contains("audit again"), "{said}");
+    assert!(said.contains("audited a/one.rs"), "{said}");
+    press(&mut app, "a");
+    // Her own key cannot, and signs nothing that would seem to.
+    let before = repo.records().len();
+    let said = app.sign(&repo.key("carol")).unwrap_err().to_string();
+    assert!(said.contains("can vouch for nothing"), "{said}");
+    assert_eq!(repo.records().len(), before);
+
+    assert_eq!(app.sign(&repo.key("alice")).unwrap(), 1);
+    repo.commit("vouch");
+    let (records, _) = record::load(&repo.repo()).unwrap();
+    let [.., hers, vouch] = &records[..] else {
+        panic!();
+    };
+    assert_eq!(vouch.body.vouched, std::slice::from_ref(&hers.digest));
+    // Only this record needs a version of countersign that knows what it means.
+    assert_eq!((hers.body.version, vouch.body.version), (2, 3));
+    let (code, said) = repo.cli(&["signer", "vouch"]);
+    assert!(code == 0 && said.contains("nothing to vouch for"), "{said}");
+    let (code, said) = repo.cli(&["check"]);
+    assert!(code == 0 && !said.contains("  vouch "), "{said}");
+    assert!(said.contains("vouches for 1 earlier record"), "{said}");
+    log(&repo, 0, &["the history is whole"]);
+    let app = checkout(&repo);
+    assert!(app.bodies().is_empty());
+}
+
+#[test]
+fn a_mark_on_the_signers_is_about_what_it_vouches_for() {
+    let Some(repo) = short_lived() else {
+        return;
+    };
+    let mut app = checkout(&repo);
+    press(&mut app, "E.");
+    click(&mut app, "signers.toml");
+    press(&mut app, "a");
+    assert_eq!(app.bodies().len(), 1);
+    // One more record, which nobody has looked at here.
+    repo.sign("carol", Kind::Audit, &["a/two.rs"]);
+    let said = app.sign(&repo.key("alice")).unwrap_err().to_string();
+    let lost = format!("{SIGNERS} changed and lost");
+    assert!(said.contains(&lost), "{said}");
+}
+
+#[test]
+fn only_a_signature_of_the_signers_can_vouch() {
+    let repo = Fixture::audited("sha256");
+    let path = repo.root().join(RECORDS).join("vouch.toml");
+    let digest = "0".repeat(64);
+    let start = format!("repository = '{ID}'\nkind = 'audit'\ncreated = '2027-01-01T00:00:00Z'\n");
+    let file = |path: &str| {
+        format!("[[file]]\npath = '{path}'\nmode = '100644'\nblob = 'x'\nsha256 = 'x'\n")
+    };
+    for (version, about) in [(3, "a/one.rs"), (2, SIGNERS)] {
+        let file = file(about);
+        let text = format!("version = {version}\n{start}vouched = ['{digest}']\n{file}");
+        repo.write_record("alice", &path, &text);
+        let (code, said) = repo.cli(&["check"]);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains("can vouch for other records"), "{said}");
+    }
+}
+
 #[test]
 fn a_choice_needs_one_key_and_something_it_signed() {
     let repo = shared();

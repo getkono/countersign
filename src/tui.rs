@@ -637,6 +637,8 @@ impl App {
             let is_same = content(&now) == content(was) && now.version.gone == was.version.gone;
             Some(if is_same && now.version.frozen != was.version.frozen {
                 "What still counts of a retired key changed".to_owned()
+            } else if is_same && now.version.vouched != was.version.vouched {
+                "What a signature of the signers vouches for changed".to_owned()
             } else if now.version.gone && !was.version.gone {
                 format!("{path} was removed")
             } else if is_same {
@@ -809,8 +811,18 @@ impl App {
         self.current().map(|(_, file)| file.tier)
     }
 
-    /// Whether to audit `file` again to repair the history, although its content may be audited.
+    /// Whether there is a reason to audit `file` again, although its content may be audited.
     fn wants_again(&self, file: &File) -> bool {
+        self.can_vouch(file) || self.repairs(file)
+    }
+
+    /// Whether `file` is the list of signers, and signing it can vouch for earlier records.
+    fn can_vouch(&self, file: &File) -> bool {
+        file.entry.path == SIGNERS && !self.report.vouching.is_empty()
+    }
+
+    /// Whether auditing `file` again puts right something in the history.
+    fn repairs(&self, file: &File) -> bool {
         let history = self.history.as_ref();
         history.is_some_and(|history| history.wants_again(file))
     }
@@ -1256,12 +1268,28 @@ impl App {
     fn sign_marked(&mut self, key: &Path, fingerprint: &str) -> Result<usize> {
         let bodies = self.bodies();
         self.may_sign(fingerprint, &bodies)?;
+        let vouched = self.report.vouched_by(&Key::read(key)?);
+        let signers = self.report.files.iter().enumerate();
+        let mut signers = signers.filter(|(at, file)| {
+            file.entry.path == SIGNERS && self.marks.contains_key(at) && !self.repairs(file)
+        });
+        let is_only_to_vouch =
+            signers.any(|(_, file)| matches!(file.state, audit::State::Audited { .. }));
+        if is_only_to_vouch && vouched.is_empty() {
+            bail!(
+                "{SIGNERS} is audited already, and {fingerprint} can vouch for nothing in it: that takes a \
+                 kind of key that lasts longer. Nothing was signed"
+            );
+        }
         // What this key signed just now.
         let mut signed = Vec::new();
         for mut body in apart(bodies, fingerprint) {
             let own = body.frozen.iter_mut().find(|f| f.key == fingerprint);
             if let Some(own) = own {
                 own.records.append(&mut signed);
+            }
+            if body.is_about_signers() {
+                body = body.vouching(vouched.clone());
             }
             record::sign(&self.repo, key, &body, |key| {
                 self.report.signers.is_active(key)
@@ -1586,6 +1614,7 @@ impl App {
         }
         if path == SIGNERS {
             let mut rows = self.report.frozen_rows();
+            rows.extend(self.report.vouching_rows());
             if file.needs_review()
                 && let Ok(Some(new)) = self.repo.on_disk(SIGNERS)
             {

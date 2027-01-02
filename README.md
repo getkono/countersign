@@ -404,7 +404,7 @@ an earlier date. This also means that an old release can fail when you check it 
 
 An end date does not stop a thief. A key without `only` may change this list, its own last day included.
 
-`countersign signer` prints the list, and `signer add`, `until`, `limit`, `retire`, `rotate` and `drop` change it after showing the
+`countersign signer` prints the list, `signer vouch` what can be [vouched for](#when-a-kind-is-phased-out), and `signer add`, `until`, `limit`, `retire`, `rotate` and `drop` change it after showing the
 edit. `signer keep` chooses what still counts of a retired key, below. In the review, `S` does the same. Commit a
 signed list before you change it again: each change is checked against the one before.
 
@@ -421,6 +421,37 @@ The choice is in this checkout only, so whoever signs the list in another clone 
 shows both kinds before you sign. A record that comes in after you chose does not count. After the signature nothing
 changes the choice, except to drop the key, which ends every audit it signed. Two things stay whatever you choose: what
 the key withdrew, and changes of `signers.toml` that it signed, so look at who is on the list too.
+
+#### When a kind is phased out
+
+Until when a kind signs and whether what it signed still counts are two things. Every kind above counts by itself,
+also after its last day. Should somebody become able to forge the signatures of a kind, a later version can phase it
+out. Then a record by such a key counts only when a signature by a kind that still counts has named it, by its
+SHA-256. That goes for the changes of `signers.toml` too.
+
+So let somebody whose kind lasts longer vouch for what the others signed, while that kind still counts. `check` says
+when there is something to vouch for:
+
+1. `countersign signer vouch` lists those records. The review shows the same list above `signers.toml`. Look for any
+   you do not know.
+2. Press `a` on `signers.toml`, also when it is audited already, and sign. It takes a key of the longer lasting kind
+   that may change the list. Every signature of `signers.toml` by such a key vouches for all of them.
+3. Do it again after somebody signed with the old kind. What nobody else vouched for stops counting once the old
+   kind is phased out.
+
+Before that day, vouching changes nothing about what counts. From then on:
+
+- A record that nobody vouched for approves nothing, and `check` lists it as refused. What it withdrew stays withdrawn.
+- When nobody vouched for the first signature of the list, `check` exits 1 until somebody on the list does. That is
+  worth less than before, because whoever can forge the old kind could have put themselves on the list. What your
+  computer [remembers](#whose-signatures-these-are) still shows whether the signers were replaced.
+- After somebody has vouched, a later change of the list by the old kind needs a key that could change the list before
+  that change. So nobody can forge a way onto the list and vouch for themselves.
+
+A record that vouches has `version = 3`. An older `countersign` says that it is too old to read it, and exits 2. All
+other records stay at `version = 2`.
+
+### Records
 
 `lists/` has a copy of each list of signers that was signed, because every change is checked against the one before,
 and a squash can take the commit away that had it. `records/` holds one signed file per review. Records are only ever added, so parallel reviews do not
