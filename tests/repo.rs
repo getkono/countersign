@@ -4673,7 +4673,7 @@ fn define_prints_what_a_name_is() {
         ("String", "No definition of String in this repository."),
         (
             "String::make",
-            "No definition of String in this repository, so none of String::make.",
+            "make is defined here, but no definition, file or folder is called String, so String::make may be from elsewhere.",
         ),
         ("x\u{202e}", "No definition of x⟨U+202E⟩ in"),
         ("", "No definition of"),
@@ -4917,7 +4917,10 @@ fn a_name_from_elsewhere_has_a_line_and_no_box() {
     let (_repo, mut app) = explained();
     for (name, said) in [
         ("String", "No definition of String in this repository."),
-        ("new();", "No definition of String in this repository, so"),
+        (
+            "new();",
+            "new is defined here, but no definition, file or folder is called String",
+        ),
         ("gone()", "No definition of gone in this repository."),
     ] {
         let screen = right_click(&mut app, name);

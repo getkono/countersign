@@ -99,7 +99,8 @@ in this repository can be clicked as well, or chosen with `tab` and `enter`, and
 back to the name before. Functions have no body there. Types have all of their fields.
 
 `countersign define NAME` prints the same of the files as they are on disk, and `OWNER::NAME` only what is in that
-owner, if there is any. It exits 2 when nothing here defines the name.
+owner, if there is any. It exits 2 when nothing here defines the name, or when nothing here is called like the
+owner. That may then be another name for this code, so ask for the name alone.
 
 | Key | In an open file |
 | --- | --- |

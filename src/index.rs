@@ -282,11 +282,12 @@ impl Index {
         if !self.has(name) {
             return Err(format!("No definition of {shown} in this repository."));
         }
-        // Those of the same name here are about something else then.
+        // Those of the same name here are about something else then, as far as one can tell.
         if let Some(of) = of.filter(|of| !self.knows(of)) {
             let of = visible_line(of);
             return Err(format!(
-                "No definition of {of} in this repository, so none of {of}::{shown}."
+                "{shown} is defined here, but no definition, file or folder is called {of}, \
+                 so {of}::{shown} may be from elsewhere."
             ));
         }
         let mut sites = self.sites(name, of, from);
