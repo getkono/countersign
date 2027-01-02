@@ -480,12 +480,13 @@ impl Roll {
     }
 
     /// Each key that `next` retires, with the ones of `records` that count now. Where somebody chose between
-    /// them, only the `choices` go on counting.
+    /// them, only the `choices` go on counting. `is_change` is whether a record changed the list that counts now.
     pub(crate) fn freeze(
         &self,
         next: &Signers,
         records: &[Record],
         choices: &Choices,
+        is_change: impl Fn(&Record) -> bool,
     ) -> Vec<Retiring> {
         let retired = next.keys.iter().filter(|(_, (_, retired))| *retired);
         retired
@@ -501,7 +502,7 @@ impl Roll {
                     name: audit::name(&self.signers, key),
                     last: self.signers.until(key),
                     records: theirs
-                        .map(|record| Kept::new(record, stays(record)))
+                        .map(|record| Kept::new(record, stays(record), is_change(record)))
                         .collect(),
                 }
             })

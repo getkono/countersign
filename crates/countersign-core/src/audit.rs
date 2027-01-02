@@ -789,7 +789,11 @@ fn judge(
     let over = endings.iter().filter(|(over, _)| *over);
     problems.extend(over.map(|(_, text)| text.clone()));
     let retiring = match &written {
-        Some(written) => trust.roll.freeze(written, records, &kept::load(repo)?),
+        Some(written) => {
+            let choices = kept::load(repo)?;
+            let is_change = |record: &Record| trust.is_change(record);
+            trust.roll.freeze(written, records, &choices, is_change)
+        }
         None => Vec::new(),
     };
     let mut unused = Vec::new();

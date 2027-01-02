@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{RECORDS, Row};
 use crate::git::{Repo, sha256};
 use crate::notes::write_whole;
-use crate::record::{Frozen, Record};
+use crate::record::{Frozen, Kind, Record};
 use crate::visible::{visible_line, visible_path};
 
 /// By key, the SHA-256 of each record that was chosen.
@@ -48,10 +48,13 @@ pub struct Kept {
     pub about: String,
     /// Whether it still counts once the list is signed.
     pub counts: bool,
+    /// What of it holds even when it does not count, in words for the screen.
+    pub holds: Option<&'static str>,
 }
 
 impl Kept {
-    pub(crate) fn new(record: &Record, counts: bool) -> Self {
+    /// `is_change` is whether it made a change of the list of signers that counts.
+    pub(crate) fn new(record: &Record, counts: bool, is_change: bool) -> Self {
         let body = &record.body;
         let files = body.files.iter().map(|pin| &pin.path);
         let mut paths = files.chain(body.removed.iter().map(|removal| &removal.path));
@@ -67,12 +70,23 @@ impl Kept {
             digest: record.digest.clone(),
             about: format!("{} {first}{more}", body.kind),
             counts,
+            holds: match body.kind {
+                Kind::Withdraw => Some("it holds"),
+                _ => is_change.then_some("its change of the signers holds"),
+            },
         }
+    }
+
+    /// What holds of it although it was left out.
+    fn holds_anyway(&self) -> Option<&'static str> {
+        self.holds.filter(|_| !self.counts)
     }
 
     /// What it is, for the screen.
     pub fn label(&self) -> String {
-        format!("{}  {}", visible_path(&self.id), self.about)
+        let holds = self.holds_anyway();
+        let holds = holds.map_or(String::new(), |holds| format!("({holds})  "));
+        format!("{}  {holds}{}", visible_path(&self.id), self.about)
     }
 }
 
@@ -118,7 +132,9 @@ impl Retiring {
         let who = format!("{} of {} is retired.", self.key, visible_line(&self.name));
         let (kept, gone): (Vec<&Kept>, Vec<&Kept>) =
             self.records.iter().partition(|record| record.counts);
+        let holds = gone.iter().any(|record| record.holds_anyway().is_some());
         let text = match kept.len() {
+            0 if holds => format!("{who} Of what it signed, only what is marked here holds."),
             0 => format!("{who} Nothing it signed counts."),
             1 => format!("{who} This record of it still counts:"),
             many => format!("{who} These {many} records still count:"),
@@ -137,6 +153,11 @@ impl Retiring {
             };
             rows.push((Row::Heading, text));
             rows.extend(gone.into_iter().map(|record| (Row::Removed, row(record))));
+        }
+        if holds {
+            let text = "Withdrawals and changes of the signers hold whatever is chosen. To take back such a \
+                        change, like a key that was added, edit the list.";
+            rows.push((Row::Text, text.to_owned()));
         }
         rows
     }

@@ -235,6 +235,9 @@ enum SignerCommand {
     /// For a key that somebody else may have used. What only the other records approve needs review again. With
     /// nothing but the key, lists its records.
     ///
+    /// Two things hold whatever you choose: what the key withdrew, and the changes of the list of signers that it
+    /// signed. If a thief added a key, take it off the list as well.
+    ///
     /// The choice stays in this checkout until the list is signed here. Whoever signs it elsewhere has to
     /// choose again.
     Keep {

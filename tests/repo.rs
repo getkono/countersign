@@ -1996,9 +1996,48 @@ fn a_withdrawal_holds_when_its_record_is_not_kept() {
     assert_eq!(repo.waiting(), ["a/one.rs"]);
     assert_eq!(repo.cli(&["signer", "retire", "bob", "--yes"]).0, 0);
     let args = ["signer", "keep", "bob", "--in", "before", "--yes"];
-    assert_eq!(repo.cli(&args).0, 0);
+    let (code, said) = repo.cli(&args);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("(it holds)  withdrawn a/one.rs"), "{said}");
     repo.sign("alice", Kind::Audit, &[SIGNERS]);
     assert!(repo.waiting().contains(&"a/one.rs".to_owned()));
+}
+
+#[test]
+fn a_change_of_the_signers_holds_when_its_record_is_not_kept() {
+    let (repo, _) = stolen();
+    repo.git(&["checkout", "--", SIGNERS]);
+    let args = ["-q", "-t", "ed25519", "-N", "", "-f", "carol"];
+    run(repo.dir.path(), "ssh-keygen", &args);
+    let list = list_of(&repo) + &repo.signer("carol");
+    repo.write(SIGNERS, &list);
+    let id = signed_id(&repo, || repo.sign("bob", Kind::Audit, &[SIGNERS]));
+    repo.commit("add carol");
+    assert_eq!(repo.cli(&["signer", "retire", "bob", "--yes"]).0, 0);
+
+    let holds = format!("{id}  (its change of the signers holds)  audited {SIGNERS}");
+    let take_back = "like a key that was added, edit the list.";
+    let (code, said) = repo.cli(&["signer", "keep", "bob", "--all", "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains("holds"), "{said}");
+    let (code, said) = repo.cli(&["signer", "keep", "bob", "--in", "before", "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&holds) && said.contains(take_back), "{said}");
+    let (code, said) = repo.cli(&["signer", "keep", "bob", &id, "--without", &id, "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("only what is marked here holds."), "{said}");
+    let mut app = checkout(&repo);
+    let said = screen_of(&mut app, 300, 60);
+    assert!(said.contains(&holds), "{said}");
+    press(&mut app, "Sjjc");
+    assert_eq!(app.state(), Doing::Keep);
+    let said = screen(&mut app);
+    assert!(said.contains("(its change of the signers holds)"), "{said}");
+
+    // As it says: the key that was added still signs.
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.sign("carol", Kind::Audit, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/three.rs", "a/two.rs"]);
 }
 
 #[test]
