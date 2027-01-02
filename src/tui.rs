@@ -41,6 +41,7 @@ mod action;
 mod define;
 mod editor;
 mod history;
+mod keep;
 mod names;
 mod note;
 mod outline;
@@ -56,6 +57,7 @@ use action::to_change;
 pub use action::{Action, State};
 use define::Defined;
 use history::View;
+use keep::Keep;
 use names::{Left, Names, Pick};
 use note::Draft;
 use outline::Before;
@@ -233,6 +235,8 @@ enum Mode {
     Confirm(Confirm),
     /// Who may sign for what.
     Signers(Board),
+    /// Which records of a retired key still count.
+    Keep(Box<Keep>),
     /// Whether these are the signers this computer knows.
     Trust(Shown),
     /// What to compare the selected file with.
@@ -281,7 +285,8 @@ pub enum Flow {
     Reload,
     /// This control file was edited. Read the repository again, and say so.
     Configured(&'static str),
-    /// An edit of a control file was undone or redone, as the message says. Read the repository again.
+    /// An edit of a control file was undone or redone, or records were chosen, as the message says. Read the
+    /// repository again.
     Undone,
     /// Try out the key in this file, to put it in the place of the one that signs here.
     Rotate(PathBuf),
@@ -588,6 +593,7 @@ impl App {
             Mode::Tier(choice) => self.outdated_choice(choice),
             Mode::Confirm(confirm) => self.outdated_edit(confirm),
             Mode::Signers(board) => self.changed(&board.about),
+            Mode::Keep(open) => self.outdated_keep(open),
             Mode::Trust(_) => trust_changed.map(str::to_owned),
             Mode::Versions(open) => self.changed(&open.about),
             Mode::Search(search) => self.changed(&search.about),
@@ -628,9 +634,12 @@ impl App {
                 let Exact { mode, blob, .. } = &about.version;
                 (mode.clone(), blob.clone(), about.edited.clone())
             };
-            Some(if now.version.gone && !was.version.gone {
+            let is_same = content(&now) == content(was) && now.version.gone == was.version.gone;
+            Some(if is_same && now.version.frozen != was.version.frozen {
+                "What still counts of a retired key changed".to_owned()
+            } else if now.version.gone && !was.version.gone {
                 format!("{path} was removed")
-            } else if content(&now) == content(was) && now.version.gone == was.version.gone {
+            } else if is_same {
                 format!("{path} is compared with something else now")
             } else {
                 format!("{path} changed")
@@ -1345,6 +1354,7 @@ impl App {
             Mode::Tier(_) => self.draw_tiers(frame),
             Mode::Confirm(_) => self.draw_confirm(frame),
             Mode::Signers(_) => self.draw_signers(frame),
+            Mode::Keep(_) => self.draw_keep(frame),
             Mode::Trust(_) => self.draw_trust(frame),
             Mode::Versions(_) => self.draw_versions(frame),
             Mode::Browse | Mode::History(_) | Mode::Search(_) | Mode::Leave => {}
@@ -1710,11 +1720,21 @@ impl App {
     fn draw_keys(&mut self, frame: &mut Frame, area: Rect) {
         match &self.mode {
             Mode::Signers(board) if !board.asks() => {
+                let choose = match self.report.retiring.is_empty() {
+                    true => "",
+                    false => " c what counts,",
+                };
                 let keys = " a add, l limit, u last day, r retire, d drop, R rotate yours, t trust, esc to leave";
+                let keys = format!("{choose}{keys}").fg(MUTED);
+                frame.render_widget(cut_to(keys.into(), area.width), area);
+                return;
+            }
+            Mode::Keep(open) if !open.asks() => {
+                let keys = " space this one, a all or none, c those in a commit, enter to choose, esc to cancel";
                 frame.render_widget(cut_to(keys.fg(MUTED).into(), area.width), area);
                 return;
             }
-            Mode::Reason(_) | Mode::Note(_) | Mode::Signers(_) => {
+            Mode::Reason(_) | Mode::Note(_) | Mode::Signers(_) | Mode::Keep(_) => {
                 frame.render_widget(" enter to confirm, esc to cancel".fg(MUTED), area);
                 return;
             }

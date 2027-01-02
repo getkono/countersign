@@ -1818,7 +1818,7 @@ fn a_retired_key_keeps_what_it_signed_and_signs_nothing_new() {
     }
     let said = repo.cli(&["check"]).1;
     assert!(
-        said.contains("is retired, and this was not there when it was"),
+        said.contains("is retired, and this is not one of its records that still count"),
         "{said}"
     );
     // Nor does it change the list, or say itself what counts.
@@ -1833,6 +1833,268 @@ fn a_retired_key_keeps_what_it_signed_and_signs_nothing_new() {
     repo.commit("undo");
     assert_eq!(repo.waiting(), [""; 0]);
     log(&repo, 1, &["bob"]);
+}
+
+/// Three audits by bob, of whom the first is in the commit `before`, and the last may be by a thief. Returns the
+/// ID of each.
+fn stolen() -> (Fixture, [String; 3]) {
+    let repo = shared();
+    for (path, text) in [
+        ("a/one.rs", "fn one() { 1 }\n"),
+        ("a/two.rs", "fn two() { 2 }\n"),
+    ] {
+        repo.write(path, text);
+    }
+    repo.write("a/three.rs", "fn three() {}\n");
+    repo.commit("edit");
+    let sign = |path: &str| signed_id(&repo, || repo.sign("bob", Kind::Audit, &[path]));
+    let one = sign("a/one.rs");
+    repo.commit("audit one");
+    repo.git(&["tag", "before"]);
+    let two = sign("a/two.rs");
+    let three = sign("a/three.rs");
+    repo.commit("audit more");
+    assert_eq!(repo.waiting(), [""; 0]);
+    let (code, said) = repo.cli(&["signer", "retire", "bob", "--yes"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("countersign signer keep"), "{said}");
+    (repo, [one, two, three])
+}
+
+#[test]
+fn whoever_retires_a_key_chooses_which_records_stay() {
+    let (repo, [one, two, three]) = stolen();
+    // With nothing but the key it only lists.
+    let (code, said) = repo.cli(&["signer", "keep", "bob"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("These 3 records still count:"), "{said}");
+    assert!(said.contains(&format!("{one}  audited a/one.rs")), "{said}");
+
+    let keep = ["keep", "bob", "--in", "before"];
+    let (code, said) = asked(&repo, ".", "signer", &keep, "n\n");
+    assert_eq!(code, 1, "{said}");
+    assert_eq!(repo.report().frozen[0].records.len(), 3);
+    let (code, said) = asked(&repo, ".", "signer", &keep, "y\n");
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("These 2 do not, as chosen here:"), "{said}");
+    assert_eq!(repo.report().frozen[0].records.len(), 1);
+    // Whoever signs sees both, and nothing is decided before.
+    let mut app = App::new(repo.repo(), repo.report(), "HEAD");
+    let said = screen_at(&mut app, 200);
+    for part in ["cord of it still counts", "These 2 do not", &three] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!(repo.waiting(), [SIGNERS]);
+
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    repo.commit("retire bob");
+    assert_eq!(repo.waiting(), ["a/three.rs", "a/two.rs"]);
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 1, "{said}");
+    for id in [&two, &three] {
+        assert!(said.contains(&format!("refused  record {id}")), "{said}");
+    }
+    // The signature decided it, and no choice after that lets more in.
+    let all = ["signer", "keep", "bob", "--all", "--yes"];
+    assert_eq!(repo.cli(&all).0, 2);
+    let mine = repo.fingerprint("bob");
+    let (code, said) = repo.cli(&["signer", "keep", &mine, "--all", "--yes"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("is retired already"), "{said}");
+    fs::remove_dir_all(repo.root().join(".git/countersign")).unwrap();
+    assert_eq!(repo.waiting(), ["a/three.rs", "a/two.rs"]);
+    // Somebody else may audit them again.
+    repo.sign_all("alice");
+    assert_eq!(repo.cli(&["check"]).0, 0);
+}
+
+#[test]
+fn records_to_keep_are_named_or_left_out_one_by_one() {
+    let (repo, [one, two, three]) = stolen();
+    let chosen = |args: &[&str]| {
+        let args = [&["signer", "keep", "bob", "--yes"], args].concat();
+        let (code, said) = repo.cli(&args);
+        assert_eq!(code, 0, "{said}");
+        let report = repo.report();
+        let kept = report.retiring[0].records.iter();
+        let kept = kept.filter(|record| record.counts);
+        kept.map(|record| record.id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(chosen(&["--without", &two]), [&*one, &three]);
+    assert_eq!(chosen(&[&two]), [&*two]);
+    assert_eq!(chosen(&["--in", "before", &three]), [&*one, &three]);
+    assert_eq!(
+        chosen(&["--in", "HEAD", "--without", &three]),
+        [&*one, &two]
+    );
+    assert_eq!(chosen(&["--all"]), [&*one, &two, &three]);
+    assert!(chosen(&["--in", "HEAD~4"]).is_empty());
+
+    for (args, why) in [
+        (vec!["bob", "nothing"], "no record nothing"),
+        (vec!["bob", "2"], "more than one record"),
+        (vec!["bob", "--in", "nowhere"], "git rev-parse"),
+        (vec!["alice", "--all"], "no key that is being retired"),
+    ] {
+        let (code, said) = repo.cli(&[&["signer", "keep"], &args[..]].concat());
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains(why), "{why}: {said}");
+    }
+}
+
+#[test]
+fn a_record_that_comes_after_the_choice_does_not_count() {
+    let (repo, _) = stolen();
+    assert_eq!(repo.cli(&["signer", "keep", "bob", "--all", "--yes"]).0, 0);
+    repo.write("a/one.rs", "fn one() { evil() }\n");
+    repo.commit("edit");
+    repo.sign("bob", Kind::Audit, &["a/one.rs"]);
+    let report = repo.report();
+    assert_eq!(report.retiring[0].records.len(), 4);
+    assert_eq!(report.frozen[0].records.len(), 3);
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+}
+
+#[test]
+fn a_record_with_the_id_of_one_in_the_commit_is_not_kept_for_it() {
+    let (repo, [one, ..]) = stolen();
+    // The thief has the key, so the signature is good.
+    let path = repo.root().join(RECORDS).join(format!("{one}.toml"));
+    let text = fs::read_to_string(&path).unwrap();
+    repo.write_record("bob", &path, &(text + "\n"));
+    let args = ["signer", "keep", "bob", "--in", "before", "--yes"];
+    let (code, said) = repo.cli(&args);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("Nothing it signed counts."), "{said}");
+}
+
+#[test]
+fn a_choice_is_forgotten_when_the_key_is_retired_again() {
+    let (repo, [one, ..]) = stolen();
+    let retired = list_of(&repo);
+    assert_eq!(repo.cli(&["signer", "keep", "bob", &one, "--yes"]).0, 0);
+    repo.git(&["checkout", "--", SIGNERS]);
+    assert!(repo.report().retiring.is_empty());
+    assert_eq!(repo.cli(&["signer", "retire", "bob", "--yes"]).0, 0);
+    assert_eq!(list_of(&repo), retired);
+    assert_eq!(repo.report().frozen[0].records.len(), 3);
+
+    // Without the choice all would count, so one that cannot be read is no reason to go on.
+    let file = repo.root().join(".git/countersign/keep.toml");
+    fs::write(file, "nonsense").unwrap();
+    let (code, said) = repo.cli(&["check"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("Delete it and choose again"), "{said}");
+}
+
+#[test]
+fn a_withdrawal_holds_when_its_record_is_not_kept() {
+    let (repo, _) = stolen();
+    repo.git(&["checkout", "--", SIGNERS]);
+    repo.sign("alice", Kind::Audit, &["a/one.rs"]);
+    repo.sign("bob", Kind::Withdraw, &["a/one.rs"]);
+    assert_eq!(repo.waiting(), ["a/one.rs"]);
+    assert_eq!(repo.cli(&["signer", "retire", "bob", "--yes"]).0, 0);
+    let args = ["signer", "keep", "bob", "--in", "before", "--yes"];
+    assert_eq!(repo.cli(&args).0, 0);
+    repo.sign("alice", Kind::Audit, &[SIGNERS]);
+    assert!(repo.waiting().contains(&"a/one.rs".to_owned()));
+}
+
+#[test]
+fn the_tui_chooses_which_records_of_a_retired_key_stay() {
+    let (repo, [_, _, three]) = stolen();
+    let mut app = checkout(&repo);
+    let counting = |app: &mut App, count: usize| {
+        let said = screen(app);
+        let title = format!("{count} of 3 records of bob still count");
+        assert!(said.contains(&title), "{said}");
+    };
+    press(&mut app, "S");
+    assert!(screen(&mut app).contains("c what counts"));
+    // Only a key that is being retired has a choice.
+    press(&mut app, "c");
+    assert_eq!(app.state(), Doing::Signers);
+    assert!(screen_at(&mut app, 200).contains("no key that is being retired"));
+    press(&mut app, "jjc");
+    assert_eq!(app.state(), Doing::Keep);
+    counting(&mut app, 3);
+    press(&mut app, "a");
+    counting(&mut app, 0);
+    press(&mut app, "j ");
+    counting(&mut app, 1);
+    click(&mut app, &three);
+    counting(&mut app, 2);
+
+    press(&mut app, "cnowhere\n");
+    assert_eq!(app.state(), Doing::Ask);
+    assert!(screen(&mut app).contains("Commit? nowhere"));
+    for _ in 0.."nowhere".len() {
+        app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    press(&mut app, "before\n");
+    counting(&mut app, 1);
+    assert!(screen(&mut app).contains("1 of these 3 records are in before."));
+    assert_eq!(repo.report().frozen[0].records.len(), 3);
+    assert_eq!(press(&mut app, "\n"), Flow::Undone);
+    assert!(screen_at(&mut app, 200).contains("1 of 3 records of bob still count once"));
+    assert_eq!(repo.report().frozen[0].records.len(), 1);
+
+    // It can be undone, and done again.
+    update(&repo, &mut app);
+    assert!(step(&mut app, 'z').contains("Undid: choose which records of bob still count."));
+    assert_eq!(repo.report().frozen[0].records.len(), 3);
+    update(&repo, &mut app);
+    assert!(step(&mut app, 'y').contains("Redid: choose which records of bob"));
+    update(&repo, &mut app);
+    press(&mut app, "E.");
+    click(&mut app, "signers.toml");
+    // What it says changed while it was on the screen, so the first one only says that.
+    press(&mut app, "aa");
+    assert_eq!(app.sign(&repo.key("alice")).unwrap(), 1);
+    assert_eq!(repo.waiting(), ["a/three.rs", "a/two.rs"]);
+    // Once it is signed there is nothing to take back.
+    let mut fresh = checkout(&repo);
+    fresh.after_signing(app, 1);
+    let said = screen_at(&mut fresh, 200);
+    assert!(said.contains("Signed 1 file."), "{said}");
+    assert!(!said.contains("cannot be undone"), "{said}");
+}
+
+#[test]
+fn a_choice_made_elsewhere_closes_what_is_open_and_drops_the_mark() {
+    let (repo, [one, ..]) = stolen();
+    let mut app = checkout(&repo);
+    press(&mut app, "Sjjc");
+    assert_eq!(app.state(), Doing::Keep);
+    let before = countersign_core::watch::look(&repo.repo(), "HEAD");
+    assert_eq!(repo.cli(&["signer", "keep", "bob", &one, "--yes"]).0, 0);
+    assert_ne!(countersign_core::watch::look(&repo.repo(), "HEAD"), before);
+    update(&repo, &mut app);
+    assert_eq!(app.state(), Doing::Closed);
+    let said = screen(&mut app);
+    assert!(said.contains("still counts of a retired key"), "{said}");
+
+    // A new record changes the list to choose from, and not what was chosen.
+    let mut app = checkout(&repo);
+    press(&mut app, "Sjjc");
+    repo.sign("bob", Kind::Waive, &["a/Cargo.toml"]);
+    repo.write("a/two.rs", "fn two() { 3 }\n");
+    repo.commit("edit");
+    repo.sign("bob", Kind::Audit, &["a/two.rs"]);
+    update(&repo, &mut app);
+    assert_eq!(app.state(), Doing::Closed);
+    assert!(screen(&mut app).contains("What a key of bob signed changed"));
+
+    let mut app = checkout(&repo);
+    press(&mut app, "E.");
+    click(&mut app, "signers.toml");
+    press(&mut app, "a");
+    assert_eq!(app.bodies().len(), 1);
+    assert_eq!(repo.cli(&["signer", "keep", "bob", "--all", "--yes"]).0, 0);
+    let said = app.sign(&repo.key("alice")).unwrap_err().to_string();
+    assert!(said.contains("Nothing was signed"), "{said}");
 }
 
 #[test]
@@ -5698,7 +5960,11 @@ fn a_key_is_rotated_in_one_step_from_the_command_line() {
 
     repo.git(&["merge", "-q", "-m", "merge", "lane"]);
     assert_eq!(repo.waiting(), ["a/one.rs"]);
-    assert!(repo.cli(&["check"]).1.contains("was not there when it was"));
+    assert!(
+        repo.cli(&["check"])
+            .1
+            .contains("is not one of its records that still count")
+    );
     repo.sign("bob", Kind::Audit, &["a/one.rs"]);
     assert_eq!(repo.cli(&["check"]).0, 0);
 }
@@ -6809,7 +7075,8 @@ fn next_state(state: Doing) -> Option<Doing> {
         Doing::Note => Doing::Tier,
         Doing::Tier => Doing::Confirm,
         Doing::Confirm => Doing::Signers,
-        Doing::Signers => Doing::Ask,
+        Doing::Signers => Doing::Keep,
+        Doing::Keep => Doing::Ask,
         Doing::Ask => Doing::Trust,
         Doing::Trust => Doing::Versions,
         Doing::Versions => Doing::Search,
@@ -6884,7 +7151,10 @@ fn next_action(action: Action) -> Option<Action> {
         Action::Until => Action::Retire,
         Action::Retire => Action::Drop,
         Action::Drop => Action::Rotate,
-        Action::Rotate => Action::All,
+        Action::Rotate => Action::Keep,
+        Action::Keep => Action::Toggle,
+        Action::Toggle => Action::InCommit,
+        Action::InCommit => Action::All,
         Action::All => Action::From,
         Action::From => return None,
     })
@@ -6904,6 +7174,11 @@ fn doing(repo: &Fixture, state: Doing) -> App {
     let _ = fs::remove_dir_all(repo.root().join(".git/countersign"));
     let _ = fs::remove_dir_all(repo.state());
     repo.write(CONFIG, FILES);
+    if state == Doing::Keep {
+        let alice = repo.signer("alice").replace("keys", "retired");
+        repo.write(SIGNERS, &(alice + &repo.signer("bob")));
+        repo.commit("retire alice");
+    }
     let mut app = match state {
         Doing::Trust => remembering(repo),
         _ => checkout(repo),
@@ -6922,6 +7197,7 @@ fn doing(repo: &Fixture, state: Doing) -> App {
         Doing::Tier => "t",
         Doing::Confirm => "tw",
         Doing::Signers => "S",
+        Doing::Keep => "Sc",
         Doing::Ask => "Sadave",
         Doing::Versions => "b",
         Doing::Search => "l/more",
@@ -7013,7 +7289,7 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
         },
 
         (Difference, Action::Close) => to(History),
-        (Ask, Action::Close) => to(Signers),
+        (Ask | Keep, Action::Close) => to(Signers),
         (Pick | Define | Note | Search, Action::Close) => to(File),
         (_, Action::Close) => to(Tree),
         (Define, Action::Accept | Action::Choose(_)) => to(File),
@@ -7033,6 +7309,11 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
         (Signers, Action::Add | Action::Limit | Action::Until | Action::Rotate) => to(Ask),
         // Nobody else would be left, so there is no edit to show.
         (Signers, Action::Retire | Action::Drop) => stays,
+        // No key is being retired.
+        (Signers, Action::Keep) => stays,
+        (Keep, Action::Accept) => Some((Tree, Flow::Undone)),
+        (Keep, Action::Toggle | Action::Choose(_) | Action::All) => stays,
+        (Keep, Action::InCommit) => to(Ask),
         (Signers, Action::Trust) => to(Trust),
         (Versions, Action::Accept | Action::Choose(_)) => to(Tree),
         (Search, Action::Seek { .. }) => stays,
@@ -7043,7 +7324,7 @@ fn leads_to(state: Doing, action: Action) -> Option<(Doing, Flow)> {
             Difference,
             Action::Split | Action::Scroll(_) | Action::Change { .. } | Action::Line(_),
         ) => stays,
-        (Pick | Tier | Signers | Versions | History | Difference, Action::Move(_)) => stays,
+        (Pick | Tier | Signers | Keep | Versions | History | Difference, Action::Move(_)) => stays,
         _ => None,
     }
 }
@@ -7144,7 +7425,7 @@ fn a_pull_closes_only_what_is_about_something_it_changed() {
                     "a/one.rs",
                 )
                 | (Doing::Tier | Doing::Confirm, CONFIG)
-                | (Doing::Signers | Doing::Ask, SIGNERS) => Doing::Closed,
+                | (Doing::Signers | Doing::Keep | Doing::Ask, SIGNERS) => Doing::Closed,
                 // Nothing is marked any more.
                 (Doing::Leave, "a/one.rs") => Doing::Tree,
                 _ => now,

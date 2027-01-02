@@ -31,7 +31,9 @@ pub enum State {
     Confirm,
     /// Looking at who may sign.
     Signers,
-    /// Typing a change of that.
+    /// Choosing which records of a retired key still count.
+    Keep,
+    /// Typing a change of the signers, or a commit whose records are kept.
     Ask,
     /// Looking at whether the signers are known here.
     Trust,
@@ -155,7 +157,13 @@ pub enum Action {
     Retire,
     Drop,
     Rotate,
-    /// Whether the history is that of everything.
+    /// Choose which records of a retired key still count.
+    Keep,
+    /// Whether the chosen record does.
+    Toggle,
+    /// Type a commit, whose records do.
+    InCommit,
+    /// Whether the history is that of everything, or whether all records still count.
     All,
     /// Compare from the chosen version.
     From,
@@ -177,6 +185,8 @@ impl App {
             Mode::Confirm(_) => State::Confirm,
             Mode::Signers(board) if board.asks() => State::Ask,
             Mode::Signers(_) => State::Signers,
+            Mode::Keep(open) if open.asks() => State::Ask,
+            Mode::Keep(_) => State::Keep,
             Mode::Trust(_) => State::Trust,
             Mode::Versions(_) => State::Versions,
             Mode::Search(_) => State::Search,
@@ -222,6 +232,7 @@ impl App {
             Mode::Tier(_) => on_tier_key(key),
             Mode::Confirm(confirm) => confirm.on_key(key),
             Mode::Signers(board) => board.on_key(key, ctrl),
+            Mode::Keep(open) => open.on_key(key, ctrl),
             Mode::Trust(shown) => self.on_trust_key(shown, key, ctrl),
             Mode::Versions(open) => open.on_key(key),
             Mode::History(view) => view.on_key(key),
@@ -304,6 +315,9 @@ impl App {
             }
             Mode::History(_) if wheel => Some(Action::Move(by)),
             Mode::History(view) => view.row_at(at).map(Action::Choose),
+            Mode::Keep(open) if open.asks() => None,
+            Mode::Keep(_) if wheel => Some(Action::Move(by)),
+            Mode::Keep(open) => open.row_at(at).map(Action::Choose),
             Mode::Tier(_) if wheel => None,
             Mode::Tier(choice) => choice.at(at).map(Action::Set),
             Mode::Confirm(_) | Mode::Trust(_) => wheel.then_some(Action::Scroll(by)),
@@ -418,6 +432,7 @@ impl App {
             Mode::Tier(choice) => self.in_tier(choice, action),
             Mode::Confirm(confirm) => self.in_confirm(confirm, action),
             Mode::Signers(board) => self.in_signers(board, action),
+            Mode::Keep(open) => self.in_keep(open, action),
             Mode::Trust(shown) => self.in_trust(shown, action),
             Mode::Versions(open) => self.in_versions(open, action),
             Mode::Search(search) => self.in_search(search, action),

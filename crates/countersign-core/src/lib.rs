@@ -6,6 +6,7 @@ pub mod audit;
 pub mod config;
 pub mod git;
 pub mod history;
+pub mod kept;
 pub mod key;
 pub mod notes;
 pub mod parallel;

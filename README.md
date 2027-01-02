@@ -405,10 +405,22 @@ an earlier date. This also means that an old release can fail when you check it 
 An end date does not stop a thief. A key without `only` may change this list, its own last day included.
 
 `countersign signer` prints the list, and `signer add`, `until`, `limit`, `retire`, `rotate` and `drop` change it after showing the
-edit. In the review, `S` does the same. Commit a signed list before you change it again: each change is checked
+edit. `signer keep` chooses what still counts of a retired key, below. In the review, `S` does the same. Commit a signed list before you change it again: each change is checked
 against the one before.
 
-Take a key out altogether when somebody else may have used it. That drops every audit it signed.
+When somebody else may have used a key, choose which of its records stay:
+
+1. `countersign signer retire bob`, or `r` in the `S` view. Until somebody signs the list, all of its records are
+   to stay.
+2. `countersign signer keep bob --in v1.2` keeps only those that were in that commit, exactly as they are there. In the
+   `S` view, `c` lists them: `space` keeps one or not, `c` asks for a commit, and `enter` chooses. On the command line,
+   name records to keep them, and use `--without RECORD` to leave one out. With nothing but the key, it lists them.
+3. Sign the list. The signature names the records that stay. What only the others approve needs review again.
+
+The choice is in this checkout only, so whoever signs the list in another clone has to choose there. The review
+shows both kinds before you sign. A record that comes in after you chose does not count. After the signature nothing
+changes the choice, except to drop the key, which ends every audit it signed. Two things stay whatever you choose: what
+the key withdrew, and changes of `signers.toml` that it signed, so look at who is on the list too.
 
 `lists/` has a copy of each list of signers that was signed, because every change is checked against the one before,
 and a squash can take the commit away that had it. `records/` holds one signed file per review. Records are only ever added, so parallel reviews do not

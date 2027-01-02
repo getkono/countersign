@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -13,6 +14,7 @@ use countersign_core::config::{
 };
 use countersign_core::git::Repo;
 use countersign_core::history::History;
+use countersign_core::kept;
 use countersign_core::key::{self, Key};
 use countersign_core::notes;
 use countersign_core::record::Kind;
@@ -225,6 +227,31 @@ enum SignerCommand {
         /// The fingerprint, or the name of somebody with one key
         who: String,
         /// Write the edit without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Choose which records of a retired key still count, before the list that retires it is signed
+    ///
+    /// For a key that somebody else may have used. What only the other records approve needs review again. With
+    /// nothing but the key, lists its records.
+    ///
+    /// The choice stays in this checkout until the list is signed here. Whoever signs it elsewhere has to
+    /// choose again.
+    Keep {
+        /// The fingerprint, or the name of somebody with one such key
+        who: String,
+        /// Keep these records, each by its ID or the start of it
+        records: Vec<String>,
+        /// Keep those that this commit has
+        #[arg(long = "in", value_name = "COMMIT")]
+        commit: Option<String>,
+        /// Do not keep this one. Without anything else to keep, all others stay
+        #[arg(long, value_name = "RECORD")]
+        without: Vec<String>,
+        /// Keep all there are now
+        #[arg(long, conflicts_with_all = ["records", "commit"])]
+        all: bool,
+        /// Choose them without asking
         #[arg(long)]
         yes: bool,
     },
@@ -645,8 +672,60 @@ fn asks(question: &str) -> Result<bool> {
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
+/// Says whether the records that were asked for are chosen now.
+fn keep(
+    repo: &Repo,
+    who: &str,
+    records: &[String],
+    commit: Option<&str>,
+    without: &[String],
+    all: bool,
+    yes: bool,
+) -> Result<bool> {
+    let report = audit::report(repo, &config(repo)?, "HEAD")?;
+    let mut retiring = report.one_retiring(who)?.clone();
+    let asked = all || commit.is_some() || !records.is_empty() || !without.is_empty();
+    if asked {
+        let digest = |id: &String| retiring.find(id).map(|record| record.digest.clone());
+        let mut digests: BTreeSet<String> = records.iter().map(digest).collect::<Result<_>>()?;
+        if let Some(commit) = commit {
+            digests.extend(kept::records_in(repo, commit)?);
+        } else if records.is_empty() {
+            digests.extend(retiring.records.iter().map(|record| record.digest.clone()));
+        }
+        for id in without {
+            digests.remove(&digest(id)?);
+        }
+        retiring.keep(&digests);
+    }
+    say(&retiring.rows());
+    if !asked {
+        return Ok(true);
+    }
+    if !yes && !asks("Choose this?")? {
+        println!("Nothing was changed.");
+        return Ok(false);
+    }
+    kept::choose(repo, &retiring.key, Some(&retiring.chosen()))?;
+    println!(
+        "\nRun `countersign` to review and sign {SIGNERS}. The choice is only in this checkout until then."
+    );
+    Ok(true)
+}
+
 fn change_signers(repo: &Repo, step: SignerCommand, signing: Option<&Path>) -> Result<bool> {
     let (step, yes) = match step {
+        SignerCommand::Keep {
+            who,
+            records,
+            commit,
+            without,
+            all,
+            yes,
+        } => {
+            let commit = commit.as_deref();
+            return keep(repo, &who, &records, commit, &without, all, yes);
+        }
         SignerCommand::Add {
             name,
             key,

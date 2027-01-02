@@ -3,6 +3,7 @@
 //! Signing is no step, because a signature is a record. Nor is moving around, which changes nothing.
 
 use countersign_core::config::Change;
+use countersign_core::kept;
 use countersign_core::notes::{self, Note};
 
 use super::*;
@@ -33,6 +34,15 @@ enum Step {
     },
     /// A control file was written.
     Edit(Change),
+    /// The records of a retired key that still count were chosen.
+    Keep {
+        key: String,
+        /// Whose it is.
+        name: String,
+        /// `None` when nobody had chosen.
+        before: Option<Vec<String>>,
+        after: Vec<String>,
+    },
 }
 
 /// What a step is about: which kind of thing, and the file. All steps about the same belong together, as each
@@ -46,6 +56,7 @@ enum Did {
     Withdrawal,
     Note,
     Edit,
+    Keep,
 }
 
 /// The steps that were dropped: of which kind, and about which file.
@@ -58,6 +69,7 @@ impl Step {
             Self::Said { .. } => Did::Withdrawal,
             Self::Notes { .. } => Did::Note,
             Self::Edit(_) => Did::Edit,
+            Self::Keep { .. } => Did::Keep,
         }
     }
 
@@ -66,6 +78,7 @@ impl Step {
             Self::Said { about, .. } => (0, about.version.path.clone()),
             Self::Notes { path, .. } => (1, path.clone()),
             Self::Edit(change) => (2, change.file().to_owned()),
+            Self::Keep { key, .. } => (3, key.clone()),
         }
     }
 
@@ -104,6 +117,10 @@ impl Step {
                 format!("{does} the note on {}:{line}", visible_path(path))
             }
             Self::Edit(change) => change.about().trim_end_matches('.').to_owned(),
+            Self::Keep { name, .. } => {
+                let name = visible_line(name);
+                format!("choose which records of {name} still count")
+            }
         }
     }
 }
@@ -167,6 +184,14 @@ impl Undo {
     }
 }
 
+/// Whether both chose the same records, in whatever order.
+fn same(one: Option<&Vec<String>>, other: Option<&Vec<String>>) -> bool {
+    let set = |records: Option<&Vec<String>>| {
+        records.map(|records| records.iter().cloned().collect::<BTreeSet<_>>())
+    };
+    set(one) == set(other)
+}
+
 /// Which steps were dropped, in a sentence.
 fn lost_steps(lost: &Lost) -> String {
     let kinds = [
@@ -174,6 +199,7 @@ fn lost_steps(lost: &Lost) -> String {
         (Did::Withdrawal, "withdrawals of"),
         (Did::Note, "notes on"),
         (Did::Edit, "edits of"),
+        (Did::Keep, "the choice of records by"),
     ];
     let parts = kinds.into_iter().filter_map(|(kind, name)| {
         let of_kind = lost.iter().filter(|(did, _)| *did == kind);
@@ -241,6 +267,22 @@ impl App {
         self.undo.add(Step::Edit(change));
     }
 
+    /// Keep that the records of a retired key were chosen.
+    pub(super) fn chose(
+        &mut self,
+        key: &str,
+        name: &str,
+        before: Option<Vec<String>>,
+        after: Vec<String>,
+    ) {
+        self.undo.add(Step::Keep {
+            key: key.to_owned(),
+            name: name.to_owned(),
+            before,
+            after,
+        });
+    }
+
     /// Take over the steps of a review that was read before, but for those about files that changed since.
     pub(super) fn keep_steps(&mut self, mut undo: Undo) {
         let done = undo.done.iter().rev().map(|step| (step, true));
@@ -260,7 +302,7 @@ impl App {
 
     /// Show this, which was read after `old` signed `count` files, and say so.
     ///
-    /// That a mark is no step once it is signed needs no message. All other steps that were dropped do, also those
+    /// That a mark or a choice is no step once it is signed needs no message. All other steps that were dropped do, also those
     /// that were dropped when everything was read before signing.
     pub fn after_signing(&mut self, old: Self, count: usize) {
         let signed = old.marks.keys().chain(old.withdrawals.keys());
@@ -271,7 +313,12 @@ impl App {
         let dropped = &mut self.undo.dropped;
         dropped.extend(before);
         dropped.retain(|(did, path)| {
-            !(matches!(did, Did::Mark | Did::Withdrawal) && signed.contains(path))
+            let is_signed = match did {
+                Did::Mark | Did::Withdrawal => signed.contains(path),
+                Did::Keep => signed.contains(SIGNERS),
+                Did::Note | Did::Edit => false,
+            };
+            !is_signed
         });
         let files = if count == 1 { "file" } else { "files" };
         let text = format!("Signed {count} {files}. Commit .countersign/ to share it.");
@@ -292,7 +339,7 @@ impl App {
         let (path, was) = match step {
             Step::Said { about, .. } => (&about.version.path, Some(&**about)),
             Step::Notes { path, about, .. } => (path, about.as_ref()),
-            Step::Edit(_) => return true,
+            Step::Edit(_) | Step::Keep { .. } => return true,
         };
         self.about(path).as_ref().map(content) == was.map(content)
     }
@@ -319,6 +366,15 @@ impl App {
                 };
                 let now = std::fs::read_to_string(self.repo.root.join(change.file()));
                 now.is_ok_and(|now| now == text)
+            }
+            Step::Keep {
+                key, before, after, ..
+            } => {
+                let mut retiring = self.report.retiring.iter();
+                // The step before it may be the edit that retires the key, so it can be redone after that.
+                let fits = !done || retiring.any(|one| one.key == *key);
+                let was = if done { Some(after) } else { before.as_ref() };
+                fits && kept::chosen(&self.repo, key).is_ok_and(|now| same(now.as_ref(), was))
             }
         }
     }
@@ -347,7 +403,7 @@ impl App {
             Ok(true) => {
                 let did = if again { "Redid" } else { "Undid" };
                 self.message = Some((GREEN, format!("{did}: {what}.")));
-                if subject.0 == 2 {
+                if matches!(subject.0, 2 | 3) {
                     return Flow::Undone;
                 }
             }
@@ -400,6 +456,16 @@ impl App {
                 })?;
                 self.take_notes(notes);
                 return Ok(fits);
+            }
+            Step::Keep {
+                key, before, after, ..
+            } => {
+                let mut retiring = self.report.retiring.iter();
+                if !retiring.any(|one| one.key == *key) {
+                    return Ok(false);
+                }
+                let to = if again { Some(after) } else { before.as_ref() };
+                kept::choose(&self.repo, key, to.map(Vec::as_slice))?;
             }
             Step::Edit(change) if again => change.write(&self.repo)?,
             Step::Edit(change) => change.take_back(&self.repo)?,
