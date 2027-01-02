@@ -6,9 +6,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use countersign_core::audit::{self, File, Report, State, Version};
+use countersign_core::audit::{self, Exact, File, Report, Version};
 use countersign_core::config::{CONFIG, Config, SIGNERS, Tier};
-use countersign_core::git::{Behind, Checkout, Repo, SUBMODULE};
+use countersign_core::git::{Behind, Checkout, Repo, SUBMODULE, sha256};
 use countersign_core::history::History;
 use countersign_core::key::Key;
 use countersign_core::notes::{self, Note};
@@ -37,6 +37,7 @@ use crate::preview::{Preview, change_rows, compared, config_effects, signer_effe
 use crate::text::{ROOM, Text};
 use crate::version;
 
+mod action;
 mod editor;
 mod history;
 mod names;
@@ -49,6 +50,7 @@ mod tier;
 mod trust;
 mod versions;
 
+pub use action::{Action, State};
 use history::View;
 use names::{Left, Names, Pick};
 use note::Draft;
@@ -194,8 +196,8 @@ enum Mode {
     /// The rows of the help scrolled past.
     Help(u16),
     Version,
-    /// Why the selected file is waived, or its last audit withdrawn.
-    Reason(Kind, String),
+    /// Why a file is waived, or its last audit withdrawn.
+    Reason(Asked),
     /// Places to go to.
     Pick(Pick),
     Note(Draft),
@@ -212,6 +214,26 @@ enum Mode {
     Search(Search),
     History(Box<View>),
     Leave,
+    /// Why something that was open closed by itself.
+    Closed(String),
+}
+
+/// A reason while it is typed.
+struct Asked {
+    kind: Kind,
+    reason: String,
+    about: About,
+    /// What a withdrawal takes back.
+    audited: Option<Pin>,
+}
+
+/// The exact version of a file that something open is about.
+#[derive(Clone, PartialEq, Eq)]
+struct About {
+    version: Exact,
+    /// The SHA-256 of what the checkout has instead, while that is not committed. `None` inside when no file
+    /// is there.
+    edited: Option<Option<String>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -231,6 +253,8 @@ pub enum Flow {
 
 pub struct App {
     repo: Repo,
+    /// The revision under review.
+    rev: String,
     title: String,
     /// What to say about the checkout beside the title.
     behind: Option<String>,
@@ -281,6 +305,8 @@ pub struct App {
     /// Whether the arrows also stop at what nobody reviews.
     every: bool,
     mode: Mode,
+    /// Whether there is something to say about the signers once nothing else is open.
+    is_news: bool,
     message: Option<(Color, String)>,
     /// Whether the selected file became another one by itself, so that nobody has seen this one yet.
     unseen: bool,
@@ -291,7 +317,7 @@ pub struct App {
     preview_area: Rect,
     aside_area: Rect,
     outline_area: Rect,
-    buttons: Vec<(Rect, KeyCode)>,
+    buttons: Vec<(Rect, Action)>,
 }
 
 impl App {
@@ -310,6 +336,7 @@ impl App {
             ending.map(|(over, text)| (if *over { RED } else { AMBER }, format!("{text}.")));
         let mut app = Self {
             repo,
+            rev: base.to_owned(),
             title,
             behind: None,
             is_checkout: false,
@@ -340,6 +367,7 @@ impl App {
             follow: true,
             every: false,
             mode: Mode::Browse,
+            is_news: false,
             message: ending,
             unseen: false,
             is_stale: false,
@@ -380,14 +408,21 @@ impl App {
     }
 
     /// Take over what was open, selected, read and marked in `old`, whose files may be signed or
-    /// changed since. Returns how many marks no longer fit.
-    pub fn resume(&mut self, mut old: Self) -> usize {
-        // What was said about the signers is said once, as long as it stays the same.
-        let trust = |app: &Self| app.known.as_ref().map(|known| known.trust.clone());
-        if matches!(self.mode, Mode::Trust(_)) && trust(self) == trust(&old) {
-            self.mode = Mode::Browse;
+    /// changed since. Returns the files whose marks no longer fit.
+    ///
+    /// What was open over the files stays open when all that it is about is the same. Or else it closes and
+    /// says why.
+    pub fn resume(&mut self, mut old: Self) -> Vec<String> {
+        let open = std::mem::replace(&mut old.mode, Mode::Browse);
+        let trust_changed = self.keep_trust(&old, matches!(open, Mode::Trust(_)));
+        // An audited file is only marked to repair the history, and that may be done by now.
+        let audited = |index: &usize| {
+            let state = &old.report.files[*index].state;
+            matches!(state, audit::State::Audited { .. })
+        };
+        if old.marks.keys().any(audited) {
+            self.history = History::load(&self.repo).ok();
         }
-        let marked = old.marked();
         let place = old.place();
         // The selected row stays where it is on the screen, whatever comes or goes above it.
         let row_of = |app: &Self| app.rows().iter().position(|row| *row == app.selected);
@@ -414,19 +449,15 @@ impl App {
                 continue;
             };
             let (was, is) = (&old.report.files[from_file], &self.report.files[to_file]);
-            let same = was.entry.blob == is.entry.blob
-                && was.entry.mode == is.entry.mode
-                && was.gone == is.gone
-                && was.base() == is.base()
+            let same = old.report.exact(was) == self.report.exact(is)
                 // A generated file is described and not shown.
                 && (was.tier == Tier::Generated) == (is.tier == Tier::Generated)
                 && !old.is_uncommitted(was)
                 && !self.is_uncommitted(is);
             // What is signed has another state now, and what it withdrew is no longer audited.
-            // An audited file is only marked to repair the history, which is read again too.
             if same
                 && was.state == is.state
-                && !matches!(is.state, State::Audited { .. })
+                && (!matches!(is.state, audit::State::Audited { .. }) || self.wants_again(is))
                 && let Some(mark) = old.marks.remove(&from_file)
             {
                 self.marks.insert(to_file, mark);
@@ -474,21 +505,97 @@ impl App {
         {
             self.go_to(number, Some(above));
         }
-        marked.saturating_sub(self.marked())
+        self.keep_open(open, trust_changed);
+        if matches!(self.mode, Mode::Browse) && self.is_news {
+            self.open_trust();
+        }
+        // What is left was not taken over.
+        let lost = old.marks.keys().chain(old.withdrawals.keys());
+        let lost: BTreeSet<&str> = lost.map(|at| &*old.report.files[*at].entry.path).collect();
+        lost.into_iter().map(str::to_owned).collect()
     }
 
-    /// Whether nobody is in the middle of something, so the files may change under them.
-    pub fn is_idle(&self) -> bool {
-        matches!(self.mode, Mode::Browse)
+    /// Keep `mode`, which was open before this was read, or say why it is closed.
+    fn keep_open(&mut self, mut mode: Mode, trust_changed: Option<&'static str>) {
+        let why = match &mut mode {
+            Mode::Browse => return,
+            Mode::Leave if self.marked() == 0 => return,
+            Mode::Help(_) | Mode::Version | Mode::Leave | Mode::Closed(_) => None,
+            Mode::Reason(asked) => self
+                .changed([&asked.about])
+                .or_else(|| self.outdated(asked)),
+            Mode::Pick(pick) => self.changed(&pick.about),
+            Mode::Note(draft) => self.changed(&draft.about),
+            Mode::Tier(choice) => self.outdated_choice(choice),
+            Mode::Confirm(confirm) => self.outdated_edit(confirm),
+            Mode::Signers(board) => self.changed(&board.about),
+            Mode::Trust(_) => trust_changed.map(str::to_owned),
+            Mode::Versions(open) => self.changed(&open.about),
+            Mode::Search(search) => self.changed(&search.about),
+            Mode::History(view) => self.outdated_history(view),
+        };
+        self.mode = why.map_or(mode, Mode::Closed);
     }
 
-    /// Show `fresh` instead, which was read because something changed and not because anybody asked.
-    pub fn update(&mut self, fresh: Self) {
+    /// The version of the file at `path` that is shown, if there is one.
+    fn about(&self, path: &str) -> Option<About> {
+        let file = &self.report.files[self.file(path)?];
+        let edited = self.is_uncommitted(file).then(|| {
+            let bytes = self.repo.on_disk(path).ok().flatten();
+            bytes.map(|bytes| sha256(&bytes))
+        });
+        Some(About {
+            version: self.report.exact(file),
+            edited,
+        })
+    }
+
+    /// The index of the file at `path` in the report.
+    fn file(&self, path: &str) -> Option<usize> {
+        self.nodes[*self.files.get(path)?].file
+    }
+
+    /// What happened to the first of these files that is no longer as it was.
+    fn changed<'a>(&self, about: impl IntoIterator<Item = &'a About>) -> Option<String> {
+        about.into_iter().find_map(|was| {
+            let path = visible_path(&was.version.path);
+            let Some(now) = self.about(&was.version.path) else {
+                return Some(format!("{path} is gone"));
+            };
+            if now == *was {
+                return None;
+            }
+            let content = |about: &About| {
+                let Exact { mode, blob, .. } = &about.version;
+                (mode.clone(), blob.clone(), about.edited.clone())
+            };
+            Some(if now.version.gone && !was.version.gone {
+                format!("{path} was removed")
+            } else if content(&now) == content(was) && now.version.gone == was.version.gone {
+                format!("{path} is compared with something else now")
+            } else {
+                format!("{path} changed")
+            })
+        })
+    }
+
+    /// Why what is asked about a file, which is the same, makes no sense any more.
+    fn outdated(&self, asked: &Asked) -> Option<String> {
+        let path = &asked.about.version.path;
+        let file = &self.report.files[self.file(path)?];
+        let path = visible_path(path);
+        if asked.kind == Kind::Withdraw && file.audited != asked.audited {
+            return Some(format!("The last audit of {path} is another one now"));
+        }
+        let problem = self.refusal(asked.kind, file)?.trim_end_matches('.');
+        Some(format!("{path} cannot be marked: {problem}"))
+    }
+
+    /// Show `fresh` instead, which was read because something changed and not because anybody asked. Returns
+    /// the files that lost their marks.
+    pub fn update(&mut self, fresh: Self) -> Vec<String> {
         let shown = |app: &Self| {
-            let file = app.current().map(|(_, file)| {
-                let base = file.base().map(str::to_owned);
-                (file.entry.clone(), file.gone, base)
-            });
+            let file = app.current().map(|(_, file)| app.report.exact(file));
             (app.nodes[app.selected].path.clone(), file)
         };
         let before = shown(self);
@@ -498,15 +605,35 @@ impl App {
         let lost = self.resume(old);
         let after = shown(self);
         self.unseen |= before != after;
-        self.message = if before.0 != after.0 {
+        let mut news = Vec::new();
+        if before.0 != after.0 {
             let gone = visible_path(&before.0);
-            Some((AMBER, format!("{gone} is gone, so this is another file.")))
-        } else if lost > 0 {
-            let lost = count(lost, "file");
-            Some((AMBER, format!("{lost} changed and lost the mark.")))
-        } else {
+            news.push(format!("{gone} is gone, so this is another file."));
+        }
+        if !lost.is_empty() {
+            news.push(lost_marks(&lost));
+        }
+        self.message = if news.is_empty() {
             message.or(self.message.take())
+        } else {
+            Some((AMBER, news.join(" ")))
         };
+        lost
+    }
+
+    /// Read everything once more, and take over what still fits. Returns the files that lost their marks.
+    fn look_again(&mut self) -> Result<Vec<String>> {
+        let root = self.repo.root.clone();
+        let rev = (!self.is_checkout).then_some(&*self.rev);
+        let (report, checkout) = read(&self.repo, rev)?;
+        let mut fresh = Self::new(Repo { root }, report, &self.rev);
+        if let Some(checkout) = checkout {
+            fresh = fresh.on(checkout);
+        }
+        if let Some(known) = &self.known {
+            fresh = fresh.remembering(known.memory())?;
+        }
+        Ok(self.update(fresh))
     }
 
     /// Say why the repository, which changed, could not be read again.
@@ -612,61 +739,49 @@ impl App {
         history.is_some_and(|history| history.wants_again(file))
     }
 
-    /// The file a mark would apply to, or a message saying why there is none.
+    /// Why nothing of `kind` can be signed about `file`.
+    fn refusal(&self, kind: Kind, file: &File) -> Option<&'static str> {
+        let is_withdrawn = matches!(file.state, audit::State::Withdrawn { .. });
+        let is_audited = matches!(file.state, audit::State::Audited { .. });
+        match file.tier {
+            Tier::Open => Some("This file is open, so nobody has to sign it. Press t to lock it."),
+            Tier::Undecided => {
+                Some("Nobody decided about this file yet. Press t to lock or open it.")
+            }
+            Tier::Generated => {
+                Some("Generated files are not signed. Review the dependencies they pin instead.")
+            }
+            _ if kind == Kind::Withdraw => file
+                .audited
+                .is_none()
+                .then_some("There is no audit to withdraw here."),
+            _ if self.is_uncommitted(file) => {
+                Some("Not committed yet, so there is nothing to sign. Commit or undo it.")
+            }
+            _ if is_audited && (kind != Kind::Audit || !self.wants_again(file)) => {
+                Some("This content is already audited.")
+            }
+            _ if kind == Kind::Waive && file.entry.path == SIGNERS => {
+                Some("Signers must be audited, not waived.")
+            }
+            _ if kind == Kind::Waive && is_withdrawn => {
+                Some("This content was withdrawn. Only a new audit covers it again.")
+            }
+            _ => None,
+        }
+    }
+
+    /// The selected file, when something of `kind` can be signed about it. Or else a message says why not.
     fn markable(&mut self, kind: Kind) -> Option<usize> {
         let unseen = std::mem::take(&mut self.unseen);
         let problem = match self.current() {
             Some(_) if unseen => CHANGED,
+            None if kind == Kind::Withdraw => "Select a file to withdraw its last audit.",
             None => "Select a file. Folders cannot be marked, because their files would go unread.",
-            Some((_, file)) if file.tier == Tier::Open => {
-                "This file is open, so nobody has to sign it. Press t to lock it."
-            }
-            Some((_, file)) if file.tier == Tier::Undecided => {
-                "Nobody decided about this file yet. Press t to lock or open it."
-            }
-            Some((_, file)) if file.tier == Tier::Generated => {
-                "Generated files are not signed. Review the dependencies they pin instead."
-            }
-            Some((_, file)) if self.is_uncommitted(file) => {
-                "Not committed yet, so there is nothing to sign. Commit or undo it."
-            }
-            Some((_, file))
-                if matches!(file.state, State::Audited { .. })
-                    && (kind != Kind::Audit || !self.wants_again(file)) =>
-            {
-                "This content is already audited."
-            }
-            Some((_, file)) if kind == Kind::Waive && file.entry.path == SIGNERS => {
-                "Signers must be audited, not waived."
-            }
-            Some((_, file))
-                if kind == Kind::Waive && matches!(file.state, State::Withdrawn { .. }) =>
-            {
-                "This content was withdrawn. Only a new audit covers it again."
-            }
-            Some((index, _)) => return Some(index),
-        };
-        self.message = Some((AMBER, problem.to_owned()));
-        None
-    }
-
-    /// Whether the selected file has an audit to withdraw, or a message saying why not.
-    fn withdrawable(&mut self) -> Option<usize> {
-        let unseen = std::mem::take(&mut self.unseen);
-        let problem = match self.current() {
-            Some(_) if unseen => CHANGED,
-            None => "Select a file to withdraw its last audit.",
-            Some((_, file)) if file.tier == Tier::Open => {
-                "This file is open, so nobody has to sign it. Press t to lock it."
-            }
-            Some((_, file)) if file.tier == Tier::Undecided => {
-                "Nobody decided about this file yet. Press t to lock or open it."
-            }
-            Some((_, file)) if file.tier == Tier::Generated => {
-                "Generated files are not signed. Review the dependencies they pin instead."
-            }
-            Some((index, file)) if file.audited.is_some() => return Some(index),
-            Some(_) => "There is no audit to withdraw here.",
+            Some((index, file)) => match self.refusal(kind, file) {
+                None => return Some(index),
+                Some(problem) => problem,
+            },
         };
         self.message = Some((AMBER, problem.to_owned()));
         None
@@ -678,212 +793,111 @@ impl App {
         self.marks.len() + both.filter(|file| !self.marks.contains_key(file)).count()
     }
 
+    /// Do what `key` means now.
     pub fn key(&mut self, key: KeyEvent) -> Flow {
-        self.message = None;
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            return Flow::Quit;
+        // Whoever types or answers in the status line may not have read what came in beside that.
+        if !self.asks_in_status() {
+            self.message = None;
         }
-        match std::mem::replace(&mut self.mode, Mode::Browse) {
-            Mode::Browse => {}
-            Mode::Help(top) => {
-                match key.code {
-                    KeyCode::Char('j') | KeyCode::Down | KeyCode::PageDown => {
-                        self.mode = Mode::Help(top.saturating_add(1));
-                    }
-                    KeyCode::Char('k') | KeyCode::Up | KeyCode::PageUp => {
-                        self.mode = Mode::Help(top.saturating_sub(1));
-                    }
-                    _ => {}
-                }
-                return Flow::Stay;
-            }
-            Mode::Version => return Flow::Stay,
-            Mode::Pick(pick) => {
-                self.pick_key(pick, key.code);
-                return Flow::Stay;
-            }
-            Mode::Note(draft) => {
-                self.note_key(draft, key.code, ctrl);
-                return Flow::Stay;
-            }
-            Mode::Tier(choice) => {
-                self.tier_key(choice, key.code);
-                return Flow::Stay;
-            }
-            Mode::Confirm(confirm) => return self.confirm_key(confirm, key.code),
-            Mode::Search(search) => {
-                self.search_key(search, key.code, ctrl);
-                return Flow::Stay;
-            }
-            Mode::Versions(open) => {
-                self.versions_key(open, key.code);
-                return Flow::Stay;
-            }
-            Mode::Signers(board) => {
-                self.signers_key(board, key.code, ctrl);
-                return Flow::Stay;
-            }
-            Mode::Trust(shown) => return self.trust_key(shown, key.code, ctrl),
-            Mode::History(view) => {
-                self.history_key(view, key.code);
-                return Flow::Stay;
-            }
-            Mode::Leave => {
-                return if key.code == KeyCode::Char('y') {
-                    Flow::Quit
-                } else {
-                    Flow::Stay
-                };
-            }
-            Mode::Reason(kind, mut reason) => {
-                match key.code {
-                    KeyCode::Esc => return Flow::Stay,
-                    KeyCode::Enter if !reason.trim().is_empty() => {
-                        if let Some((index, _)) = self.current() {
-                            let reason = reason.trim().to_owned();
-                            if kind == Kind::Withdraw {
-                                self.withdrawals.insert(index, reason);
-                            } else {
-                                self.marks.insert(index, Mark::Waive(reason));
-                            }
-                        }
-                        return Flow::Stay;
-                    }
-                    KeyCode::Backspace => {
-                        reason.pop();
-                    }
-                    KeyCode::Char(c) if !ctrl => reason.push(c),
-                    _ => {}
-                }
-                self.mode = Mode::Reason(kind, reason);
-                return Flow::Stay;
-            }
+        let action = self.on_key(key);
+        action.map_or(Flow::Stay, |action| self.apply(action))
+    }
+
+    /// Mark the selected file as audited, or take that back.
+    fn audit(&mut self) {
+        let Some(index) = self.markable(Kind::Audit) else {
+            return;
+        };
+        if matches!(self.marks.get(&index), Some(Mark::Audit)) {
+            self.marks.remove(&index);
+            return;
         }
-        if self.reading && self.read(key.code, ctrl) {
-            return Flow::Stay;
+        // Stay here, so nobody loses their place or signs a file they have not seen.
+        self.marks.insert(index, Mark::Audit);
+        if let Some(version) = self.against.get(&self.selected) {
+            let text = format!(
+                "Marked as audited, but you see what changed since the {}.",
+                version.label()
+            );
+            self.message = Some((AMBER, text));
         }
-        let page = self.page();
-        match key.code {
-            KeyCode::Char('d') if ctrl => self.scroll(page / 2),
-            KeyCode::Char('u') if ctrl => self.scroll(-page / 2),
-            KeyCode::Char('o') if ctrl => self.back(),
-            KeyCode::Char('w') if ctrl => {
-                if !(self.reading && self.swap()) {
-                    let text = "Nothing is open beside this. In an open file, | does that.";
-                    self.message = Some((AMBER, text.to_owned()));
-                }
-            }
-            KeyCode::Backspace => self.back(),
-            _ if ctrl => {}
-            KeyCode::Char('q') if self.marked() == 0 => return Flow::Quit,
-            KeyCode::Char('q') => self.mode = Mode::Leave,
-            KeyCode::Char('?') => self.mode = Mode::Help(0),
-            KeyCode::Char('V') => self.mode = Mode::Version,
-            KeyCode::Char('j') | KeyCode::Down => self.step(1),
-            KeyCode::Char('k') | KeyCode::Up => self.step(-1),
-            KeyCode::PageDown => self.scroll(page),
-            KeyCode::PageUp => self.scroll(-page),
-            KeyCode::Char('g') | KeyCode::Home => self.step(isize::MIN),
-            KeyCode::Char('G') | KeyCode::End => self.step(isize::MAX),
-            KeyCode::Char('J') => self.scroll(1),
-            KeyCode::Char('K') => self.scroll(-1),
-            KeyCode::Char('f') => self.toggle_whole(),
-            KeyCode::Char('n') => self.seek(true, false),
-            KeyCode::Char('M') => self.list_notes(),
-            KeyCode::Char('N') => self.seek(false, false),
-            KeyCode::Char('E') => self.nodes.iter_mut().for_each(|node| node.open = true),
-            KeyCode::Char('C') => {
-                self.nodes.iter_mut().for_each(|node| node.open = false);
-                while let Some(parent) = self.nodes[self.selected].parent {
-                    self.select(parent);
-                }
-            }
-            KeyCode::Char(' ') | KeyCode::Enter => self.activate(),
-            KeyCode::Char('l') | KeyCode::Right => {
-                let node = &self.nodes[self.selected];
-                if node.file.is_none() && node.open {
-                    self.step(1);
-                } else {
-                    self.activate();
-                }
-            }
-            KeyCode::Char('h') | KeyCode::Left => {
-                let node = &mut self.nodes[self.selected];
-                if node.file.is_none() && node.open {
-                    node.open = false;
-                } else if let Some(parent) = node.parent {
-                    self.select(parent);
-                }
-            }
-            KeyCode::Char('a') => {
-                if let Some(index) = self.markable(Kind::Audit) {
-                    if matches!(self.marks.get(&index), Some(Mark::Audit)) {
-                        self.marks.remove(&index);
+        let hidden = self.text().map_or(0, |text| text.hidden());
+        if hidden > 0 {
+            let text = format!("Marked as audited, but {hidden} lines are still folded away here.");
+            self.message = Some((AMBER, text));
+        }
+    }
+
+    /// Ask why the selected file is waived, or take that back.
+    fn waive(&mut self) {
+        let Some(index) = self.markable(Kind::Waive) else {
+            return;
+        };
+        if matches!(self.marks.get(&index), Some(Mark::Waive(_))) {
+            self.marks.remove(&index);
+        } else {
+            self.ask_why(Kind::Waive, index);
+        }
+    }
+
+    /// Ask why the last audit of the selected file is withdrawn, or do not withdraw it after all.
+    fn withdraw(&mut self) {
+        if let Some(index) = self.markable(Kind::Withdraw)
+            && self.withdrawals.remove(&index).is_none()
+        {
+            self.ask_why(Kind::Withdraw, index);
+        }
+    }
+
+    fn ask_why(&mut self, kind: Kind, index: usize) {
+        let file = &self.report.files[index];
+        let audited = file.audited.clone();
+        if let Some(about) = self.about(&file.entry.path) {
+            self.mode = Mode::Reason(Asked {
+                kind,
+                reason: String::new(),
+                about,
+                audited,
+            });
+        }
+    }
+
+    /// What `action` does while a reason is typed.
+    fn in_reason(&mut self, mut asked: Asked, action: Action) -> Flow {
+        match action {
+            Action::Close => return Flow::Stay,
+            Action::Accept if !asked.reason.trim().is_empty() => {
+                if let Some(index) = self.file(&asked.about.version.path) {
+                    let reason = asked.reason.trim().to_owned();
+                    if asked.kind == Kind::Withdraw {
+                        self.withdrawals.insert(index, reason);
                     } else {
-                        // Stay here, so nobody loses their place or signs a file they have not seen.
-                        self.marks.insert(index, Mark::Audit);
-                        if let Some(version) = self.against.get(&self.selected) {
-                            let text = format!(
-                                "Marked as audited, but you see what changed since the {}.",
-                                version.label()
-                            );
-                            self.message = Some((AMBER, text));
-                        }
-                        let hidden = self.text().map_or(0, |text| text.hidden());
-                        if hidden > 0 {
-                            let text = format!(
-                                "Marked as audited, but {hidden} lines are still folded away here."
-                            );
-                            self.message = Some((AMBER, text));
-                        }
+                        self.marks.insert(index, Mark::Waive(reason));
                     }
                 }
+                return Flow::Stay;
             }
-            KeyCode::Char('w') => {
-                if let Some(index) = self.markable(Kind::Waive) {
-                    if matches!(self.marks.get(&index), Some(Mark::Waive(_))) {
-                        self.marks.remove(&index);
-                    } else {
-                        self.mode = Mode::Reason(Kind::Waive, String::new());
-                    }
-                }
+            Action::Erase => {
+                asked.reason.pop();
             }
-            KeyCode::Char('x') => {
-                if let Some(index) = self.withdrawable()
-                    && self.withdrawals.remove(&index).is_none()
-                {
-                    self.mode = Mode::Reason(Kind::Withdraw, String::new());
-                }
-            }
-            KeyCode::Char('s') if !self.trusts() => self.open_trust(),
-            KeyCode::Char('s') if self.marked() == 0 => {
-                self.message = Some((AMBER, "Mark files with `a` first.".to_owned()));
-            }
-            KeyCode::Char('s') if !self.signers_settled() => {
-                let text = format!("Mark {SIGNERS} too: until it is signed, no signature counts.");
-                self.message = Some((AMBER, text));
-            }
-            KeyCode::Char('s') => return Flow::Sign,
-            KeyCode::Char('t') => self.choose_tier(false),
-            KeyCode::Char('T') => self.choose_tier(true),
-            KeyCode::Char('H') => self.open_history(),
-            KeyCode::Char('b') => self.choose_version(),
-            KeyCode::Char('d') => self.toggle_split(),
-            KeyCode::Char('/') => self.open_search(),
-            KeyCode::Char('S') => self.open_signers(),
-            KeyCode::Char('.') => {
-                self.every = !self.every;
-                let text = if self.every {
-                    "The arrows stop at every file and folder now."
-                } else {
-                    "The arrows pass over what is not reviewed."
-                };
-                self.message = Some((MUTED, text.to_owned()));
-            }
-            KeyCode::Char('r') => return Flow::Reload,
-            KeyCode::Char('e') if self.editing().is_some() => return Flow::Edit,
+            Action::Type(c) => asked.reason.push(c),
             _ => {}
+        }
+        self.mode = Mode::Reason(asked);
+        Flow::Stay
+    }
+
+    /// Sign what is marked, or say what is missing for that.
+    fn ask_to_sign(&mut self) -> Flow {
+        if !self.trusts() {
+            self.open_trust();
+        } else if self.marked() == 0 {
+            self.message = Some((AMBER, "Mark files with `a` first.".to_owned()));
+        } else if !self.signers_settled() {
+            let text = format!("Mark {SIGNERS} too: until it is signed, no signature counts.");
+            self.message = Some((AMBER, text));
+        } else {
+            return Flow::Sign;
         }
         Flow::Stay
     }
@@ -895,48 +909,6 @@ impl App {
                 .marks
                 .keys()
                 .any(|index| self.report.files[*index].entry.path == SIGNERS)
-    }
-
-    /// The keys that mean something else in an open file. Says whether `key` was one.
-    fn read(&mut self, key: KeyCode, ctrl: bool) -> bool {
-        let page = self.page();
-        if !ctrl && self.outlining && self.outline_key(key) {
-            return true;
-        }
-        match key {
-            _ if ctrl => return false,
-            KeyCode::Char('o') => self.open_outline(),
-            KeyCode::Char('|') => self.toggle_aside(),
-            KeyCode::Char('m') => self.write_note(),
-            KeyCode::Char('u') => self.list_uses(),
-            KeyCode::Tab => self.next_name(true),
-            KeyCode::BackTab => self.next_name(false),
-            KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
-            KeyCode::Char(' ') => self.scroll(page),
-            KeyCode::Char('g') | KeyCode::Home => self.move_by(isize::MIN),
-            KeyCode::Char('G') | KeyCode::End => self.move_by(isize::MAX),
-            KeyCode::Char('c' | 'C') => {
-                let forward = key == KeyCode::Char('c');
-                if !self.text().is_some_and(|text| text.change(forward)) {
-                    let which = if forward { "after" } else { "before" };
-                    self.message = Some((AMBER, format!("No change {which} this line.")));
-                }
-            }
-            KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Left => {
-                self.reading = false;
-                self.follow = true;
-            }
-            KeyCode::Char('z') => self.toggle_folds(),
-            KeyCode::Enter => {
-                if !self.text().is_some_and(|text| text.unfold()) {
-                    self.go_to_definition();
-                }
-            }
-            KeyCode::Char('l' | 'E') | KeyCode::Right => {}
-            _ => return false,
-        }
-        true
     }
 
     /// Open a file, or open or close a folder.
@@ -1042,98 +1014,19 @@ impl App {
         }
     }
 
+    /// Do what a click or a turn of the wheel means where it was made.
     pub fn mouse(&mut self, mouse: MouseEvent) -> Flow {
-        let at = Position::new(mouse.column, mouse.row);
         let by = match mouse.kind {
             MouseEventKind::ScrollUp => -WHEEL,
             MouseEventKind::ScrollDown => WHEEL,
             MouseEventKind::Down(MouseButton::Left) => 0,
             _ => return Flow::Stay,
         };
-        if let Mode::Pick(_) = &self.mode {
-            if let Mode::Pick(pick) = std::mem::replace(&mut self.mode, Mode::Browse) {
-                self.pick_mouse(pick, at, by);
-            }
-            return Flow::Stay;
+        if by == 0 && !self.asks_in_status() {
+            self.message = None;
         }
-        if let Mode::Versions(_) = &self.mode {
-            if let Mode::Versions(open) = std::mem::replace(&mut self.mode, Mode::Browse) {
-                self.versions_mouse(open, at, by);
-            }
-            return Flow::Stay;
-        }
-        if let Mode::History(_) = &self.mode {
-            if let Mode::History(view) = std::mem::replace(&mut self.mode, Mode::Browse) {
-                self.message = None;
-                self.history_mouse(view, at, by);
-            }
-            return Flow::Stay;
-        }
-        match &mut self.mode {
-            Mode::Browse | Mode::Pick(_) | Mode::Versions(_) | Mode::History(_) => {}
-            Mode::Tier(choice) => {
-                let picked = (by == 0).then(|| choice.at(at)).flatten();
-                if let Some((path, to)) = picked {
-                    self.mode = Mode::Browse;
-                    self.confirm_tier(&path, to);
-                }
-                return Flow::Stay;
-            }
-            Mode::Confirm(confirm) => {
-                confirm.scroll(by);
-                return Flow::Stay;
-            }
-            Mode::Trust(shown) => {
-                shown.scroll(by);
-                return Flow::Stay;
-            }
-            Mode::Help(top) if by != 0 => {
-                *top = top.saturating_add_signed(by as i16);
-                return Flow::Stay;
-            }
-            Mode::Help(_) | Mode::Version => {
-                self.mode = Mode::Browse;
-                return Flow::Stay;
-            }
-            // Only the keyboard answers these, so a stray click cannot lose what was typed or marked.
-            Mode::Reason(..) | Mode::Note(_) | Mode::Signers(_) | Mode::Search(_) | Mode::Leave => {
-                return Flow::Stay;
-            }
-        }
-        if self.outline_mouse(at, by) || self.aside_mouse(at, by) {
-            return Flow::Stay;
-        }
-        if by != 0 {
-            if self.tree_area.contains(at) {
-                self.top = self.top.saturating_add_signed(by);
-                self.follow = false;
-            } else if self.preview_area.contains(at) {
-                self.scroll(by);
-            }
-            return Flow::Stay;
-        }
-        if let Some((_, key)) = self.buttons.iter().find(|(area, _)| area.contains(at)) {
-            return self.key(KeyEvent::new(*key, KeyModifiers::NONE));
-        }
-        self.message = None;
-        if self.tree_area.contains(at) {
-            let row = self.top + usize::from(at.y - self.tree_area.y);
-            if let Some(index) = self.rows().get(row).copied() {
-                let again = index == self.selected;
-                self.select(index);
-                if again || self.nodes[index].file.is_none() {
-                    self.activate();
-                }
-            }
-        } else if self.preview_area.contains(at) && self.current().is_some() {
-            let row = usize::from(at.y - self.preview_area.y);
-            let column = usize::from(at.x - self.preview_area.x);
-            if self.reading && self.point_at_name(row, column) {
-                self.go_to_definition();
-            }
-            self.reading = true;
-        }
-        Flow::Stay
+        let action = self.on_mouse(Position::new(mouse.column, mouse.row), by);
+        action.map_or(Flow::Stay, |action| self.apply(action))
     }
 
     /// One audit, plus one waiver and one withdrawal for each distinct reason.
@@ -1169,10 +1062,21 @@ impl App {
     }
 
     /// Sign everything that is marked with the key in the file `key`. Returns how many files that were.
-    pub fn sign(&self, key: &Path) -> Result<usize> {
+    ///
+    /// Everything is read once more before that. When a mark no longer fits, it is dropped and nothing is
+    /// signed.
+    pub fn sign(&mut self, key: &Path) -> Result<usize> {
         let fingerprint = Key::read(key)?.fingerprint().to_owned();
+        let untrusted = "nobody here trusts the signers of this repository, so nothing was signed";
         if !self.trusts() {
-            bail!("nobody here trusts the signers of this repository, so nothing was signed");
+            bail!(untrusted);
+        }
+        let lost = self.look_again().context("nothing was signed")?;
+        if !lost.is_empty() {
+            bail!("{} Nothing was signed.", lost_marks(&lost));
+        }
+        if !self.trusts() {
+            bail!(untrusted);
         }
         let bodies = self.bodies();
         self.may_sign(&fingerprint, &bodies)?;
@@ -1266,7 +1170,8 @@ impl App {
         match &self.mode {
             Mode::Help(_) => self.draw_help(frame),
             Mode::Version => draw_version(frame),
-            Mode::Reason(kind, reason) => draw_reason(frame, *kind, reason),
+            Mode::Reason(asked) => draw_reason(frame, asked.kind, &asked.reason),
+            Mode::Closed(why) => draw_closed(frame, why),
             Mode::Pick(_) => self.draw_pick(frame),
             Mode::Note(draft) => Self::draw_note(frame, draft),
             Mode::Tier(_) => self.draw_tiers(frame),
@@ -1319,7 +1224,7 @@ impl App {
         };
         let waiting = locked().filter(|file| file.needs_review()).count();
         let waived = locked()
-            .filter(|file| matches!(file.state, State::Waived { .. }))
+            .filter(|file| matches!(file.state, audit::State::Waived { .. }))
             .count();
         let alarm = self.known.as_ref().and_then(|known| known.trust.alarm());
         let alarm = alarm.map_or(String::new(), |alarm| format!(" ⚠ {alarm} "));
@@ -1414,16 +1319,16 @@ impl App {
         let (glyph, color) = match (&file_state.state, file_state.tier) {
             (_, Tier::Generated) => ("≡", MUTED),
             (_, Tier::Undecided) => ("?", RED),
-            (State::Unreviewed, _) if self.is_added(file_state) => ("+", PEACH),
-            (State::Unreviewed, _) => ("·", MUTED),
-            (State::Audited { .. }, _) if file_state.newer.is_some() => ("↶", PEACH),
-            (State::Audited { .. }, _) => ("✓", GREEN),
-            (State::Waived { .. }, _) => ("~", PEACH),
+            (audit::State::Unreviewed, _) if self.is_added(file_state) => ("+", PEACH),
+            (audit::State::Unreviewed, _) => ("·", MUTED),
+            (audit::State::Audited { .. }, _) if file_state.newer.is_some() => ("↶", PEACH),
+            (audit::State::Audited { .. }, _) => ("✓", GREEN),
+            (audit::State::Waived { .. }, _) => ("~", PEACH),
             (_, Tier::Warn) => ("!", PEACH),
             _ if file_state.gone => ("✗", RED),
-            (State::Withdrawn { .. }, _) => ("⊘", RED),
-            (State::Changed { .. }, _) => ("●", AMBER),
-            (State::New, _) => ("◆", ACCENT),
+            (audit::State::Withdrawn { .. }, _) => ("⊘", RED),
+            (audit::State::Changed { .. }, _) => ("●", AMBER),
+            (audit::State::New, _) => ("◆", ACCENT),
         };
         let name = Span::raw(format!(" {}", visible_path(&node.name)));
         let name = if !file_state.tier.reviewed() && !file_state.blocks() {
@@ -1514,20 +1419,31 @@ impl App {
         }
     }
 
+    /// Whether what is open is in the status line, where a message has to share the room.
+    fn asks_in_status(&self) -> bool {
+        matches!(self.mode, Mode::Search(_) | Mode::Leave)
+    }
+
     /// What there is to say about the selected file, or about the last key.
     fn status(&self) -> Line<'static> {
-        if let Mode::Search(search) = &self.mode {
-            let typed = visible_line(&search.typed);
-            return if search.is_found {
-                format!(" /{typed}").fg(ACCENT).into()
-            } else {
-                format!(" /{typed}  is not here").fg(RED).into()
-            };
-        }
-        if matches!(self.mode, Mode::Leave) {
-            return " Quit without signing what you marked? y to quit"
-                .fg(AMBER)
-                .into();
+        let asked = match &self.mode {
+            Mode::Search(search) => {
+                let typed = visible_line(&search.typed);
+                Some(if search.is_found {
+                    format!(" /{typed}").fg(ACCENT)
+                } else {
+                    format!(" /{typed}  is not here").fg(RED)
+                })
+            }
+            Mode::Leave => Some(" Quit without signing what you marked? y to quit".fg(AMBER)),
+            _ => None,
+        };
+        if let Some(asked) = asked {
+            let mut line = Line::from(asked);
+            if let Some((color, message)) = &self.message {
+                line.push_span(format!("  {message}").fg(*color));
+            }
+            return line;
         }
         if let Some((color, message)) = &self.message {
             return format!(" {message}").fg(*color).into();
@@ -1556,37 +1472,37 @@ impl App {
         let why =
             |by: &str, on: &str, reason: &str| format!("{}: {}", who(by, on), visible_line(reason));
         let about = match self.current().map(|(_, file)| (&file.state, file.gone)) {
-            Some((State::Changed { on, .. }, true)) => {
+            Some((audit::State::Changed { on, .. }, true)) => {
                 format!("removed since the audit of {on}")
             }
-            Some((State::New, true)) => "removed, no audit of it counts".to_owned(),
-            Some((State::Waived { by, on, reason }, true)) => {
+            Some((audit::State::New, true)) => "removed, no audit of it counts".to_owned(),
+            Some((audit::State::Waived { by, on, reason }, true)) => {
                 format!("removal waived {}", why(by, on, reason))
             }
-            Some((State::Audited { by, on }, _)) => {
+            Some((audit::State::Audited { by, on }, _)) => {
                 let newer = self.current().and_then(|(_, file)| file.newer.as_ref());
                 let but = newer.map_or(String::new(), |newer| {
                     format!(", but another version was on {newer}")
                 });
                 format!("audited {}{but}", who(by, on))
             }
-            Some((State::Waived { by, on, reason }, false)) => {
+            Some((audit::State::Waived { by, on, reason }, false)) => {
                 format!("waived {}", why(by, on, reason))
             }
-            Some((State::Changed { on, .. }, false)) => {
+            Some((audit::State::Changed { on, .. }, false)) => {
                 format!("changed since the audit of {on}")
             }
-            Some((State::Withdrawn { by, on, reason, .. }, _)) => {
+            Some((audit::State::Withdrawn { by, on, reason, .. }, _)) => {
                 format!("withdrawn {}", why(by, on, reason))
             }
-            Some((State::New, false)) => "never audited".to_owned(),
-            Some((State::Unreviewed, _)) if self.current_tier() == Some(Tier::Generated) => {
+            Some((audit::State::New, false)) => "never audited".to_owned(),
+            Some((audit::State::Unreviewed, _)) if self.current_tier() == Some(Tier::Generated) => {
                 "not signed here".to_owned()
             }
-            Some((State::Unreviewed, _)) if self.current_tier() == Some(Tier::Undecided) => {
+            Some((audit::State::Unreviewed, _)) if self.current_tier() == Some(Tier::Undecided) => {
                 "press t to lock or open it".to_owned()
             }
-            Some((State::Unreviewed, _)) => {
+            Some((audit::State::Unreviewed, _)) => {
                 let new = self.current().is_some_and(|(_, file)| self.is_added(file));
                 let new = if new {
                     ", new since the config changed"
@@ -1617,7 +1533,7 @@ impl App {
                 frame.render_widget(keys.fg(MUTED), area);
                 return;
             }
-            Mode::Reason(..) | Mode::Note(_) | Mode::Signers(_) => {
+            Mode::Reason(_) | Mode::Note(_) | Mode::Signers(_) => {
                 frame.render_widget(" enter to confirm, esc to cancel".fg(MUTED), area);
                 return;
             }
@@ -1658,6 +1574,10 @@ impl App {
                 frame.render_widget(cut_to(keys.fg(MUTED).into(), area.width), area);
                 return;
             }
+            Mode::Closed(_) => {
+                frame.render_widget(" esc to go on".fg(MUTED), area);
+                return;
+            }
             Mode::Leave => return,
             Mode::Browse | Mode::Help(_) | Mode::Version => {}
         }
@@ -1670,11 +1590,11 @@ impl App {
         let mut spans = Vec::new();
         let mut buttons = Vec::new();
         let mut x = area.x;
-        let mut button = |code: KeyCode, key: &str, does: &str, color: Color| {
+        let mut button = |action: Action, key: &str, does: &str, color: Color| {
             let (key, does) = (format!(" {key} "), format!("{does} "));
             let width = (key.chars().count() + does.chars().count()) as u16;
             let place = Rect::new(x, area.y, width, 1).intersection(area);
-            buttons.push((place, code));
+            buttons.push((place, action));
             x = x.saturating_add(width);
             spans.push(key.fg(ACCENT));
             spans.push(does.fg(color));
@@ -1682,17 +1602,17 @@ impl App {
         let file = self.current().map(|(_, file)| file);
         let reviewed = file.is_some_and(|file| file.tier.reviewed());
         if self.reading {
-            button(KeyCode::Esc, "esc", "files", MUTED);
-            button(KeyCode::Char('e'), "e", "edit", MUTED);
+            button(Action::Close, "esc", "files", MUTED);
+            button(Action::Edit, "e", "edit", MUTED);
             if chosen {
-                button(KeyCode::Enter, "enter", "definition", MUTED);
-                button(KeyCode::Char('u'), "u", "uses", MUTED);
+                button(Action::Follow, "enter", "definition", MUTED);
+                button(Action::Uses, "u", "uses", MUTED);
             }
             if jumped {
-                button(KeyCode::Backspace, "ctrl-o", "back", MUTED);
+                button(Action::Back, "ctrl-o", "back", MUTED);
             }
         } else {
-            button(KeyCode::Enter, "enter", "open", MUTED);
+            button(Action::Open, "enter", "open", MUTED);
         }
         let again = file.is_some_and(|file| self.wants_again(file));
         if again && !file.is_some_and(File::needs_review) {
@@ -1701,7 +1621,7 @@ impl App {
             } else {
                 "audit again"
             };
-            button(KeyCode::Char('a'), "a", does, MUTED);
+            button(Action::Audit, "a", does, MUTED);
         }
         if file.is_some_and(File::needs_review) {
             let (audit, waive) = match mark {
@@ -1709,39 +1629,39 @@ impl App {
                 Some(Mark::Waive(_)) => ("audited", "unmark"),
                 None => ("audited", "waive"),
             };
-            button(KeyCode::Char('a'), "a", audit, MUTED);
-            button(KeyCode::Char('w'), "w", waive, MUTED);
+            button(Action::Audit, "a", audit, MUTED);
+            button(Action::Waive, "w", waive, MUTED);
         }
         if reviewed && file.is_some_and(|file| file.audited.is_some()) {
-            button(KeyCode::Char('x'), "x", "withdraw", MUTED);
+            button(Action::Withdraw, "x", "withdraw", MUTED);
         }
         if self.is_compared() {
             let whole = self.whole.contains(&self.selected);
             let does = if whole { "changes" } else { "plain" };
-            button(KeyCode::Char('f'), "f", does, MUTED);
+            button(Action::Whole, "f", does, MUTED);
             if self.reading && !whole {
-                button(KeyCode::Char('c'), "c", "next change", MUTED);
+                button(Action::Change { forward: true }, "c", "next change", MUTED);
             }
         }
         if self.reading && folds {
             let does = if self.folded { "unfold" } else { "fold" };
-            button(KeyCode::Char('z'), "z", does, MUTED);
+            button(Action::Fold, "z", does, MUTED);
         }
         if self.reading {
-            button(KeyCode::Char('m'), "m", "note", MUTED);
+            button(Action::Note, "m", "note", MUTED);
         }
         if self.reading && outline {
-            button(KeyCode::Char('o'), "o", "outline", MUTED);
+            button(Action::Outline, "o", "outline", MUTED);
         }
-        button(KeyCode::Char('n'), "n", "next", MUTED);
-        button(KeyCode::Char('?'), "?", "help", MUTED);
+        button(Action::Seek { forward: true }, "n", "next", MUTED);
+        button(Action::Help, "?", "help", MUTED);
         if self.marked() > 0 {
             let does = format!("sign {} marked", self.marked());
-            button(KeyCode::Char('s'), "s", &does, GREEN);
+            button(Action::Sign, "s", &does, GREEN);
         }
         // Last, because it is the one to miss least on a narrow screen.
-        button(KeyCode::Char('t'), "t", "tier", MUTED);
-        button(KeyCode::Char('H'), "H", "history", MUTED);
+        button(Action::Tier { all: false }, "t", "tier", MUTED);
+        button(Action::History, "H", "history", MUTED);
         self.buttons = buttons;
         frame.render_widget(Line::from(spans), area);
     }
@@ -1865,6 +1785,18 @@ fn draw_reason(frame: &mut Frame, kind: Kind, reason: &str) {
     draw_question(frame, title.to_owned(), color, about, "Why? ", reason);
 }
 
+/// Say why something closed by itself, in its place.
+fn draw_closed(frame: &mut Frame, why: &str) {
+    let text = format!("{why}. What was open about it is closed, and nothing was done.");
+    let width = frame.area().width.min(74);
+    let text = wrap(&Line::from(text), 0, width.saturating_sub(4));
+    let height = Constraint::Length(text.len() as u16 + 2);
+    let area = frame.area().centered(Constraint::Length(width), height);
+    frame.render_widget(Clear, area);
+    let block = pane(" This changed ".to_owned(), AMBER).padding(Padding::horizontal(1));
+    frame.render_widget(Paragraph::new(text).block(block), area);
+}
+
 /// A box with a text about a question, and the answer typed so far.
 fn draw_question(
     frame: &mut Frame,
@@ -1937,6 +1869,18 @@ fn cut_to(line: Line<'_>, width: u16) -> Line<'_> {
 fn count(number: usize, what: &str) -> String {
     let plural = if number == 1 { "" } else { "s" };
     format!("{number} {what}{plural}")
+}
+
+/// Which files lost their marks, in a sentence.
+fn lost_marks(paths: &[String]) -> String {
+    /// More than this many are only counted, so that the rest of the message stays in view.
+    const NAMED: usize = 5;
+    let named = paths.iter().take(NAMED).map(|path| visible_path(path));
+    let mut named = named.collect::<Vec<_>>().join(", ");
+    if paths.len() > NAMED {
+        named += &format!(" and {} more", paths.len() - NAMED);
+    }
+    format!("{named} changed and lost the mark.")
 }
 
 fn pane(title: String, color: Color) -> Block<'static> {
@@ -2069,14 +2013,12 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
         Ok(fresh) => {
             watch.was_read();
             let old = std::mem::replace(app, fresh);
-            match app.resume(old) {
-                0 => (GREEN, "Read the checkout again.".to_owned()),
-                lost => {
-                    let lost = count(lost, "file");
-                    let text =
-                        format!("Read the checkout again. {lost} changed and lost the mark.");
-                    (AMBER, text)
-                }
+            let lost = app.resume(old);
+            if lost.is_empty() {
+                (GREEN, "Read the checkout again.".to_owned())
+            } else {
+                let lost = lost_marks(&lost);
+                (AMBER, format!("Read the checkout again. {lost}"))
             }
         }
         // Go on with what was read before, marks included.
@@ -2093,11 +2035,11 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
             break Err(err.into());
         }
         let flow = loop {
-            if app.is_idle()
-                && let Some(new) = watch.take()
-            {
+            if let Some(new) = watch.take() {
                 match new.and_then(show) {
-                    Ok(new) => app.update(new),
+                    Ok(new) => {
+                        app.update(new);
+                    }
                     Err(err) => app.keep(&err),
                 }
                 break Ok(Flow::Stay);
@@ -2162,7 +2104,8 @@ pub fn run(repo: Repo, rev: Option<&str>, key: Option<PathBuf>) -> Result<()> {
             Flow::Sign => {
                 // The agent or ssh-keygen may need to ask for a passphrase or a touch.
                 stop();
-                let signed = sign(&app, key.as_deref());
+                let signed = sign(&mut app, key.as_deref());
+                watch.was_read();
                 let message = match signed {
                     Ok(count) => match open() {
                         Ok(fresh) => {
@@ -2209,7 +2152,7 @@ fn stop() {
     ratatui::restore();
 }
 
-fn sign(app: &App, key: Option<&Path>) -> Result<usize> {
+fn sign(app: &mut App, key: Option<&Path>) -> Result<usize> {
     let key = match key {
         Some(key) => key.to_owned(),
         None => app

@@ -22,43 +22,21 @@ impl App {
         preview.map_or(&[], |preview| &preview.outline)
     }
 
-    /// The keys of the outline while it has them. Says whether `key` was one.
-    pub(super) fn outline_key(&mut self, key: KeyCode) -> bool {
+    /// Choose the name this many further down, and give the keys to the outline.
+    pub(super) fn move_outline(&mut self, by: isize) {
         let len = self.outline().len();
-        match key {
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
-                self.choose_outline(self.outline_list.at);
-            }
-            KeyCode::Esc | KeyCode::Char('o' | 'h' | 'q') | KeyCode::Left => {
-                self.outlining = false;
-            }
-            _ => return self.outline_list.key(key, len),
+        if len > 0 {
+            self.outlining = true;
+            self.outline_list.step(by, len);
         }
-        true
     }
 
-    fn choose_outline(&mut self, index: usize) {
+    pub(super) fn choose_outline(&mut self, index: usize) {
         self.outlining = false;
         if let Some(line) = self.outline().get(index).map(|name| name.line) {
             self.remember();
             self.go_to(line, None);
         }
-    }
-
-    /// What a turn of the wheel or, with 0, a click at `at` does there. Says whether it was there.
-    pub(super) fn outline_mouse(&mut self, at: Position, by: isize) -> bool {
-        if !self.outline_area.contains(at) {
-            return false;
-        }
-        let len = self.outline().len();
-        if by == 0 {
-            let row = usize::from(at.y - self.outline_area.y);
-            self.choose_outline(self.outline_list.top + row);
-        } else {
-            self.outlining = true;
-            self.outline_list.step(by, len);
-        }
-        true
     }
 
     /// Draw the outline of the open file, if there is one, and return what is left of `area`.

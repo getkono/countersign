@@ -1,6 +1,7 @@
 //! Giving a file or folder another tier: choose one, look at the edit, write it.
 
 use countersign_core::config::{Change, Paths, Row, plan};
+use countersign_core::signers::{self, Step};
 
 use super::*;
 
@@ -18,31 +19,58 @@ pub(super) struct Choice {
     path: String,
     /// The tier it has now, when that is one for a file.
     now: Option<Tier>,
+    /// That file, and the config.
+    about: Vec<About>,
     chosen: usize,
     /// Where the rows were drawn last.
     area: Rect,
 }
 
 impl Choice {
-    /// The path, and the tier in the row at a place on the screen.
-    pub(super) fn at(&self, at: Position) -> Option<(String, Tier)> {
+    /// The tier in the row at a place on the screen.
+    pub(super) fn at(&self, at: Position) -> Option<Tier> {
         let row = self.area.rows().position(|row| row.contains(at))?;
-        let (_, tier, _) = TIERS.get(row)?;
-        Some((self.path.clone(), *tier))
+        TIERS.get(row).map(|(_, tier, _)| *tier)
     }
+}
+
+/// What a key means while a tier is chosen.
+pub(super) fn on_tier_key(key: KeyCode) -> Option<Action> {
+    match key {
+        KeyCode::Esc | KeyCode::Char('q') => Some(Action::Close),
+        KeyCode::Enter => Some(Action::Accept),
+        KeyCode::Down | KeyCode::Char('j') => Some(Action::Move(1)),
+        KeyCode::Up | KeyCode::Char('k') => Some(Action::Move(-1)),
+        KeyCode::Char(typed) => {
+            let tier = TIERS.iter().find(|(key, ..)| *key == typed);
+            tier.map(|(_, tier, _)| Action::Set(*tier))
+        }
+        _ => None,
+    }
+}
+
+/// What an edit is for, to see whether it is still the same one.
+pub(super) enum Wish {
+    Tier(String, Tier),
+    Signers(Step),
 }
 
 /// An edit to look at before it is written.
 pub(super) struct Confirm {
     change: Change,
+    wish: Wish,
+    /// The files it was asked about.
+    about: Vec<About>,
     top: usize,
     height: usize,
 }
 
 impl Confirm {
-    pub(super) fn new(change: Change) -> Self {
+    pub(super) fn new(change: Change, wish: Wish, about: Vec<About>) -> Self {
         Self {
             change,
+            wish,
+            about,
             top: 0,
             height: 1,
         }
@@ -50,6 +78,20 @@ impl Confirm {
 
     pub(super) fn scroll(&mut self, by: isize) {
         self.top = self.top.saturating_add_signed(by);
+    }
+
+    /// What a key means while the edit is shown. Only `y` writes it.
+    pub(super) fn on_key(&self, key: KeyCode) -> Option<Action> {
+        let page = self.height as isize;
+        match key {
+            KeyCode::Char('y') if !self.change.is_empty() => Some(Action::Yes),
+            KeyCode::Down | KeyCode::Char('j') => Some(Action::Scroll(1)),
+            KeyCode::Up | KeyCode::Char('k') => Some(Action::Scroll(-1)),
+            KeyCode::PageDown | KeyCode::Char(' ') => Some(Action::Scroll(page)),
+            KeyCode::PageUp => Some(Action::Scroll(-page)),
+            KeyCode::Esc | KeyCode::Char('q' | 'n') => Some(Action::Close),
+            _ => self.change.is_empty().then_some(Action::Close),
+        }
     }
 }
 
@@ -63,7 +105,9 @@ impl App {
             self.nodes[self.selected].path.clone()
         };
         let chosen = TIERS.iter().position(|(_, tier, _)| Some(*tier) == now);
+        let about = [&path[..], CONFIG].map(|path| self.about(path));
         self.mode = Mode::Tier(Choice {
+            about: about.into_iter().flatten().collect(),
             path,
             now,
             chosen: chosen.unwrap_or(0),
@@ -71,42 +115,78 @@ impl App {
         });
     }
 
-    /// What a key does while a tier is chosen.
-    pub(super) fn tier_key(&mut self, mut choice: Choice, key: KeyCode) {
-        match key {
-            KeyCode::Esc | KeyCode::Char('q') => return,
-            KeyCode::Enter => return self.confirm_tier(&choice.path, TIERS[choice.chosen].1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                choice.chosen = (choice.chosen + 1).min(TIERS.len() - 1);
-            }
-            KeyCode::Up | KeyCode::Char('k') => choice.chosen = choice.chosen.saturating_sub(1),
-            KeyCode::Char(typed) => {
-                if let Some((_, tier, _)) = TIERS.iter().find(|(key, ..)| *key == typed) {
-                    return self.confirm_tier(&choice.path, *tier);
+    /// What `action` does while a tier is chosen.
+    pub(super) fn in_tier(&mut self, mut choice: Choice, action: Action) -> Flow {
+        let to = match action {
+            Action::Close => return Flow::Stay,
+            Action::Accept => TIERS[choice.chosen].1,
+            Action::Set(tier) => tier,
+            _ => {
+                if let Action::Move(by) = action {
+                    let to = choice.chosen.saturating_add_signed(by);
+                    choice.chosen = to.min(TIERS.len() - 1);
                 }
+                self.mode = Mode::Tier(choice);
+                return Flow::Stay;
             }
-            _ => {}
-        }
-        self.mode = Mode::Tier(choice);
-    }
-
-    /// Show the edit that puts `path` in a tier, or say why there is none.
-    pub(super) fn confirm_tier(&mut self, path: &str, to: Tier) {
-        let change = Paths::new(&self.repo, self.report.paths())
-            .and_then(|paths| plan(&audit::read(&self.repo, CONFIG)?, &paths, path, to));
-        match change {
-            Ok(change) => {
-                self.mode = Mode::Confirm(Confirm::new(change));
-            }
+        };
+        let wish = Wish::Tier(choice.path, to);
+        match self.plan(&wish) {
+            Ok(change) => self.mode = Mode::Confirm(Confirm::new(change, wish, choice.about)),
             Err(err) => self.message = Some((RED, format!("{err:#}"))),
         }
+        Flow::Stay
     }
 
-    /// What a key does while an edit is shown. Only `y` writes it.
-    pub(super) fn confirm_key(&mut self, mut confirm: Confirm, key: KeyCode) -> Flow {
-        let page = confirm.height as isize;
-        match key {
-            KeyCode::Char('y') if !confirm.change.is_empty() => {
+    /// The edit for what somebody wants, or why there is none.
+    fn plan(&self, wish: &Wish) -> Result<Change> {
+        match wish {
+            Wish::Tier(path, to) => {
+                let paths = Paths::new(&self.repo, self.report.paths())?;
+                plan(&audit::read(&self.repo, CONFIG)?, &paths, path, *to)
+            }
+            Wish::Signers(step) => signers::plan(&self.repo, step),
+        }
+    }
+
+    /// Why a choice that was open has to close, if it does.
+    pub(super) fn outdated_choice(&self, choice: &Choice) -> Option<String> {
+        let path = &choice.path;
+        let is_there = path == "/" || self.nodes.iter().any(|node| node.path == *path);
+        let gone = || (!is_there).then(|| format!("{} is gone", visible_path(path)));
+        self.changed(&choice.about).or_else(gone)
+    }
+
+    /// Why an edit that was shown has to close, if it does: it would be another one now.
+    pub(super) fn outdated_edit(&self, confirm: &Confirm) -> Option<String> {
+        if let Some(why) = self.changed(&confirm.about) {
+            return Some(why);
+        }
+        let was = &confirm.change;
+        let now = match self.plan(&confirm.wish) {
+            Ok(now) => now,
+            Err(err) => return Some(format!("{err:#}")),
+        };
+        if (now.old(), now.new_text()) != (was.old(), was.new_text()) {
+            return Some(format!("{} changed", was.file()));
+        }
+        // Not the kinds of the rows, which follow from the text.
+        let after = |change: &Change| -> Vec<String> {
+            change
+                .after()
+                .iter()
+                .map(|(_, text)| text.clone())
+                .collect()
+        };
+        let is_same = now.about() == was.about() && after(&now) == after(was);
+        (!is_same).then(|| format!("What this edit of {} does changed", was.file()))
+    }
+
+    /// What `action` does while an edit is shown.
+    pub(super) fn in_confirm(&mut self, mut confirm: Confirm, action: Action) -> Flow {
+        match action {
+            Action::Close => return Flow::Stay,
+            Action::Yes if !confirm.change.is_empty() => {
                 return match confirm.change.write(&self.repo) {
                     Ok(()) => Flow::Configured(confirm.change.file()),
                     Err(err) => {
@@ -115,12 +195,7 @@ impl App {
                     }
                 };
             }
-            KeyCode::Down | KeyCode::Char('j') => confirm.scroll(1),
-            KeyCode::Up | KeyCode::Char('k') => confirm.scroll(-1),
-            KeyCode::PageDown | KeyCode::Char(' ') => confirm.scroll(page),
-            KeyCode::PageUp => confirm.scroll(-page),
-            KeyCode::Esc | KeyCode::Char('q' | 'n') => return Flow::Stay,
-            _ if confirm.change.is_empty() => return Flow::Stay,
+            Action::Scroll(by) => confirm.scroll(by),
             _ => {}
         }
         self.mode = Mode::Confirm(confirm);

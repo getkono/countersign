@@ -32,8 +32,28 @@ pub(super) struct Pick {
     name: String,
     /// The notes they are, when they are notes.
     pub(super) notes: Vec<Note>,
+    /// The file where they were asked for, and those they are in.
+    pub(super) about: Vec<About>,
     list: List,
     area: Rect,
+}
+
+impl Pick {
+    pub(super) fn on_key(&self, key: KeyCode) -> Option<Action> {
+        match key {
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => Some(Action::Accept),
+            KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Left => Some(Action::Close),
+            KeyCode::Char('d') => Some(Action::Delete),
+            key => self.list.by(key).map(Action::Move),
+        }
+    }
+
+    /// The place drawn at a cell of the screen.
+    pub(super) fn row_at(&self, at: Position) -> Option<usize> {
+        let row = self.area.contains(at).then(|| at.y - self.area.y)?;
+        let row = self.list.top + usize::from(row);
+        (row < self.places.len()).then_some(row)
+    }
 }
 
 impl App {
@@ -218,7 +238,13 @@ impl App {
     }
 
     pub(super) fn pick(&mut self, title: String, name: String, places: Vec<Place>, at: usize) {
+        let here = self.current().map(|(_, file)| &file.entry.path);
+        let here = here.filter(|_| self.reading && !name.is_empty());
+        let paths: BTreeSet<&String> = places.iter().map(|place| &place.path).chain(here).collect();
+        let about = paths.into_iter().filter_map(|path| self.about(path));
+        let about = about.collect();
         self.mode = Mode::Pick(Pick {
+            about,
             title,
             places,
             name,
@@ -228,16 +254,13 @@ impl App {
         });
     }
 
-    /// What a key does while there are places to choose from.
-    pub(super) fn pick_key(&mut self, mut pick: Pick, key: KeyCode) {
-        match key {
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
-                if let Some(place) = pick.places.get(pick.list.at) {
-                    self.jump_to(place, &pick.name);
-                }
-            }
-            KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Left => {}
-            KeyCode::Char('d') if pick.list.at < pick.notes.len() => {
+    /// What `action` does while there are places to choose from.
+    pub(super) fn in_pick(&mut self, mut pick: Pick, action: Action) -> Flow {
+        let chosen = match action {
+            Action::Close => return Flow::Stay,
+            Action::Accept => pick.list.at,
+            Action::Choose(row) => row,
+            Action::Delete if pick.list.at < pick.notes.len() => {
                 let gone = pick.notes.swap_remove(pick.list.at);
                 self.change_notes(|notes| notes.retain(|note| *note != gone));
                 if self.message.is_none() && !self.notes.is_empty() {
@@ -246,26 +269,19 @@ impl App {
                         now.list.at = pick.list.at;
                     }
                 }
+                return Flow::Stay;
             }
-            _ => {
-                pick.list.key(key, pick.places.len());
-                self.mode = Mode::Pick(pick);
+            Action::Move(by) => {
+                pick.list.step(by, pick.places.len());
+                usize::MAX
             }
+            _ => usize::MAX,
+        };
+        match pick.places.get(chosen) {
+            Some(place) => self.jump_to(place, &pick.name),
+            None => self.mode = Mode::Pick(pick),
         }
-    }
-
-    /// What a turn of the wheel or, with 0, a click does while there are places to choose from.
-    pub(super) fn pick_mouse(&mut self, mut pick: Pick, at: Position, by: isize) {
-        let inside = pick.area.contains(at);
-        if by != 0 {
-            pick.list.step(by, pick.places.len());
-            self.mode = Mode::Pick(pick);
-        } else if inside {
-            let row = usize::from(at.y - pick.area.y);
-            if let Some(place) = pick.places.get(pick.list.top + row) {
-                self.jump_to(place, &pick.name);
-            }
-        }
+        Flow::Stay
     }
 
     fn jump_to(&mut self, place: &Place, name: &str) {

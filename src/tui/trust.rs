@@ -3,12 +3,19 @@
 use countersign_core::config::Row;
 use countersign_core::trust::{Memory, Standing, Trust};
 
+use super::action::on_typing;
 use super::*;
 
 /// What the review knows about the signers besides what the repository says.
 pub(super) struct Known {
     memory: Memory,
     pub(super) trust: Trust,
+}
+
+impl Known {
+    pub(super) fn memory(&self) -> Memory {
+        self.memory.clone()
+    }
 }
 
 /// The box about it while it is open.
@@ -56,27 +63,83 @@ impl App {
         }
     }
 
+    /// Say what is new about the signers once, although `old` may have been read after that became known.
+    /// Returns why the box about it, when it `was_open`, has to close.
+    pub(super) fn keep_trust(&mut self, old: &Self, was_open: bool) -> Option<&'static str> {
+        let trust = |app: &Self| app.known.as_ref().map(|known| known.trust.clone());
+        let list = |app: &Self| -> Vec<String> {
+            let changes = app.report.changes.iter();
+            changes.map(|change| change.digest.clone()).collect()
+        };
+        let (was, is) = (trust(old), trust(self));
+        let is_news = matches!(
+            std::mem::replace(&mut self.mode, Mode::Browse),
+            Mode::Trust(_)
+        );
+        let is_waiting = was_open || old.is_news;
+        // A change that was looked up is no news for the next look, and here it is still to be read.
+        let holds = |trust: &Option<Trust>| {
+            let standing = trust.as_ref().map(|trust| &trust.standing);
+            matches!(standing, Some(Standing::Trusted(_)))
+        };
+        let is_same = list(old) == list(self);
+        if is_waiting && is_same && (was == is || holds(&was) && holds(&is)) {
+            if let (Some(known), Some(was)) = (&mut self.known, was) {
+                known.trust = was;
+            }
+            self.is_news = old.is_news;
+            return None;
+        }
+        self.is_news = is_news && (is_waiting || was != is);
+        let why = if is_same {
+            "What this computer knows of the signers changed"
+        } else {
+            "The list of who may sign changed"
+        };
+        was_open.then_some(why)
+    }
+
     pub(super) fn open_trust(&mut self) {
+        self.is_news = false;
         self.mode = Mode::Trust(Shown::default());
     }
 
-    /// What a key does while the box is open.
-    pub(super) fn trust_key(&mut self, mut shown: Shown, key: KeyCode, ctrl: bool) -> Flow {
-        let standing = self
-            .known
-            .as_ref()
-            .map(|known| known.trust.standing.clone());
-        let asks_number = matches!(standing, Some(Standing::Replaced | Standing::Behind(_)));
+    /// Whether the number of the first signature has to be typed to trust these signers.
+    fn asks_number(&self) -> bool {
+        let standing = self.known.as_ref().map(|known| &known.trust.standing);
+        matches!(standing, Some(Standing::Replaced | Standing::Behind(_)))
+    }
+
+    /// Whether a plain yes is enough for that.
+    fn asks_yes(&self) -> bool {
+        let standing = self.known.as_ref().map(|known| &known.trust.standing);
+        standing == Some(&Standing::Unknown)
+    }
+
+    /// What a key means while the box is open.
+    pub(super) fn on_trust_key(&self, shown: &Shown, key: KeyCode, ctrl: bool) -> Option<Action> {
         let page = shown.height as isize;
         match key {
-            KeyCode::Esc => return Flow::Stay,
-            KeyCode::Down => shown.scroll(1),
-            KeyCode::Up => shown.scroll(-1),
-            KeyCode::PageDown => shown.scroll(page),
-            KeyCode::PageUp => shown.scroll(-page),
-            KeyCode::Char('y') if standing == Some(Standing::Unknown) => return self.accept(),
+            KeyCode::Down => Some(Action::Scroll(1)),
+            KeyCode::Up => Some(Action::Scroll(-1)),
+            KeyCode::PageDown => Some(Action::Scroll(page)),
+            KeyCode::PageUp => Some(Action::Scroll(-page)),
+            key if self.asks_number() => on_typing(key, ctrl),
+            KeyCode::Esc => Some(Action::Close),
+            key if self.asks_yes() => (key == KeyCode::Char('y')).then_some(Action::Yes),
+            _ => Some(Action::Close),
+        }
+    }
+
+    /// What `action` does while the box is open.
+    pub(super) fn in_trust(&mut self, mut shown: Shown, action: Action) -> Flow {
+        let asks_number = self.asks_number();
+        match action {
+            Action::Close => return Flow::Stay,
+            Action::Scroll(by) => shown.scroll(by),
+            Action::Yes if self.asks_yes() => return self.accept(),
             // Typing it is work on purpose: a mistake here is what an attacker hopes for.
-            KeyCode::Enter if asks_number => {
+            Action::Accept if asks_number => {
                 let first = self.report.changes.first();
                 if first.is_some_and(|first| first.digest == shown.typed.trim()) {
                     return self.accept();
@@ -85,12 +148,11 @@ impl App {
                     "That is not the number of the first signature here. Nothing was changed.";
                 self.message = Some((RED, text.to_owned()));
             }
-            KeyCode::Backspace if asks_number => {
+            Action::Erase if asks_number => {
                 shown.typed.pop();
             }
-            KeyCode::Char(c) if asks_number && !ctrl => shown.typed.push(c),
-            _ if asks_number || standing == Some(Standing::Unknown) => {}
-            _ => return Flow::Stay,
+            Action::Type(c) if asks_number => shown.typed.push(c),
+            _ => {}
         }
         self.mode = Mode::Trust(shown);
         Flow::Stay

@@ -16,6 +16,8 @@ pub(super) struct Draft {
     /// What it replaces.
     old: Option<Note>,
     new: Note,
+    /// The file it is in.
+    pub(super) about: Option<About>,
 }
 
 impl App {
@@ -36,14 +38,15 @@ impl App {
             code,
             text,
         };
-        self.mode = Mode::Note(Draft { old, new });
+        let about = self.about(&new.path);
+        self.mode = Mode::Note(Draft { old, new, about });
     }
 
-    /// What a key does while a note is written.
-    pub(super) fn note_key(&mut self, mut draft: Draft, key: KeyCode, ctrl: bool) {
-        match key {
-            KeyCode::Esc => return,
-            KeyCode::Enter => {
+    /// What `action` does while a note is written.
+    pub(super) fn in_note(&mut self, mut draft: Draft, action: Action) -> Flow {
+        match action {
+            Action::Close => return Flow::Stay,
+            Action::Accept => {
                 draft.new.text = draft.new.text.trim().to_owned();
                 self.change_notes(|notes| {
                     notes.retain(|note| Some(note) != draft.old.as_ref());
@@ -51,15 +54,16 @@ impl App {
                         notes.push(draft.new);
                     }
                 });
-                return;
+                return Flow::Stay;
             }
-            KeyCode::Backspace => {
+            Action::Erase => {
                 draft.new.text.pop();
             }
-            KeyCode::Char(c) if !ctrl => draft.new.text.push(c),
+            Action::Type(c) => draft.new.text.push(c),
             _ => {}
         }
         self.mode = Mode::Note(draft);
+        Flow::Stay
     }
 
     pub(super) fn draw_note(frame: &mut Frame, draft: &Draft) {

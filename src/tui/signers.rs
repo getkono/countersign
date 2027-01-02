@@ -2,6 +2,8 @@
 
 use countersign_core::signers::{Signers, Step, plan};
 
+use super::action::on_typing;
+use super::tier::Wish;
 use super::*;
 
 /// What the box asks for.
@@ -21,6 +23,8 @@ pub(super) struct Board {
     rows: Vec<(String, Option<String>, Line<'static>)>,
     list: List,
     ask: Option<(Ask, String)>,
+    /// The file it is from.
+    pub(super) about: Option<About>,
 }
 
 const ADDING: &str = "\
@@ -39,6 +43,22 @@ impl Board {
     /// Whether it waits for something to be typed.
     pub(super) fn asks(&self) -> bool {
         self.ask.is_some()
+    }
+
+    pub(super) fn on_key(&self, key: KeyCode, ctrl: bool) -> Option<Action> {
+        if self.asks() {
+            return on_typing(key, ctrl);
+        }
+        match key {
+            KeyCode::Esc | KeyCode::Char('q' | 'h' | 'S') | KeyCode::Left => Some(Action::Close),
+            KeyCode::Char('a') => Some(Action::Add),
+            KeyCode::Char('l') => Some(Action::Limit),
+            KeyCode::Char('u') => Some(Action::Until),
+            KeyCode::Char('r') => Some(Action::Retire),
+            KeyCode::Char('d') => Some(Action::Drop),
+            KeyCode::Char('t') => Some(Action::Trust),
+            key => self.list.by(key).map(Action::Move),
+        }
     }
 }
 
@@ -92,59 +112,73 @@ impl App {
             rows,
             list: List::default(),
             ask: None,
+            about: self.about(SIGNERS),
         });
     }
 
-    /// What a key does while the list is open.
-    pub(super) fn signers_key(&mut self, mut board: Board, key: KeyCode, ctrl: bool) {
+    /// What `action` does while the list is open.
+    pub(super) fn in_signers(&mut self, mut board: Board, action: Action) -> Flow {
         if let Some((ask, mut typed)) = board.ask.take() {
-            match key {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    match answer(&ask, &typed) {
-                        Ok(step) => return self.confirm_step(&step, board),
-                        Err(err) => self.message = Some((RED, format!("{err:#}"))),
-                    }
-                    board.ask = Some((ask, typed));
+            match action {
+                Action::Close => {
+                    self.mode = Mode::Signers(board);
+                    return Flow::Stay;
                 }
-                _ => {
-                    match key {
-                        KeyCode::Backspace => {
-                            typed.pop();
-                        }
-                        KeyCode::Char(c) if !ctrl => typed.push(c),
-                        _ => {}
+                Action::Accept => match answer(&ask, &typed) {
+                    Ok(step) => {
+                        self.confirm_step(step, board);
+                        return Flow::Stay;
                     }
-                    board.ask = Some((ask, typed));
+                    Err(err) => self.message = Some((RED, format!("{err:#}"))),
+                },
+                Action::Erase => {
+                    typed.pop();
                 }
+                Action::Type(c) => typed.push(c),
+                _ => {}
             }
+            board.ask = Some((ask, typed));
             self.mode = Mode::Signers(board);
-            return;
+            return Flow::Stay;
         }
         let chosen = board.rows.get(board.list.at);
         let (name, chosen) = chosen.map_or((String::new(), None), |(name, key, _)| {
             (name.clone(), key.clone())
         });
         let who = chosen.unwrap_or_else(|| name.clone());
-        match key {
-            KeyCode::Esc | KeyCode::Char('q' | 'h' | 'S') | KeyCode::Left => return,
-            KeyCode::Char('a') => board.ask = Some((Ask::Add, String::new())),
-            KeyCode::Char('l') => board.ask = Some((Ask::Limit(name), String::new())),
-            KeyCode::Char('u') => board.ask = Some((Ask::Until(who), String::new())),
-            KeyCode::Char('r') => return self.confirm_step(&Step::Retire(who), board),
-            KeyCode::Char('d') => return self.confirm_step(&Step::Drop(who), board),
-            KeyCode::Char('t') => return self.open_trust(),
-            _ => {
-                board.list.key(key, board.rows.len());
+        let ask = |ask| Some((ask, String::new()));
+        match action {
+            Action::Close => return Flow::Stay,
+            Action::Add => board.ask = ask(Ask::Add),
+            Action::Limit => board.ask = ask(Ask::Limit(name)),
+            Action::Until => board.ask = ask(Ask::Until(who)),
+            Action::Retire | Action::Drop => {
+                let step = if action == Action::Drop {
+                    Step::Drop(who)
+                } else {
+                    Step::Retire(who)
+                };
+                self.confirm_step(step, board);
+                return Flow::Stay;
             }
+            Action::Trust => {
+                self.open_trust();
+                return Flow::Stay;
+            }
+            Action::Move(by) => board.list.step(by, board.rows.len()),
+            _ => {}
         }
         self.mode = Mode::Signers(board);
+        Flow::Stay
     }
 
     /// Show the edit for `step`, or say why there is none.
-    fn confirm_step(&mut self, step: &Step, board: Board) {
-        self.mode = match plan(&self.repo, step) {
-            Ok(change) => Mode::Confirm(Confirm::new(change)),
+    fn confirm_step(&mut self, step: Step, board: Board) {
+        self.mode = match plan(&self.repo, &step) {
+            Ok(change) => {
+                let about = board.about.into_iter().collect();
+                Mode::Confirm(Confirm::new(change, Wish::Signers(step), about))
+            }
             Err(err) => {
                 self.message = Some((RED, format!("{err:#}")));
                 Mode::Signers(board)
