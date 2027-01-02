@@ -4365,6 +4365,19 @@ fn the_file_scrolls_along_with_the_outline() {
     assert!(panes(&mut app).contains("fn mid() {}"));
     ctrl(&mut app, 'o');
     assert_eq!(panes(&mut app), before);
+
+    // A click goes to the marked name too, after scrolling away from it.
+    mouse(&mut app, MouseEventKind::ScrollDown, at);
+    for _ in 0..30 {
+        screen(&mut app);
+        press(&mut app, "K");
+    }
+    let high = |app: &mut App| panes(app).matches("fn high").count();
+    assert_eq!((app.state(), high(&mut app)), (Doing::Outline, 1));
+    click(&mut app, "fn high");
+    assert_eq!((app.state(), high(&mut app)), (Doing::File, 2));
+    ctrl(&mut app, 'o');
+    assert_eq!(panes(&mut app), before);
 }
 
 #[test]

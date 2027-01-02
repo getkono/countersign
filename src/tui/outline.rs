@@ -81,19 +81,24 @@ impl App {
         }
     }
 
-    /// Stay at the chosen name, or go to another.
+    /// Stay where the outline scrolled the file, or go to the chosen name when it did not.
+    pub(super) fn accept_outline(&mut self) {
+        if self.before.take().is_some() {
+            self.outlining = false;
+        } else {
+            self.choose_outline(self.outline_list.at);
+        }
+    }
+
+    /// Go to a name.
     pub(super) fn choose_outline(&mut self, index: usize) {
         self.outlining = false;
         // A click below the last name chooses none.
         if index >= self.outline().len() {
             return;
         }
-        let is_there = self.before.take().is_some();
-        // Whoever scrolled on from the name stays there.
-        if is_there && index == self.outline_list.at {
-            return;
-        }
-        if !is_there {
+        // The way back was kept when the outline first scrolled the file.
+        if self.before.take().is_none() {
             self.remember();
         }
         self.go_to_outlined(index);
