@@ -1,8 +1,9 @@
 //! Whether the signers here are those this computer knows: said before anything else, and settled on the spot.
 
+use countersign_core::config::Row;
+use countersign_core::trust::{Memory, Standing, Trust};
+
 use super::*;
-use crate::config::Row;
-use crate::trust::{Memory, Standing, Trust};
 
 /// What the review knows about the signers besides what the repository says.
 pub(super) struct Known {

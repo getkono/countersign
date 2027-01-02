@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use countersign::audit::{self, Report, State};
-use countersign::config::{CONFIG, Config, LISTS, RECORDS, SIGNERS};
-use countersign::git::{Behind, Repo};
-use countersign::key::{self, Key};
-use countersign::record::{self, Body, Kind, Pin};
-use countersign::signers::today;
-use countersign::trust::{Memory, VARIABLE};
 use countersign::tui::{App, Flow};
+use countersign_core::audit::{self, Report, State};
+use countersign_core::config::{CONFIG, Config, LISTS, RECORDS, SIGNERS};
+use countersign_core::git::{Behind, Repo};
+use countersign_core::key::{self, Key};
+use countersign_core::record::{self, Body, Kind, Pin};
+use countersign_core::signers::today;
+use countersign_core::trust::{Memory, VARIABLE};
 use jiff::{SignedDuration, Timestamp};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -2270,14 +2270,14 @@ fn changes_that_drop_each_others_keys_never_bring_back_the_list_before_them() {
         repo.write(SIGNERS, &all.concat());
         repo.write("a/one.rs", "fn one() { evil() }\n");
         repo.commit("edit");
-        let entry = |entry: &countersign::git::Entry| entry.path == "a/one.rs";
+        let entry = |entry: &countersign_core::git::Entry| entry.path == "a/one.rs";
         let entry = repo.repo().entries("HEAD").unwrap().into_iter().find(entry);
         let entry = entry.unwrap();
         let pin = Pin {
             path: entry.path,
             mode: entry.mode,
             blob: entry.blob,
-            sha256: Some(countersign::git::sha256(b"fn one() { evil() }\n")),
+            sha256: Some(countersign_core::git::sha256(b"fn one() { evil() }\n")),
             base: None,
         };
         let body = Body::new(ID, Kind::Audit, None, vec![pin], Vec::new());
@@ -3205,6 +3205,10 @@ fn sources_are_modified() -> bool {
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["--no-optional-locks", "status", "--porcelain", "--"])
         .args(["build.rs", "Cargo.toml", "Cargo.lock", "src"])
+        .args([
+            "crates/countersign-core/Cargo.toml",
+            "crates/countersign-core/src",
+        ])
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -4872,7 +4876,7 @@ fn diff_finds_records_that_are_gone_or_altered() {
     // Altered so that it is valid and names something else.
     let brought = commit_of(&repo, "HEAD~3");
     fs::write(&sig, good_sig).unwrap();
-    let content = countersign::git::sha256(b"fn one() { third() }\n");
+    let content = countersign_core::git::sha256(b"fn one() { third() }\n");
     repo.write("a/one.rs", "fn one() { third() }\n");
     repo.commit("edit");
     let blob = blob_of(&repo, "a/one.rs");
@@ -5650,7 +5654,7 @@ fn update(repo: &Fixture, app: &mut App) {
 #[test]
 fn a_look_differs_after_everything_a_review_shows() {
     let repo = shared();
-    let look = || countersign::watch::look(&repo.repo(), "HEAD").unwrap();
+    let look = || countersign_core::watch::look(&repo.repo(), "HEAD").unwrap();
     let mut before = look();
     assert_eq!(look(), before);
     let mut differs = |what: &str| {
@@ -5695,7 +5699,7 @@ fn a_look_differs_after_everything_a_review_shows() {
     // Nothing is read while git writes, unless it left the lock behind.
     let lock = repo.root().join(".git/index.lock");
     fs::write(&lock, "").unwrap();
-    assert_eq!(countersign::watch::look(&repo.repo(), "HEAD"), None);
+    assert_eq!(countersign_core::watch::look(&repo.repo(), "HEAD"), None);
     let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
     fs::File::options()
         .write(true)
@@ -5706,7 +5710,7 @@ fn a_look_differs_after_everything_a_review_shows() {
     assert_eq!(look(), before);
     fs::remove_file(lock).unwrap();
     // What cannot be looked at is something to see too.
-    let nowhere = countersign::watch::look(&repo.repo(), "nowhere").unwrap();
+    let nowhere = countersign_core::watch::look(&repo.repo(), "nowhere").unwrap();
     assert!(nowhere.contains("rev-parse"), "{nowhere}");
 }
 

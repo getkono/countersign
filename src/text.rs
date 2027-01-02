@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use countersign_core::notes::Note;
+use countersign_core::visible::{GAP, in_word, original, visible_line};
 use karet_diff::view::pad_diff_lines;
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
@@ -10,8 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
 use crate::code::words;
-use crate::notes::Note;
-use crate::preview::{GAP, in_word, original, shown_at, visible_line, wrap};
+use crate::preview::{shown_at, wrap};
 use crate::tui::{ACCENT, AMBER, PEACH, SELECTED};
 
 /// One line of a file or a diff, as the screen has it.
@@ -886,7 +887,7 @@ mod tests {
 
     #[test]
     fn a_name_is_the_one_under_the_mouse_on_any_row_of_its_line() {
-        let shown = crate::preview::visible("\tone(\u{200b}two_three, 行four, five)\n");
+        let shown = countersign_core::visible::visible("\tone(\u{200b}two_three, 行four, five)\n");
         let shown = shown.trim_end_matches('\n').to_owned();
         for width in 7..60 {
             let mut text = Text::new(vec![Shown {

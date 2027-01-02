@@ -1,22 +1,42 @@
-[package]
-name = "countersign"
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0-rc.4"
 edition = "2024"
 rust-version = "1.92"
-description = "Signed human audits of source files: agents keep merging, releases wait for a person."
 authors = ["Justin Chung"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/getkono/countersign"
+
+[workspace.dependencies]
+anyhow = "1"
+jiff = { version = "1", features = ["serde"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[package]
+name = "countersign"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Signed human audits of source files: agents keep merging, releases wait for a person."
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 keywords = ["audit", "review", "release", "ssh", "tui"]
 categories = ["command-line-utilities", "development-tools"]
 include = ["/build.rs", "/src", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 
 [dependencies]
-anyhow = "1"
+anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
-getrandom = "0.4"
-jiff = { version = "1", features = ["serde"] }
+# Exactly this version, because nothing in it is a promise to another one.
+countersign-core = { version = "=0.1.0-rc.4", path = "crates/countersign-core" }
+jiff.workspace = true
 karet-core = "0.8"
 karet-diff = { version = "0.8", features = ["view"] }
 karet-filetype = "0.8"
@@ -41,24 +61,12 @@ karet-treesitter = { version = "0.8", features = [
   "lang-yaml",
 ] }
 ratatui = "0.30"
-serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
-ssh-encoding = { version = "0.2", features = ["pem"] }
-# Of `rsa` only the check of a signature runs here. RUSTSEC-2023-0071 is about its use of private keys.
-ssh-key = { version = "0.6.7", default-features = false, features = [
-  "ed25519",
-  "p256",
-  "p384",
-  "p521",
-  "rsa",
-  "std",
-] }
-tempfile = "3"
-toml = "1"
-toml_edit = "0.25"
 
-[lints.rust]
-unsafe_code = "forbid"
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
 
 [profile.release]
 lto = true

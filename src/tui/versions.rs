@@ -1,7 +1,8 @@
 //! Choosing which version the selected file is compared with.
 
+use countersign_core::audit::versions;
+
 use super::*;
-use crate::audit::versions;
 
 /// The versions of a file while one is chosen, the last one first.
 pub(super) struct Versions {

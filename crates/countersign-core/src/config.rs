@@ -4,11 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::ValueEnum;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::preview::{visible_line, visible_path};
+use crate::visible::{visible_line, visible_path};
 
 mod edit;
 
@@ -136,7 +135,7 @@ struct Raw {
 }
 
 /// How much a file matters to a release.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     /// A person must audit it before a release
@@ -148,7 +147,6 @@ pub enum Tier {
     /// Nobody has to read it
     Open,
     /// No entry covers it, which blocks a release until somebody decides
-    #[value(skip)]
     #[serde(skip)]
     Undecided,
 }

@@ -15,18 +15,18 @@ depends = ["fmt", "lint", "test"]
 run = "cargo fmt --all --check"
 
 [tasks.lint]
-run = "cargo clippy --all-targets --locked -- -D warnings"
+run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 
 [tasks.test]
 # In a linked worktree git gives its hooks GIT_DIR, which would point the fixtures at this repository.
 run = '''
 git_vars=$(git rev-parse --local-env-vars)
 unset $git_vars
-cargo test --locked
+cargo test --workspace --locked
 '''
 
 [tasks.fix]
-run = ["cargo fmt --all", "cargo clippy --all-targets --fix --allow-dirty --allow-staged"]
+run = ["cargo fmt --all", "cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged"]
 
 [tasks.commits]
 description = "Conventional Commits since a revision"

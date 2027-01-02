@@ -1,7 +1,8 @@
 //! Giving a file or folder another tier: choose one, look at the edit, write it.
 
+use countersign_core::config::{Change, Paths, Row, plan};
+
 use super::*;
-use crate::config::{Change, Paths, Row, plan};
 
 /// The tiers with their keys, and what each means.
 const TIERS: [(char, Tier, &str); 4] = [
@@ -177,7 +178,7 @@ impl App {
         let screen = frame.area();
         let width = screen.width.saturating_sub(4).min(110);
         let mut lines: Vec<Line> = Vec::new();
-        for (row, text) in confirm.change.rows() {
+        for (row, text) in change_rows(&confirm.change) {
             lines.push(match row {
                 Row::Text => text.into(),
                 Row::Heading => text.bold().fg(ACCENT).into(),

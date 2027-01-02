@@ -13,8 +13,8 @@ use anyhow::{Context, Result, bail};
 use crate::audit::{ListChange, Report};
 use crate::config::Row;
 use crate::git::Repo;
-use crate::preview::{visible_line, visible_path};
 use crate::signers::{Signers, effects};
+use crate::visible::{visible_line, visible_path};
 
 /// Has the same as a file here, for a computer that remembers nothing, as in CI.
 pub const VARIABLE: &str = "COUNTERSIGN_TRUST";

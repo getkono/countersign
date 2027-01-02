@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::git::Repo;
-use crate::preview::{original, visible, visible_line, visible_path};
+use crate::visible::{original, visible, visible_line, visible_path};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Note {

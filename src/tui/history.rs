@@ -1,7 +1,8 @@
 //! The history of a file, a folder or everything, and what changed between two versions in it.
 
+use countersign_core::history::{History, Row, Tone};
+
 use super::*;
-use crate::history::{History, Row, Tone};
 use crate::preview::Side;
 
 /// What is open of the history.
